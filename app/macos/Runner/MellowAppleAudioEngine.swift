@@ -1,0 +1,1139 @@
+import Foundation
+import AVFoundation
+import MediaToolbox
+import MediaPlayer
+import os
+
+#if os(iOS)
+import UIKit
+import Flutter
+typealias PlatformImage = UIImage
+#elseif os(macOS)
+import AppKit
+import FlutterMacOS
+typealias PlatformImage = NSImage
+#endif
+
+// MARK: - RBJ Biquad 实时声学滤波器系数与状态
+
+private struct BiquadCoeffs {
+    var b0: Float = 1.0
+    var b1: Float = 0.0
+    var b2: Float = 0.0
+    var a1: Float = 0.0
+    var a2: Float = 0.0
+
+    static let identity = BiquadCoeffs()
+
+    static func peaking(frequency: Double, sampleRate: Double, gainDb: Double, q: Double = 1.41421356) -> BiquadCoeffs {
+        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.45, abs(gainDb) > 0.01 else {
+            return .identity
+        }
+        let a = pow(10.0, gainDb / 40.0)
+        let omega = 2.0 * Double.pi * frequency / sampleRate
+        let sinW = sin(omega)
+        let cosW = cos(omega)
+        let alpha = sinW / (2.0 * q)
+
+        let b0 = 1.0 + alpha * a
+        let b1 = -2.0 * cosW
+        let b2 = 1.0 - alpha * a
+        let a0 = 1.0 + alpha / a
+        let a1 = -2.0 * cosW
+        let a2 = 1.0 - alpha / a
+
+        guard abs(a0) > 1e-12 else { return .identity }
+        let invA0 = 1.0 / a0
+        return BiquadCoeffs(
+            b0: Float(b0 * invA0),
+            b1: Float(b1 * invA0),
+            b2: Float(b2 * invA0),
+            a1: Float(a1 * invA0),
+            a2: Float(a2 * invA0)
+        )
+    }
+
+    static func lowShelf(frequency: Double, sampleRate: Double, gainDb: Double, slope: Double = 0.85) -> BiquadCoeffs {
+        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.45, abs(gainDb) > 0.01 else {
+            return .identity
+        }
+        let a = pow(10.0, gainDb / 40.0)
+        let omega = 2.0 * Double.pi * frequency / sampleRate
+        let sinW = sin(omega)
+        let cosW = cos(omega)
+        let inner = max(0.0, (a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0)
+        let alpha = (sinW / 2.0) * sqrt(inner)
+        let twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+
+        let b0 = a * ((a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha)
+        let b1 = 2.0 * a * ((a - 1.0) - (a + 1.0) * cosW)
+        let b2 = a * ((a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha)
+        let a0 = (a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha
+        let a1 = -2.0 * ((a - 1.0) + (a + 1.0) * cosW)
+        let a2 = (a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha
+
+        guard abs(a0) > 1e-12 else { return .identity }
+        let invA0 = 1.0 / a0
+        return BiquadCoeffs(
+            b0: Float(b0 * invA0),
+            b1: Float(b1 * invA0),
+            b2: Float(b2 * invA0),
+            a1: Float(a1 * invA0),
+            a2: Float(a2 * invA0)
+        )
+    }
+}
+
+private struct BiquadState {
+    var z1: Float = 0.0
+    var z2: Float = 0.0
+
+    @inline(__always)
+    mutating func process(_ x: Float, coeffs: BiquadCoeffs) -> Float {
+        let y = coeffs.b0 * x + z1
+        z1 = coeffs.b1 * x - coeffs.a1 * y + z2
+        z2 = coeffs.b2 * x - coeffs.a2 * y
+        return y
+    }
+
+    mutating func reset() {
+        z1 = 0.0
+        z2 = 0.0
+    }
+}
+
+private struct ChannelDspChain {
+    var b0 = BiquadState()
+    var b1 = BiquadState()
+    var b2 = BiquadState()
+    var b3 = BiquadState()
+    var b4 = BiquadState()
+    var b5 = BiquadState()
+    var b6 = BiquadState()
+    var b7 = BiquadState()
+    var b8 = BiquadState()
+    var b9 = BiquadState()
+    var bass = BiquadState()
+
+    mutating func reset() {
+        b0.reset(); b1.reset(); b2.reset(); b3.reset(); b4.reset()
+        b5.reset(); b6.reset(); b7.reset(); b8.reset(); b9.reset()
+        bass.reset()
+    }
+}
+
+private struct DspParameterSnapshot {
+    var enabled: Bool = true
+    var activeBandMask: UInt16 = 0
+    var hasBassBoost: Bool = false
+    var preampLinear: Float = 1.0
+    var stereoWidth: Float = 1.0
+    var midGain: Float = 1.0
+
+    var c0 = BiquadCoeffs.identity
+    var c1 = BiquadCoeffs.identity
+    var c2 = BiquadCoeffs.identity
+    var c3 = BiquadCoeffs.identity
+    var c4 = BiquadCoeffs.identity
+    var c5 = BiquadCoeffs.identity
+    var c6 = BiquadCoeffs.identity
+    var c7 = BiquadCoeffs.identity
+    var c8 = BiquadCoeffs.identity
+    var c9 = BiquadCoeffs.identity
+    var bassCoeffs = BiquadCoeffs.identity
+}
+
+private final class DspParameterHub {
+    static let bandFrequencies: [Double] = [
+        31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
+    ]
+
+    private let lock: UnsafeMutablePointer<os_unfair_lock_s> = {
+        let ptr = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
+        ptr.initialize(to: os_unfair_lock_s())
+        return ptr
+    }()
+    private var enabled: Bool = true
+    private var bandGainsDb: [Double] = Array(repeating: 0.0, count: 10)
+    private var bassBoost: Double = 0.0
+    private var spatializer: Double = 0.0
+    private var sampleRate: Double = 44100.0
+    private var snapshot = DspParameterSnapshot()
+
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
+    func update(enabled: Bool, gains: [Double], bassBoost: Double, spatializer: Double) {
+        os_unfair_lock_lock(lock)
+        self.enabled = enabled
+        for i in 0..<10 {
+            let v = i < gains.count ? gains[i] : 0.0
+            self.bandGainsDb[i] = max(-12.0, min(12.0, v))
+        }
+        self.bassBoost = max(0.0, min(1.0, bassBoost))
+        self.spatializer = max(0.0, min(1.0, spatializer))
+        rebuildSnapshotLocked()
+        os_unfair_lock_unlock(lock)
+    }
+
+    func updateSampleRate(_ sr: Double) {
+        guard sr > 100.0 else { return }
+        os_unfair_lock_lock(lock)
+        if abs(self.sampleRate - sr) > 1.0 {
+            self.sampleRate = sr
+            rebuildSnapshotLocked()
+        }
+        os_unfair_lock_unlock(lock)
+    }
+
+    func tryReadSnapshot(into out: inout DspParameterSnapshot) -> Bool {
+        guard os_unfair_lock_trylock(lock) else { return false }
+        out = snapshot
+        os_unfair_lock_unlock(lock)
+        return true
+    }
+
+    func copyCurrentSnapshot() -> DspParameterSnapshot {
+        os_unfair_lock_lock(lock)
+        let copy = snapshot
+        os_unfair_lock_unlock(lock)
+        return copy
+    }
+
+    private func rebuildSnapshotLocked() {
+        var s = DspParameterSnapshot()
+        s.enabled = enabled
+
+        var mask: UInt16 = 0
+        var maxPositiveGain = 0.0
+        for i in 0..<10 {
+            let g = bandGainsDb[i]
+            if abs(g) > 0.05 {
+                mask |= (1 << i)
+            }
+            if g > maxPositiveGain {
+                maxPositiveGain = g
+            }
+        }
+        s.activeBandMask = mask
+
+        let sr = sampleRate
+        s.c0 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[0], sampleRate: sr, gainDb: bandGainsDb[0])
+        s.c1 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[1], sampleRate: sr, gainDb: bandGainsDb[1])
+        s.c2 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[2], sampleRate: sr, gainDb: bandGainsDb[2])
+        s.c3 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[3], sampleRate: sr, gainDb: bandGainsDb[3])
+        s.c4 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[4], sampleRate: sr, gainDb: bandGainsDb[4])
+        s.c5 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[5], sampleRate: sr, gainDb: bandGainsDb[5])
+        s.c6 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[6], sampleRate: sr, gainDb: bandGainsDb[6])
+        s.c7 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[7], sampleRate: sr, gainDb: bandGainsDb[7])
+        s.c8 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[8], sampleRate: sr, gainDb: bandGainsDb[8])
+        s.c9 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[9], sampleRate: sr, gainDb: bandGainsDb[9])
+
+        let bassDb = bassBoost * 9.0
+        s.hasBassBoost = bassDb > 0.05
+        s.bassCoeffs = BiquadCoeffs.lowShelf(frequency: 85.0, sampleRate: sr, gainDb: bassDb)
+
+        // 前置防破音增益补偿：高增幅时自动预留动态余量，再结合软削波限幅
+        let totalPeak = maxPositiveGain + bassDb * 0.6
+        let preampDb = totalPeak > 4.0 ? -min(5.5, (totalPeak - 4.0) * 0.42) : 0.0
+        s.preampLinear = Float(pow(10.0, preampDb / 20.0))
+
+        // Mid-Side 3D 环绕声场矩阵参数
+        s.stereoWidth = Float(1.0 + spatializer * 0.75)
+        s.midGain = Float(1.0 - spatializer * 0.08)
+
+        snapshot = s
+    }
+}
+
+private final class TapDspContext {
+    let hub: DspParameterHub
+    var sampleRate: Double = 44100.0
+    var channelCount: Int = 2
+    var isNonInterleaved: Bool = true
+    var isFloat32: Bool = true
+
+    var localSnapshot: DspParameterSnapshot
+    var wetMix: Float = 1.0
+    var smoothStereoWidth: Float = 1.0
+    var smoothMidGain: Float = 1.0
+    var smoothPreamp: Float = 1.0
+
+    var leftChain = ChannelDspChain()
+    var rightChain = ChannelDspChain()
+
+    init(hub: DspParameterHub) {
+        self.hub = hub
+        self.localSnapshot = hub.copyCurrentSnapshot()
+        self.wetMix = localSnapshot.enabled ? 1.0 : 0.0
+        self.smoothStereoWidth = localSnapshot.stereoWidth
+        self.smoothMidGain = localSnapshot.midGain
+        self.smoothPreamp = localSnapshot.preampLinear
+    }
+
+    func resetStates() {
+        leftChain.reset()
+        rightChain.reset()
+    }
+
+    @inline(__always)
+    private func applyFilterChain(_ x: Float, chain: inout ChannelDspChain, s: DspParameterSnapshot) -> Float {
+        var out = x
+        let mask = s.activeBandMask
+        if mask != 0 {
+            if (mask & (1 << 0)) != 0 { out = chain.b0.process(out, coeffs: s.c0) }
+            if (mask & (1 << 1)) != 0 { out = chain.b1.process(out, coeffs: s.c1) }
+            if (mask & (1 << 2)) != 0 { out = chain.b2.process(out, coeffs: s.c2) }
+            if (mask & (1 << 3)) != 0 { out = chain.b3.process(out, coeffs: s.c3) }
+            if (mask & (1 << 4)) != 0 { out = chain.b4.process(out, coeffs: s.c4) }
+            if (mask & (1 << 5)) != 0 { out = chain.b5.process(out, coeffs: s.c5) }
+            if (mask & (1 << 6)) != 0 { out = chain.b6.process(out, coeffs: s.c6) }
+            if (mask & (1 << 7)) != 0 { out = chain.b7.process(out, coeffs: s.c7) }
+            if (mask & (1 << 8)) != 0 { out = chain.b8.process(out, coeffs: s.c8) }
+            if (mask & (1 << 9)) != 0 { out = chain.b9.process(out, coeffs: s.c9) }
+        }
+        if s.hasBassBoost {
+            out = chain.bass.process(out, coeffs: s.bassCoeffs)
+        }
+        return out
+    }
+
+    @inline(__always)
+    private func softClipLimiter(_ x: Float) -> Float {
+        let absX = abs(x)
+        if absX <= 0.75 {
+            return x
+        }
+        let sign: Float = x >= 0.0 ? 1.0 : -1.0
+        let excess = (absX - 0.75) / 0.235
+        return sign * (0.75 + 0.235 * tanhf(excess))
+    }
+
+    func processAudioBufferList(_ bufferListPtr: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
+        guard isFloat32, frameCount > 0 else { return }
+
+        _ = hub.tryReadSnapshot(into: &localSnapshot)
+        let s = localSnapshot
+        let targetMix: Float = s.enabled ? 1.0 : 0.0
+
+        // 若整体关闭且干湿比已平滑归零，直接零开销透传
+        if !s.enabled && wetMix < 0.0005 {
+            wetMix = 0.0
+            return
+        }
+
+        let rampCoeff: Float = min(1.0, 220.0 / Float(max(8000.0, sampleRate)))
+        let abl = UnsafeMutableAudioBufferListPointer(bufferListPtr)
+
+        if isNonInterleaved && abl.count >= 2 && channelCount >= 2 {
+            guard let lRaw = abl[0].mData, let rRaw = abl[1].mData else { return }
+            let lPtr = lRaw.assumingMemoryBound(to: Float.self)
+            let rPtr = rRaw.assumingMemoryBound(to: Float.self)
+
+            for i in 0..<frameCount {
+                wetMix += (targetMix - wetMix) * rampCoeff
+                smoothStereoWidth += (s.stereoWidth - smoothStereoWidth) * rampCoeff
+                smoothMidGain += (s.midGain - smoothMidGain) * rampCoeff
+                smoothPreamp += (s.preampLinear - smoothPreamp) * rampCoeff
+
+                let dryL = lPtr[i]
+                let dryR = rPtr[i]
+
+                let eqL = applyFilterChain(dryL, chain: &leftChain, s: s) * smoothPreamp
+                let eqR = applyFilterChain(dryR, chain: &rightChain, s: s) * smoothPreamp
+
+                // Mid-Side 3D 环绕扩展
+                let mid = 0.5 * (eqL + eqR) * smoothMidGain
+                let side = 0.5 * (eqL - eqR) * smoothStereoWidth
+                let wetL = softClipLimiter(mid + side)
+                let wetR = softClipLimiter(mid - side)
+
+                lPtr[i] = dryL + (wetL - dryL) * wetMix
+                rPtr[i] = dryR + (wetR - dryR) * wetMix
+            }
+        } else if !isNonInterleaved && abl.count >= 1 && channelCount >= 2 {
+            guard let dataRaw = abl[0].mData else { return }
+            let ptr = dataRaw.assumingMemoryBound(to: Float.self)
+            let stride = channelCount
+
+            for i in 0..<frameCount {
+                wetMix += (targetMix - wetMix) * rampCoeff
+                smoothStereoWidth += (s.stereoWidth - smoothStereoWidth) * rampCoeff
+                smoothMidGain += (s.midGain - smoothMidGain) * rampCoeff
+                smoothPreamp += (s.preampLinear - smoothPreamp) * rampCoeff
+
+                let idxL = i * stride
+                let idxR = idxL + 1
+                let dryL = ptr[idxL]
+                let dryR = ptr[idxR]
+
+                let eqL = applyFilterChain(dryL, chain: &leftChain, s: s) * smoothPreamp
+                let eqR = applyFilterChain(dryR, chain: &rightChain, s: s) * smoothPreamp
+
+                let mid = 0.5 * (eqL + eqR) * smoothMidGain
+                let side = 0.5 * (eqL - eqR) * smoothStereoWidth
+                let wetL = softClipLimiter(mid + side)
+                let wetR = softClipLimiter(mid - side)
+
+                ptr[idxL] = dryL + (wetL - dryL) * wetMix
+                ptr[idxR] = dryR + (wetR - dryR) * wetMix
+            }
+        } else if abl.count >= 1 {
+            // 单声道处理路径
+            guard let dataRaw = abl[0].mData else { return }
+            let ptr = dataRaw.assumingMemoryBound(to: Float.self)
+            for i in 0..<frameCount {
+                wetMix += (targetMix - wetMix) * rampCoeff
+                smoothPreamp += (s.preampLinear - smoothPreamp) * rampCoeff
+                let dry = ptr[i]
+                let wet = softClipLimiter(applyFilterChain(dry, chain: &leftChain, s: s) * smoothPreamp)
+                ptr[i] = dry + (wet - dry) * wetMix
+            }
+        }
+    }
+}
+
+// MARK: - MTAudioProcessingTap C 桥接回调
+
+private let mellowTapInitCallback: MTAudioProcessingTapInitCallback = { _, clientInfo, tapStorageOut in
+    tapStorageOut.pointee = clientInfo
+}
+
+private let mellowTapFinalizeCallback: MTAudioProcessingTapFinalizeCallback = { tap in
+    let storage = MTAudioProcessingTapGetStorage(tap)
+    Unmanaged<TapDspContext>.fromOpaque(storage).release()
+}
+
+private let mellowTapPrepareCallback: MTAudioProcessingTapPrepareCallback = { tap, _, processingFormat in
+    let ctx = Unmanaged<TapDspContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+    let fmt = processingFormat.pointee
+    ctx.sampleRate = fmt.mSampleRate > 100.0 ? fmt.mSampleRate : 44100.0
+    ctx.channelCount = Int(fmt.mChannelsPerFrame)
+    ctx.isFloat32 = (fmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+    ctx.isNonInterleaved = (fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+    ctx.hub.updateSampleRate(ctx.sampleRate)
+    ctx.resetStates()
+}
+
+private let mellowTapUnprepareCallback: MTAudioProcessingTapUnprepareCallback = { tap in
+    let ctx = Unmanaged<TapDspContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+    ctx.resetStates()
+}
+
+private let mellowTapProcessCallback: MTAudioProcessingTapProcessCallback = {
+    tap, numberFrames, flags, bufferListInOut, numberFramesOut, flagsOut in
+    var sourceFrames: CMItemCount = 0
+    let status = MTAudioProcessingTapGetSourceAudio(
+        tap,
+        numberFrames,
+        bufferListInOut,
+        flagsOut,
+        nil,
+        &sourceFrames
+    )
+    numberFramesOut.pointee = sourceFrames
+    guard status == noErr, sourceFrames > 0 else { return }
+
+    let ctx = Unmanaged<TapDspContext>.fromOpaque(MTAudioProcessingTapGetStorage(tap)).takeUnretainedValue()
+    if (flags & MTAudioProcessingTapFlags(kMTAudioProcessingTapFlag_StartOfStream)) != 0 {
+        ctx.resetStates()
+    }
+    ctx.processAudioBufferList(bufferListInOut, frameCount: Int(sourceFrames))
+}
+
+// MARK: - Apple 原生实时 DSP 音频与灵动岛 / Now Playing 引擎
+
+final class MellowAppleAudioEngine: NSObject {
+    static let shared = MellowAppleAudioEngine()
+
+    private static let desktopUserAgent =
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+
+    private let dspHub = DspParameterHub()
+    private let artworkCache = NSCache<NSString, MPMediaItemArtwork>()
+
+    private var channel: FlutterMethodChannel?
+    private weak var fallbackSmtcChannel: FlutterMethodChannel?
+
+    private var player: AVPlayer?
+    private var currentItem: AVPlayerItem?
+    private var timeObserver: Any?
+    private var itemStatusObserver: NSKeyValueObservation?
+    private var playerControlObserver: NSKeyValueObservation?
+    private var playSessionToken: UInt64 = 0
+
+    private var currentVolume: Float = 0.85
+    private var isPrepared: Bool = false
+    private var pendingSeekMs: Int64?
+    private var remoteCommandsRegistered: Bool = false
+    private var audioSessionObserversRegistered: Bool = false
+
+    // Now Playing 元数据缓存
+    private var npTitle: String = ""
+    private var npArtist: String = ""
+    private var npAlbum: String = ""
+    private var npCoverUrl: String = ""
+    private var npDurationMs: Int64 = 0
+    private var npPositionMs: Int64 = 0
+    private var npIsPlaying: Bool = false
+    private var npArtwork: MPMediaItemArtwork?
+    private var isAppleAudioActive: Bool = false
+
+    private override init() {
+        super.init()
+        artworkCache.countLimit = 20
+        setupAudioSessionIfNeeded()
+        setupRemoteCommandsOnce()
+    }
+
+    func register(with messenger: FlutterBinaryMessenger) {
+        let ch = FlutterMethodChannel(
+            name: "com.kline.mellow_music/apple_audio",
+            binaryMessenger: messenger
+        )
+        self.channel = ch
+        ch.setMethodCallHandler { [weak self] call, result in
+            self?.handleMethodCall(call, result: result)
+        }
+    }
+
+    func attachFallbackSmtcChannel(_ smtcChannel: FlutterMethodChannel?) {
+        self.fallbackSmtcChannel = smtcChannel
+    }
+
+    private func handleMethodCall(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+        let args = call.arguments as? [String: Any]
+
+        switch call.method {
+        case "isAvailable":
+            result(true)
+
+        case "play":
+            guard let urlStr = args?["url"] as? String, !urlStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                result(FlutterError(code: "INVALID_ARGS", message: "url cannot be empty", details: nil))
+                return
+            }
+            isAppleAudioActive = true
+            play(urlString: urlStr)
+            result(true)
+
+        case "pause":
+            pause()
+            result(true)
+
+        case "resume":
+            resume()
+            result(true)
+
+        case "stop":
+            stop()
+            result(true)
+
+        case "seek":
+            let posMs = (args?["positionMs"] as? NSNumber)?.int64Value ?? 0
+            seek(positionMs: posMs)
+            result(true)
+
+        case "setVolume":
+            let vol = (args?["volume"] as? NSNumber)?.doubleValue ?? 1.0
+            setVolume(vol)
+            result(true)
+
+        case "applyAudioEffects":
+            let enabled = (args?["enabled"] as? Bool) ?? true
+            let rawGains = args?["bandGainsDb"] as? [NSNumber] ?? []
+            let gains = rawGains.map { $0.doubleValue }
+            let bassBoost = (args?["bassBoost"] as? NSNumber)?.doubleValue ?? 0.0
+            let spatializer = (args?["spatializer"] as? NSNumber)?.doubleValue ?? 0.0
+            dspHub.update(enabled: enabled, gains: gains, bassBoost: bassBoost, spatializer: spatializer)
+            result(true)
+
+        case "updateNowPlaying":
+            let title = args?["title"] as? String ?? ""
+            let artist = args?["artist"] as? String ?? ""
+            let album = args?["album"] as? String ?? ""
+            let coverUrl = args?["coverUrl"] as? String ?? ""
+            let durationMs = (args?["durationMs"] as? NSNumber)?.int64Value ?? 0
+            let positionMs = (args?["positionMs"] as? NSNumber)?.int64Value ?? 0
+            let isPlaying = (args?["isPlaying"] as? Bool) ?? false
+            updateNowPlaying(
+                title: title,
+                artist: artist,
+                album: album,
+                coverUrl: coverUrl,
+                durationMs: durationMs,
+                positionMs: positionMs,
+                isPlaying: isPlaying
+            )
+            result(true)
+
+        case "updateLyricLine":
+            result(true)
+
+        case "clearNowPlaying":
+            clearNowPlaying()
+            result(true)
+
+        default:
+            result(FlutterMethodNotImplemented)
+        }
+    }
+
+    // MARK: - 播放与音频管线构建
+
+    func play(urlString: String) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let mediaUrl = resolveMediaURL(trimmed) else {
+            emitPlaybackError(code: "INVALID_URL", message: "无效音频地址: \(trimmed)")
+            return
+        }
+
+        if mediaUrl.isFileURL && !FileManager.default.fileExists(atPath: mediaUrl.path) {
+            emitPlaybackError(code: "FILE_NOT_FOUND", message: "本地音频文件不存在: \(mediaUrl.path)")
+            return
+        }
+
+        playSessionToken &+= 1
+        let sessionToken = playSessionToken
+        isPrepared = false
+        pendingSeekMs = nil
+
+        activateAudioSession()
+        cleanupPlayerObservers()
+        player?.pause()
+
+        var assetOptions: [String: Any] = [:]
+        if !mediaUrl.isFileURL {
+            var headers: [String: String] = ["User-Agent": Self.desktopUserAgent]
+            let host = mediaUrl.host?.lowercased() ?? ""
+            if host.contains("music.126.net") || host.contains("163.com") {
+                headers["Referer"] = "https://music.163.com/"
+            }
+            assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = headers
+        }
+
+        let asset = AVURLAsset(url: mediaUrl, options: assetOptions)
+        asset.loadValuesAsynchronously(forKeys: ["tracks"]) { [weak self] in
+            DispatchQueue.main.async {
+                guard let self = self, self.playSessionToken == sessionToken else { return }
+                self.startPlayerWithAsset(asset, sessionToken: sessionToken)
+            }
+        }
+    }
+
+    private func startPlayerWithAsset(_ asset: AVURLAsset, sessionToken: UInt64) {
+        guard playSessionToken == sessionToken else { return }
+
+        let item = AVPlayerItem(asset: asset)
+        if let audioMix = buildDspAudioMix(for: asset) {
+            item.audioMix = audioMix
+        }
+
+        let avPlayer: AVPlayer
+        if let existing = player {
+            existing.replaceCurrentItem(with: item)
+            avPlayer = existing
+        } else {
+            avPlayer = AVPlayer(playerItem: item)
+            player = avPlayer
+        }
+
+        currentItem = item
+        avPlayer.volume = currentVolume
+        avPlayer.automaticallyWaitsToMinimizeStalling = true
+
+        attachObservers(to: avPlayer, item: item, sessionToken: sessionToken)
+        avPlayer.play()
+    }
+
+    private func buildDspAudioMix(for asset: AVAsset) -> AVAudioMix? {
+        var error: NSError?
+        let status = asset.statusOfValue(forKey: "tracks", error: &error)
+        guard status == .loaded else { return nil }
+
+        let audioTracks = asset.tracks(withMediaType: .audio)
+        guard let audioTrack = audioTracks.first else { return nil }
+
+        let context = TapDspContext(hub: dspHub)
+        let retainedPtr = Unmanaged.passRetained(context).toOpaque()
+        var callbacks = MTAudioProcessingTapCallbacks(
+            version: kMTAudioProcessingTapCallbacksVersion_0,
+            clientInfo: retainedPtr,
+            init: mellowTapInitCallback,
+            finalize: mellowTapFinalizeCallback,
+            prepare: mellowTapPrepareCallback,
+            unprepare: mellowTapUnprepareCallback,
+            process: mellowTapProcessCallback
+        )
+
+        var tapUnmanaged: Unmanaged<MTAudioProcessingTap>?
+        let err = MTAudioProcessingTapCreate(
+            kCFAllocatorDefault,
+            &callbacks,
+            kMTAudioProcessingTapCreationFlag_PreEffects,
+            &tapUnmanaged
+        )
+        guard err == noErr, let createdTap = tapUnmanaged?.takeRetainedValue() else {
+            // 如果创建失败，释放未由 finalize 接管的 context 引用
+            Unmanaged<TapDspContext>.fromOpaque(retainedPtr).release()
+            return nil
+        }
+
+        let params = AVMutableAudioMixInputParameters(track: audioTrack)
+        params.audioTapProcessor = createdTap
+
+        let mix = AVMutableAudioMix()
+        mix.inputParameters = [params]
+        return mix
+    }
+
+    private func attachObservers(to avPlayer: AVPlayer, item: AVPlayerItem, sessionToken: UInt64) {
+        itemStatusObserver = item.observe(\.status, options: [.new, .initial]) { [weak self] observedItem, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.playSessionToken == sessionToken else { return }
+                switch observedItem.status {
+                case .readyToPlay:
+                    self.isPrepared = true
+                    let durSec = CMTimeGetSeconds(observedItem.duration)
+                    if durSec.isFinite && durSec > 0 {
+                        let durMs = Int64((durSec * 1000.0).rounded())
+                        self.npDurationMs = durMs
+                        self.channel?.invokeMethod("onDurationChanged", arguments: ["durationMs": durMs])
+                    }
+                    if let targetSeek = self.pendingSeekMs {
+                        self.pendingSeekMs = nil
+                        self.seek(positionMs: targetSeek)
+                    }
+                case .failed:
+                    self.isPrepared = false
+                    let msg = observedItem.error?.localizedDescription ?? "音频加载失败"
+                    self.emitPlayingChanged(false)
+                    self.emitPlaybackError(code: "PLAYER_ITEM_FAILED", message: msg)
+                default:
+                    break
+                }
+            }
+        }
+
+        playerControlObserver = avPlayer.observe(\.timeControlStatus, options: [.new]) { [weak self] p, _ in
+            DispatchQueue.main.async {
+                guard let self = self, self.playSessionToken == sessionToken else { return }
+                switch p.timeControlStatus {
+                case .playing:
+                    self.npIsPlaying = true
+                    self.emitPlayingChanged(true)
+                    self.refreshNowPlayingInfoDictionary()
+                case .paused:
+                    self.npIsPlaying = false
+                    self.emitPlayingChanged(false)
+                    self.refreshNowPlayingInfoDictionary()
+                default:
+                    break
+                }
+            }
+        }
+
+        let interval = CMTime(seconds: 0.2, preferredTimescale: 600)
+        timeObserver = avPlayer.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+            guard let self = self, self.playSessionToken == sessionToken else { return }
+            let sec = CMTimeGetSeconds(time)
+            guard sec.isFinite && sec >= 0 else { return }
+            let posMs = Int64((sec * 1000.0).rounded())
+            self.npPositionMs = posMs
+            if avPlayer.timeControlStatus == .playing {
+                self.channel?.invokeMethod("onPositionChanged", arguments: ["positionMs": posMs])
+            }
+        }
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleItemDidPlayToEnd(_:)),
+            name: .AVPlayerItemDidPlayToEndTime,
+            object: item
+        )
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleItemFailedToPlay(_:)),
+            name: .AVPlayerItemFailedToPlayToEndTime,
+            object: item
+        )
+    }
+
+    @objc private func handleItemDidPlayToEnd(_ notification: Notification) {
+        let item = notification.object as? AVPlayerItem
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let item = item, item === self.currentItem else { return }
+            self.npIsPlaying = false
+            self.emitPlayingChanged(false)
+            self.channel?.invokeMethod("onPlayerComplete", arguments: nil)
+        }
+    }
+
+    @objc private func handleItemFailedToPlay(_ notification: Notification) {
+        let item = notification.object as? AVPlayerItem
+        let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let item = item, item === self.currentItem else { return }
+            self.npIsPlaying = false
+            self.emitPlayingChanged(false)
+            self.emitPlaybackError(code: "PLAY_TO_END_FAILED", message: err?.localizedDescription ?? "音频流中断")
+        }
+    }
+
+    func pause() {
+        player?.pause()
+        npIsPlaying = false
+        emitPlayingChanged(false)
+        refreshNowPlayingInfoDictionary()
+    }
+
+    func resume() {
+        activateAudioSession()
+        player?.play()
+        npIsPlaying = true
+        emitPlayingChanged(true)
+        refreshNowPlayingInfoDictionary()
+    }
+
+    func stop() {
+        playSessionToken &+= 1
+        isPrepared = false
+        pendingSeekMs = nil
+        cleanupPlayerObservers()
+        player?.pause()
+        player?.replaceCurrentItem(with: nil)
+        currentItem = nil
+        npIsPlaying = false
+        emitPlayingChanged(false)
+        clearNowPlaying()
+    }
+
+    func seek(positionMs: Int64) {
+        let clampedMs = max(0, positionMs)
+        npPositionMs = clampedMs
+        guard isPrepared, let p = player else {
+            pendingSeekMs = clampedMs
+            return
+        }
+        let target = CMTime(value: clampedMs, timescale: 1000)
+        p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.channel?.invokeMethod("onPositionChanged", arguments: ["positionMs": clampedMs])
+                self.refreshNowPlayingInfoDictionary()
+            }
+        }
+    }
+
+    func setVolume(_ volume: Double) {
+        let clamped = Float(max(0.0, min(1.0, volume)))
+        currentVolume = clamped
+        player?.volume = clamped
+    }
+
+    // MARK: - 系统灵动岛 (iOS Dynamic Island) & macOS 控制中心 (Now Playing)
+
+    func updateNowPlaying(
+        title: String,
+        artist: String,
+        album: String,
+        coverUrl: String,
+        durationMs: Int64,
+        positionMs: Int64,
+        isPlaying: Bool? = nil
+    ) {
+        let coverChanged = coverUrl != npCoverUrl
+        npTitle = title
+        npArtist = artist
+        npAlbum = album
+        if durationMs > 0 { npDurationMs = durationMs }
+        if positionMs >= 0 { npPositionMs = positionMs }
+        if let playing = isPlaying {
+            npIsPlaying = playing
+        }
+
+        if coverChanged {
+            npCoverUrl = coverUrl
+            npArtwork = nil
+            if !coverUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if let cached = artworkCache.object(forKey: coverUrl as NSString) {
+                    npArtwork = cached
+                } else {
+                    fetchArtworkAsync(coverUrl: coverUrl)
+                }
+            }
+        }
+
+        if npIsPlaying {
+            activateAudioSession()
+        }
+        refreshNowPlayingInfoDictionary()
+    }
+
+    func updateTimelineOnly(positionMs: Int64, durationMs: Int64) {
+        if positionMs >= 0 { npPositionMs = positionMs }
+        if durationMs > 0 { npDurationMs = durationMs }
+        refreshNowPlayingInfoDictionary()
+    }
+
+    func updatePlaybackStateOnly(isPlaying: Bool) {
+        npIsPlaying = isPlaying
+        refreshNowPlayingInfoDictionary()
+    }
+
+    func clearNowPlaying() {
+        npIsPlaying = false
+        npTitle = ""
+        npArtist = ""
+        npAlbum = ""
+        npCoverUrl = ""
+        npArtwork = nil
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+        #if os(macOS)
+        MPNowPlayingInfoCenter.default().playbackState = .stopped
+        #endif
+    }
+
+    private func refreshNowPlayingInfoDictionary() {
+        guard !npTitle.isEmpty || !npArtist.isEmpty else { return }
+        var info: [String: Any] = [
+            MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
+            MPMediaItemPropertyTitle: npTitle,
+            MPMediaItemPropertyArtist: npArtist,
+            MPMediaItemPropertyAlbumTitle: npAlbum,
+            MPMediaItemPropertyPlaybackDuration: Double(max(0, npDurationMs)) / 1000.0,
+            MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(max(0, npPositionMs)) / 1000.0,
+            MPNowPlayingInfoPropertyPlaybackRate: npIsPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
+        ]
+        if let artwork = npArtwork {
+            info[MPMediaItemPropertyArtwork] = artwork
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+        #if os(macOS)
+        MPNowPlayingInfoCenter.default().playbackState = npIsPlaying ? .playing : .paused
+        #endif
+    }
+
+    private func fetchArtworkAsync(coverUrl: String) {
+        guard let url = resolveMediaURL(coverUrl) else { return }
+
+        let finishWithImage: (PlatformImage?) -> Void = { [weak self] img in
+            guard let self = self, let image = img else { return }
+            let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+            self.artworkCache.setObject(artwork, forKey: coverUrl as NSString)
+            DispatchQueue.main.async {
+                if self.npCoverUrl == coverUrl {
+                    self.npArtwork = artwork
+                    self.refreshNowPlayingInfoDictionary()
+                }
+            }
+        }
+
+        if url.isFileURL {
+            DispatchQueue.global(qos: .utility).async {
+                let image = PlatformImage(contentsOfFile: url.path)
+                finishWithImage(image)
+            }
+            return
+        }
+
+        var request = URLRequest(url: url, timeoutInterval: 8.0)
+        request.setValue(Self.desktopUserAgent, forHTTPHeaderField: "User-Agent")
+        URLSession.shared.dataTask(with: request) { data, _, _ in
+            guard let data = data, !data.isEmpty, let image = PlatformImage(data: data) else { return }
+            finishWithImage(image)
+        }.resume()
+    }
+
+    // MARK: - MPRemoteCommandCenter 锁屏 / 灵动岛 / 耳机远程指令
+
+    private func setupRemoteCommandsOnce() {
+        guard !remoteCommandsRegistered else { return }
+        remoteCommandsRegistered = true
+
+        let center = MPRemoteCommandCenter.shared()
+        center.playCommand.isEnabled = true
+        center.pauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.isEnabled = true
+        center.nextTrackCommand.isEnabled = true
+        center.previousTrackCommand.isEnabled = true
+        center.changePlaybackPositionCommand.isEnabled = true
+
+        center.playCommand.addTarget { [weak self] _ in
+            self?.dispatchMediaButton("play")
+            return .success
+        }
+        center.pauseCommand.addTarget { [weak self] _ in
+            self?.dispatchMediaButton("pause")
+            return .success
+        }
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            self?.dispatchMediaButton("togglePlay")
+            return .success
+        }
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            self?.dispatchMediaButton("next")
+            return .success
+        }
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            self?.dispatchMediaButton("previous")
+            return .success
+        }
+        center.changePlaybackPositionCommand.addTarget { [weak self] event in
+            guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else {
+                return .commandFailed
+            }
+            let ms = Int64((posEvent.positionTime * 1000.0).rounded())
+            self?.dispatchRemoteSeek(ms)
+            return .success
+        }
+    }
+
+    private func dispatchMediaButton(_ action: String) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.isAppleAudioActive, let ch = self.channel {
+                ch.invokeMethod("onMediaButton", arguments: ["action": action])
+            } else if let smtc = self.fallbackSmtcChannel {
+                smtc.invokeMethod("onButtonPressed", arguments: ["button": action.lowercased()])
+            } else {
+                self.channel?.invokeMethod("onMediaButton", arguments: ["action": action])
+            }
+        }
+    }
+
+    private func dispatchRemoteSeek(_ positionMs: Int64) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.isAppleAudioActive {
+                self.seek(positionMs: positionMs)
+                self.channel?.invokeMethod("onSeekTo", arguments: ["positionMs": positionMs])
+            } else if let smtc = self.fallbackSmtcChannel {
+                smtc.invokeMethod("onSeekRequested", arguments: ["positionMs": positionMs])
+            } else {
+                self.channel?.invokeMethod("onSeekTo", arguments: ["positionMs": positionMs])
+            }
+        }
+    }
+
+    // MARK: - iOS AVAudioSession 后台保活与耳机拔出/来电中断处理
+
+    private func setupAudioSessionIfNeeded() {
+        #if os(iOS)
+        activateAudioSession()
+        guard !audioSessionObserversRegistered else { return }
+        audioSessionObserversRegistered = true
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioSessionInterruption(_:)),
+            name: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleAudioSessionRouteChange(_:)),
+            name: AVAudioSession.routeChangeNotification,
+            object: AVAudioSession.sharedInstance()
+        )
+        #endif
+    }
+
+    private func activateAudioSession() {
+        #if os(iOS)
+        do {
+            let session = AVAudioSession.sharedInstance()
+            try session.setCategory(.playback, mode: .default, options: [])
+            try session.setActive(true)
+        } catch {}
+        #endif
+    }
+
+    #if os(iOS)
+    @objc private func handleAudioSessionInterruption(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let typeValue = userInfo[AVAudioSessionInterruptionTypeKey] as? UInt,
+              let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
+            return
+        }
+        let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            switch type {
+            case .began:
+                self.pause()
+                self.dispatchMediaButton("pause")
+            case .ended:
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                if options.contains(.shouldResume) {
+                    self.resume()
+                    self.dispatchMediaButton("play")
+                }
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    @objc private func handleAudioSessionRouteChange(_ notification: Notification) {
+        guard let userInfo = notification.userInfo,
+              let reasonValue = userInfo[AVAudioSessionRouteChangeReasonKey] as? UInt,
+              let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
+            return
+        }
+        if reason == .oldDeviceUnavailable {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.pause()
+                self.dispatchMediaButton("pause")
+            }
+        }
+    }
+    #endif
+
+    // MARK: - 辅助工具
+
+    private func resolveMediaURL(_ raw: String) -> URL? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if trimmed.hasPrefix("http://") || trimmed.hasPrefix("https://") {
+            return URL(string: trimmed)
+        }
+        if trimmed.hasPrefix("file://") {
+            return URL(string: trimmed)
+        }
+        return URL(fileURLWithPath: trimmed)
+    }
+
+    private func cleanupPlayerObservers() {
+        itemStatusObserver?.invalidate()
+        itemStatusObserver = nil
+        playerControlObserver?.invalidate()
+        playerControlObserver = nil
+        if let obs = timeObserver {
+            player?.removeTimeObserver(obs)
+            timeObserver = nil
+        }
+        if let item = currentItem {
+            NotificationCenter.default.removeObserver(self, name: .AVPlayerItemDidPlayToEndTime, object: item)
+            NotificationCenter.default.removeObserver(self, name: .AVPlayerItemFailedToPlayToEndTime, object: item)
+        }
+    }
+
+    private func emitPlayingChanged(_ isPlaying: Bool) {
+        channel?.invokeMethod("onPlayingChanged", arguments: ["isPlaying": isPlaying])
+    }
+
+    private func emitPlaybackError(code: String, message: String) {
+        channel?.invokeMethod("onPlaybackError", arguments: ["code": code, "message": message])
+    }
+
+    deinit {
+        cleanupPlayerObservers()
+        NotificationCenter.default.removeObserver(self)
+    }
+}
