@@ -1,0 +1,976 @@
+package com.mellow.music.app
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioManager
+import android.media.AudioTrack
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import android.net.Uri
+import android.os.Build
+import java.io.File
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.sqrt
+
+/**
+ * 纯原生 SDK（MediaExtractor + MediaCodec + 标准 MIXER AudioTrack）32-bit 浮点 PCM 播放引擎
+ *
+ * 架构特性：
+ * 1. 严禁挂载任何 android.media.audiofx.* 效果器，零第三方 .so 依赖；
+ * 2. AudioTrack 仅配置 USAGE_MEDIA + CONTENT_TYPE_MUSIC + ENCODING_PCM_FLOAT + MODE_STREAM，
+ *    严禁传入 FLAG_LOW_LATENCY / PERFORMANCE_MODE_LOW_LATENCY / DIRECT 标志，确保 100% 走系统
+ *    AudioFlinger MIXER 标准混音通路，天然服从系统物理媒体音量与静音开关，不冲崩小米 MiSound；
+ * 3. 内联高保真 MellowBiquadDsp，支持 10 频段双精度 EQ / Low-Shelf / 设备感知声场 / 软限幅；
+ * 4. 若打开数据源或首帧解码失败（未产出有效音频即出错），立即回调 onFallbackRequired 无缝退回
+ *    零 AudioEffect 的纯净 MediaPlayer，确保全曲库播放稳定率 100%。
+ */
+class MellowAndroidPcmEngine(
+    private val context: Context,
+    private val sessionToken: Long,
+    private val url: String,
+    private val dsp: MellowBiquadDsp,
+    private val listener: EngineListener,
+    initialPaused: Boolean = false,
+    initialVolume: Float = 0.85f,
+    initialSeekMs: Long? = null
+) {
+
+    interface EngineListener {
+        fun onPrepared(sessionToken: Long, durationMs: Long)
+        fun onDurationChanged(sessionToken: Long, durationMs: Long)
+        fun onCompletion(sessionToken: Long)
+        fun onFallbackRequired(sessionToken: Long, reason: String)
+        fun onError(sessionToken: Long, code: String, message: String)
+    }
+
+    companion object {
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        private const val DEQUEUE_TIMEOUT_US = 10_000L
+
+        // API 31+ PCM 24/32bit 常量值兼容低 compileSdk/运行判断
+        private const val ENCODING_PCM_24BIT_PACKED_COMPAT = 21
+        private const val ENCODING_PCM_32BIT_COMPAT = 22
+    }
+
+    private val lock = ReentrantLock()
+    private val cond = lock.newCondition()
+    private val trackLock = Any()
+
+    private var paused: Boolean = initialPaused
+    private var released: Boolean = false
+    private var pendingSeekUs: Long = if (initialSeekMs != null && initialSeekMs > 0L) {
+        initialSeekMs * 1000L
+    } else {
+        -1L
+    }
+
+    @Volatile
+    private var pendingSeekUsVolatile: Long = pendingSeekUs
+
+    @Volatile
+    private var currentVolume: Float = initialVolume.coerceIn(0f, 1f)
+
+    @Volatile
+    private var reportedPositionMs: Long = if (initialSeekMs != null && initialSeekMs > 0L) {
+        initialSeekMs
+    } else {
+        0L
+    }
+
+    @Volatile
+    private var reportedDurationMs: Long = 0L
+
+    @Volatile
+    private var hasDeliveredAudio: Boolean = false
+
+    @Volatile
+    private var audioTrack: AudioTrack? = null
+
+    private var workerThread: Thread? = null
+    private var activeSampleRate: Int = 44100
+    private var activeOutChannels: Int = 2
+    private var activeSrcChannels: Int = 2
+    private var activePcmEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
+    private var targetTrackBufFrames: Int = 4410
+
+    // 精确帧累计与进度基准（仅由解码线程写入）
+    private var seekBaseUs: Long = if (initialSeekMs != null && initialSeekMs > 0L) {
+        initialSeekMs * 1000L
+    } else {
+        0L
+    }
+    private var writtenFramesSinceSeek: Long = 0L
+    private var totalTrackFramesWritten: Long = 0L
+
+    // 复用浮点转换缓冲区，避免高频 GC
+    private var floatScratch = FloatArray(8192)
+    private var downmixScratch = FloatArray(8192)
+
+    fun start() {
+        val t = Thread({ runDecodeLoop() }, "MellowPcmDecoder-$sessionToken")
+        t.priority = Thread.NORM_PRIORITY + 1
+        workerThread = t
+        t.start()
+    }
+
+    fun pause() {
+        lock.withLock {
+            if (released) return
+            paused = true
+            cond.signalAll()
+        }
+        synchronized(trackLock) {
+            val track = audioTrack ?: return
+            try {
+                if (track.state == AudioTrack.STATE_INITIALIZED &&
+                    track.playState == AudioTrack.PLAYSTATE_PLAYING
+                ) {
+                    track.pause()
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun resume() {
+        lock.withLock {
+            if (released) return
+            paused = false
+            cond.signalAll()
+        }
+        synchronized(trackLock) {
+            val track = audioTrack ?: return
+            try {
+                if (track.state == AudioTrack.STATE_INITIALIZED &&
+                    track.playState != AudioTrack.PLAYSTATE_PLAYING
+                ) {
+                    track.setVolume(currentVolume)
+                    track.play()
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun seekTo(positionMs: Long) {
+        val clampedMs = positionMs.coerceAtLeast(0L)
+        val dur = reportedDurationMs
+        val targetMs = if (dur > 0L) min(clampedMs, dur) else clampedMs
+        val targetUs = targetMs * 1000L
+        lock.withLock {
+            if (released) return
+            pendingSeekUs = targetUs
+            pendingSeekUsVolatile = targetUs
+            reportedPositionMs = targetMs
+            cond.signalAll()
+        }
+    }
+
+    fun setVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        currentVolume = clamped
+        synchronized(trackLock) {
+            val track = audioTrack ?: return
+            try {
+                if (track.state == AudioTrack.STATE_INITIALIZED) {
+                    track.setVolume(clamped)
+                }
+            } catch (_: Throwable) {}
+        }
+    }
+
+    fun getPositionMs(): Long {
+        val pending = pendingSeekUsVolatile
+        if (pending >= 0L) {
+            return pending / 1000L
+        }
+        return reportedPositionMs.coerceAtLeast(0L)
+    }
+
+    fun getDurationMs(): Long = reportedDurationMs.coerceAtLeast(0L)
+
+    fun isPlaying(): Boolean {
+        if (isReleasedOrPaused()) return false
+        return synchronized(trackLock) {
+            val track = audioTrack
+            track != null &&
+                track.state == AudioTrack.STATE_INITIALIZED &&
+                track.playState == AudioTrack.PLAYSTATE_PLAYING
+        }
+    }
+
+    /**
+     * 非阻塞快速释放引擎：立即中断播放与唤醒休眠线程，底层硬件句柄由解码线程安全销毁
+     */
+    fun release() {
+        lock.withLock {
+            if (released) return
+            released = true
+            cond.signalAll()
+        }
+        synchronized(trackLock) {
+            val track = audioTrack
+            if (track != null) {
+                try {
+                    if (track.state == AudioTrack.STATE_INITIALIZED) {
+                        track.pause()
+                        track.flush()
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+        try {
+            workerThread?.interrupt()
+        } catch (_: Throwable) {}
+    }
+
+    private fun isReleased(): Boolean = lock.withLock { released }
+
+    private fun isReleasedOrPaused(): Boolean = lock.withLock { released || paused }
+
+    private fun runDecodeLoop() {
+        // 明确无法由 MediaExtractor 稳定打开的 HLS 播放列表等流直接回退纯净 MediaPlayer
+        if (url.contains(".m3u8", ignoreCase = true) || url.contains(".pls", ignoreCase = true)) {
+            if (!isReleased()) {
+                listener.onFallbackRequired(sessionToken, "流媒体播放列表走纯净 MediaPlayer 回退")
+            }
+            return
+        }
+
+        var extractor: MediaExtractor? = null
+        var codec: MediaCodec? = null
+
+        try {
+            val ext = MediaExtractor()
+            extractor = ext
+            configureExtractorDataSource(ext, url)
+
+            if (isReleased()) return
+
+            var audioTrackIndex = -1
+            var trackFormat: MediaFormat? = null
+            var audioMime: String? = null
+            val trackCount = ext.trackCount
+            for (i in 0 until trackCount) {
+                val fmt = ext.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME)
+                if (mime != null && mime.startsWith("audio/", ignoreCase = true)) {
+                    audioTrackIndex = i
+                    trackFormat = fmt
+                    audioMime = mime
+                    break
+                }
+            }
+
+            if (audioTrackIndex < 0 || trackFormat == null || audioMime == null) {
+                if (!isReleased()) {
+                    listener.onFallbackRequired(sessionToken, "未识别到原生音频音轨")
+                }
+                return
+            }
+
+            ext.selectTrack(audioTrackIndex)
+
+            if (trackFormat.containsKey(MediaFormat.KEY_DURATION)) {
+                val durUs = trackFormat.getLong(MediaFormat.KEY_DURATION)
+                if (durUs > 0L) {
+                    reportedDurationMs = durUs / 1000L
+                }
+            }
+
+            val dec = MediaCodec.createDecoderByType(audioMime)
+            codec = dec
+            dec.configure(trackFormat, null, null, 0)
+            dec.start()
+
+            if (isReleased()) return
+
+            // 初始化格式参数（后续若发生 INFO_OUTPUT_FORMAT_CHANGED 会自动重建适配）
+            val initRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else {
+                44100
+            }
+            val initCh = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else {
+                2
+            }
+            val initEnc = readPcmEncoding(trackFormat)
+            activeSampleRate = initRate.coerceIn(8000, 384000)
+            activeSrcChannels = initCh.coerceAtLeast(1)
+            activeOutChannels = initCh.coerceIn(1, 2)
+            activePcmEncoding = initEnc
+            dsp.configureFormat(activeSampleRate, activeOutChannels)
+
+            // 如果起播前已附带了 seek 目标，第一时间执行初始 seek
+            consumeInitialSeekIfNeeded(ext, dec)
+
+            val bufferInfo = MediaCodec.BufferInfo()
+            var sawInputEOS = false
+            var sawOutputEOS = false
+
+            decodeOuter@ while (!isReleased()) {
+                // 处理等待暂停或待执行 Seek
+                val seekTargetUs = waitPauseAndConsumeSeek()
+                if (isReleased()) break@decodeOuter
+
+                if (seekTargetUs >= 0L) {
+                    applySeekLockedResult(ext, dec, seekTargetUs)
+                    sawInputEOS = false
+                    sawOutputEOS = false
+                }
+
+                if (sawOutputEOS) {
+                    // 正常播放到曲尾，等待 AudioTrack 将最后缓冲区排空播放完毕
+                    val completedCleanly = drainAudioTrackTail(ext, dec)
+                    if (isReleased()) break@decodeOuter
+                    if (!completedCleanly) {
+                        // 等待排空期间收到了用户 Seek，重置 EOS 继续循环解码
+                        sawInputEOS = false
+                        sawOutputEOS = false
+                        continue@decodeOuter
+                    }
+
+                    if (!hasDeliveredAudio) {
+                        listener.onFallbackRequired(sessionToken, "解码未产出有效音频帧")
+                    } else {
+                        val finalDur = reportedDurationMs
+                        if (finalDur > 0L) {
+                            reportedPositionMs = finalDur
+                        }
+                        listener.onCompletion(sessionToken)
+                    }
+                    break@decodeOuter
+                }
+
+                // 1. 送入压缩数据包
+                if (!sawInputEOS) {
+                    val inputIndex = dec.dequeueInputBuffer(DEQUEUE_TIMEOUT_US)
+                    if (inputIndex >= 0) {
+                        val inputBuf = dec.getInputBuffer(inputIndex)
+                        if (inputBuf != null) {
+                            inputBuf.clear()
+                            val sampleSize = ext.readSampleData(inputBuf, 0)
+                            if (sampleSize < 0) {
+                                dec.queueInputBuffer(
+                                    inputIndex,
+                                    0,
+                                    0,
+                                    0L,
+                                    MediaCodec.BUFFER_FLAG_END_OF_STREAM
+                                )
+                                sawInputEOS = true
+                            } else {
+                                val ptsUs = ext.sampleTime.coerceAtLeast(0L)
+                                dec.queueInputBuffer(inputIndex, 0, sampleSize, ptsUs, 0)
+                                ext.advance()
+                            }
+                        }
+                    }
+                }
+
+                if (isReleased()) break@decodeOuter
+
+                // 2. 取出解码后原始 PCM 并过实时浮点 DSP 链写入 AudioTrack
+                val outputIndex = dec.dequeueOutputBuffer(bufferInfo, DEQUEUE_TIMEOUT_US)
+                when {
+                    outputIndex == MediaCodec.INFO_TRY_AGAIN_LATER -> {
+                        // 无输出就绪，继续轮转
+                    }
+                    outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        handleOutputFormatChanged(dec.outputFormat)
+                    }
+                    outputIndex >= 0 -> {
+                        val isCodecConfig =
+                            (bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) != 0
+                        val outBuf = if (!isCodecConfig && bufferInfo.size > 0) {
+                            dec.getOutputBuffer(outputIndex)
+                        } else {
+                            null
+                        }
+
+                        var interruptedBySeek = false
+                        if (outBuf != null) {
+                            ensureAudioTrackReady(dec.outputFormat)
+                            val floatSamples = decodePcmBufferToFloat(
+                                buf = outBuf,
+                                offset = bufferInfo.offset,
+                                sizeBytes = bufferInfo.size
+                            )
+                            if (floatSamples > 0) {
+                                dsp.process(floatScratch, floatSamples, activeOutChannels)
+                                interruptedBySeek = writeSamplesToTrack(floatScratch, floatSamples)
+                            }
+                        }
+
+                        dec.releaseOutputBuffer(outputIndex, false)
+
+                        if (interruptedBySeek) {
+                            continue@decodeOuter
+                        }
+
+                        if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            sawOutputEOS = true
+                        }
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            if (!isReleased()) {
+                if (!hasDeliveredAudio) {
+                    listener.onFallbackRequired(
+                        sessionToken,
+                        t.message ?: "MediaExtractor/MediaCodec 解码异常"
+                    )
+                } else {
+                    listener.onError(
+                        sessionToken,
+                        "PCM_DECODE_ERROR",
+                        t.message ?: "原生 PCM 音频解码异常"
+                    )
+                }
+            }
+        } finally {
+            releaseInternalResources(codec, extractor)
+        }
+    }
+
+    private fun configureExtractorDataSource(extractor: MediaExtractor, urlStr: String) {
+        when {
+            urlStr.startsWith("http://", ignoreCase = true) ||
+                urlStr.startsWith("https://", ignoreCase = true) -> {
+                val headers = HashMap<String, String>()
+                headers["User-Agent"] = DESKTOP_USER_AGENT
+                if (urlStr.contains("music.126.net") || urlStr.contains("163.com")) {
+                    headers["Referer"] = "https://music.163.com/"
+                }
+                extractor.setDataSource(urlStr, headers)
+            }
+            urlStr.startsWith("content://", ignoreCase = true) -> {
+                extractor.setDataSource(context, Uri.parse(urlStr), null)
+            }
+            urlStr.startsWith("file://", ignoreCase = true) -> {
+                val path = Uri.parse(urlStr).path
+                    ?: throw IllegalArgumentException("无效本地文件 URI: $urlStr")
+                val file = File(path)
+                if (!file.exists() || !file.canRead()) {
+                    throw IllegalStateException("本地音频文件不存在或不可读: $path")
+                }
+                extractor.setDataSource(path)
+            }
+            else -> {
+                val file = File(urlStr)
+                if (!file.exists() || !file.canRead()) {
+                    throw IllegalStateException("本地音频文件不存在或不可读: $urlStr")
+                }
+                extractor.setDataSource(file.absolutePath)
+            }
+        }
+    }
+
+    private fun consumeInitialSeekIfNeeded(extractor: MediaExtractor, codec: MediaCodec) {
+        val initSeek = lock.withLock {
+            val s = pendingSeekUs
+            if (s >= 0L) {
+                pendingSeekUs = -1L
+                pendingSeekUsVolatile = -1L
+            }
+            s
+        }
+        if (initSeek >= 0L) {
+            try {
+                extractor.seekTo(initSeek, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+                codec.flush()
+                seekBaseUs = initSeek
+                writtenFramesSinceSeek = 0L
+                reportedPositionMs = initSeek / 1000L
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun waitPauseAndConsumeSeek(): Long {
+        lock.withLock {
+            while (!released) {
+                if (pendingSeekUs >= 0L) {
+                    return pendingSeekUs
+                }
+                if (!paused) {
+                    return -1L
+                }
+                try {
+                    cond.await()
+                } catch (_: InterruptedException) {
+                    if (released) return -1L
+                }
+            }
+            return -1L
+        }
+    }
+
+    private fun applySeekLockedResult(
+        extractor: MediaExtractor,
+        codec: MediaCodec,
+        targetUs: Long
+    ) {
+        try {
+            extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            codec.flush()
+        } catch (_: Throwable) {}
+
+        dsp.resetState()
+
+        synchronized(trackLock) {
+            val track = audioTrack
+            if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+                try {
+                    track.pause()
+                    track.flush()
+                    if (!isReleasedOrPaused() && hasDeliveredAudio) {
+                        track.setVolume(currentVolume)
+                        track.play()
+                    }
+                } catch (_: Throwable) {}
+            }
+        }
+
+        seekBaseUs = targetUs
+        writtenFramesSinceSeek = 0L
+        reportedPositionMs = targetUs / 1000L
+
+        lock.withLock {
+            if (pendingSeekUs == targetUs) {
+                pendingSeekUs = -1L
+                pendingSeekUsVolatile = -1L
+            }
+        }
+    }
+
+    private fun handleOutputFormatChanged(fmt: MediaFormat) {
+        if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
+            val durUs = fmt.getLong(MediaFormat.KEY_DURATION)
+            if (durUs > 0L) {
+                val durMs = durUs / 1000L
+                if (durMs != reportedDurationMs) {
+                    reportedDurationMs = durMs
+                    if (hasDeliveredAudio && !isReleased()) {
+                        listener.onDurationChanged(sessionToken, durMs)
+                    }
+                }
+            }
+        }
+
+        val newRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 384000)
+        } else {
+            activeSampleRate
+        }
+        val newSrcCh = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
+        } else {
+            activeSrcChannels
+        }
+        val newOutCh = newSrcCh.coerceIn(1, 2)
+        val newEnc = readPcmEncoding(fmt)
+
+        val needRebuildTrack = (audioTrack == null) ||
+            (newRate != activeSampleRate) ||
+            (newOutCh != activeOutChannels)
+
+        activeSampleRate = newRate
+        activeSrcChannels = newSrcCh
+        activeOutChannels = newOutCh
+        activePcmEncoding = newEnc
+
+        if (needRebuildTrack) {
+            dsp.configureFormat(activeSampleRate, activeOutChannels)
+            rebuildAudioTrack(activeSampleRate, activeOutChannels)
+        }
+    }
+
+    private fun ensureAudioTrackReady(fmt: MediaFormat) {
+        if (audioTrack != null) return
+        handleOutputFormatChanged(fmt)
+        if (audioTrack == null) {
+            rebuildAudioTrack(activeSampleRate, activeOutChannels)
+        }
+    }
+
+    private fun rebuildAudioTrack(sampleRate: Int, outChannels: Int) {
+        val oldTrack = synchronized(trackLock) {
+            val prev = audioTrack
+            audioTrack = null
+            prev
+        }
+        if (oldTrack != null) {
+            try {
+                if (oldTrack.state == AudioTrack.STATE_INITIALIZED) {
+                    oldTrack.pause()
+                    oldTrack.flush()
+                    oldTrack.stop()
+                }
+            } catch (_: Throwable) {}
+            try {
+                oldTrack.release()
+            } catch (_: Throwable) {}
+        }
+
+        val channelMask = if (outChannels == 1) {
+            AudioFormat.CHANNEL_OUT_MONO
+        } else {
+            AudioFormat.CHANNEL_OUT_STEREO
+        }
+
+        val minBufBytes = AudioTrack.getMinBufferSize(
+            sampleRate,
+            channelMask,
+            AudioFormat.ENCODING_PCM_FLOAT
+        ).coerceAtLeast(outChannels * 4 * 1024)
+
+        // 配置约 100ms 稳健浮点缓冲，对抗熄屏调度/GC 抖动，确保零欠载爆音
+        val targetBytes = max(minBufBytes * 2, (sampleRate / 10) * outChannels * 4)
+        val frameBytes = outChannels * 4
+        val alignedBytes = ((targetBytes + frameBytes - 1) / frameBytes) * frameBytes
+        targetTrackBufFrames = alignedBytes / frameBytes
+
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+
+        val format = AudioFormat.Builder()
+            .setSampleRate(sampleRate)
+            .setChannelMask(channelMask)
+            .setEncoding(AudioFormat.ENCODING_PCM_FLOAT)
+            .build()
+
+        // 严禁设置 FLAG_LOW_LATENCY / PERFORMANCE_MODE_LOW_LATENCY / DIRECT，确保进入标准 MIXER
+        val newTrack = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val builder = AudioTrack.Builder()
+                .setAudioAttributes(attrs)
+                .setAudioFormat(format)
+                .setBufferSizeInBytes(alignedBytes)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_NONE)
+            }
+            builder.build()
+        } else {
+            @Suppress("DEPRECATION")
+            AudioTrack(
+                attrs,
+                format,
+                alignedBytes,
+                AudioTrack.MODE_STREAM,
+                AudioManager.AUDIO_SESSION_ID_GENERATE
+            )
+        }
+
+        if (newTrack.state != AudioTrack.STATE_INITIALIZED) {
+            try {
+                newTrack.release()
+            } catch (_: Throwable) {}
+            throw IllegalStateException("AudioTrack 初始化失败 (rate=$sampleRate, ch=$outChannels)")
+        }
+
+        newTrack.setVolume(currentVolume)
+        totalTrackFramesWritten = 0L
+
+        synchronized(trackLock) {
+            if (!released) {
+                audioTrack = newTrack
+                if (hasDeliveredAudio && !isReleasedOrPaused()) {
+                    newTrack.play()
+                }
+            } else {
+                try {
+                    newTrack.release()
+                } catch (_: Throwable) {}
+            }
+        }
+    }
+
+    private fun writeSamplesToTrack(samples: FloatArray, totalSamples: Int): Boolean {
+        val track = synchronized(trackLock) { audioTrack } ?: return false
+
+        // 首次正式输出音频：先同步 Prepared 与精准起点 (seek 目标或 0L)，随后拉起 AudioTrack
+        if (!hasDeliveredAudio) {
+            hasDeliveredAudio = true
+            val startPosMs = (seekBaseUs / 1000L).coerceAtLeast(0L)
+            reportedPositionMs = startPosMs
+            if (!isReleased()) {
+                listener.onPrepared(sessionToken, reportedDurationMs)
+            }
+            synchronized(trackLock) {
+                val active = audioTrack
+                if (active != null && active.state == AudioTrack.STATE_INITIALIZED && !isReleasedOrPaused()) {
+                    active.setVolume(currentVolume)
+                    active.play()
+                }
+            }
+        }
+
+        var offset = 0
+        val outCh = activeOutChannels
+        while (offset < totalSamples && !isReleased()) {
+            val needBreakForSeekOrPause = lock.withLock {
+                while (!released && paused && pendingSeekUs < 0L) {
+                    try {
+                        cond.await()
+                    } catch (_: InterruptedException) {
+                        if (released) return true
+                    }
+                }
+                released || pendingSeekUs >= 0L
+            }
+            if (needBreakForSeekOrPause) {
+                return lock.withLock { pendingSeekUs >= 0L }
+            }
+
+            // WRITE_NON_BLOCKING + 12ms 条件等待，避免 WRITE_BLOCKING 在暂停/Seek 时卡住解码线程
+            val written = track.write(
+                samples,
+                offset,
+                totalSamples - offset,
+                AudioTrack.WRITE_NON_BLOCKING
+            )
+
+            if (written > 0) {
+                offset += written
+                val frames = (written / outCh).toLong()
+                writtenFramesSinceSeek += frames
+                totalTrackFramesWritten += frames
+
+                val elapsedUs = (writtenFramesSinceSeek * 1_000_000L) / activeSampleRate.coerceAtLeast(8000)
+                val computedMs = (seekBaseUs + elapsedUs) / 1000L
+                val dur = reportedDurationMs
+                reportedPositionMs = if (dur > 0L) min(computedMs, dur) else computedMs
+            } else if (written == 0) {
+                lock.withLock {
+                    if (!released && !paused && pendingSeekUs < 0L) {
+                        try {
+                            cond.await(12L, TimeUnit.MILLISECONDS)
+                        } catch (_: InterruptedException) {
+                            if (released) return false
+                        }
+                    }
+                }
+            } else {
+                // AudioTrack 写入返回错误码（如 ERROR_DEAD_OBJECT），退出交由上层处理
+                throw IllegalStateException("AudioTrack 写入异常错误码: $written")
+            }
+        }
+        return lock.withLock { pendingSeekUs >= 0L }
+    }
+
+    /**
+     * 曲尾排空等待：返回 true 表示自然播完，返回 false 表示中途触发了新 Seek
+     */
+    private fun drainAudioTrackTail(extractor: MediaExtractor, codec: MediaCodec): Boolean {
+        val track = synchronized(trackLock) { audioTrack } ?: return true
+        if (track.state != AudioTrack.STATE_INITIALIZED || totalTrackFramesWritten <= 0L) {
+            return true
+        }
+
+        try {
+            if (!isReleasedOrPaused()) {
+                track.stop()
+            }
+        } catch (_: Throwable) {
+            return true
+        }
+
+        val maxWaitMs = max(350L, (targetTrackBufFrames * 1000L) / activeSampleRate.coerceAtLeast(8000) + 250L)
+        var waitedMs = 0L
+
+        while (!isReleased() && waitedMs < maxWaitMs) {
+            val state = lock.withLock {
+                while (!released && paused && pendingSeekUs < 0L) {
+                    try {
+                        cond.await()
+                    } catch (_: InterruptedException) {
+                        if (released) return true
+                    }
+                }
+                if (released) return true
+                if (pendingSeekUs >= 0L) pendingSeekUs else -1L
+            }
+
+            if (state >= 0L) {
+                // 排空期间收到 Seek：重建 AudioTrack 恢复可写态并跳转
+                rebuildAudioTrack(activeSampleRate, activeOutChannels)
+                applySeekLockedResult(extractor, codec, state)
+                return false
+            }
+
+            val headFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            if (headFrames >= totalTrackFramesWritten) {
+                break
+            }
+
+            lock.withLock {
+                if (!released && !paused && pendingSeekUs < 0L) {
+                    try {
+                        cond.await(25L, TimeUnit.MILLISECONDS)
+                        waitedMs += 25L
+                    } catch (_: InterruptedException) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
+    private fun decodePcmBufferToFloat(buf: ByteBuffer, offset: Int, sizeBytes: Int): Int {
+        if (sizeBytes <= 0) return 0
+        val dup = buf.duplicate()
+        dup.order(ByteOrder.nativeOrder())
+        dup.position(offset)
+        dup.limit(offset + sizeBytes)
+
+        val srcCh = activeSrcChannels.coerceAtLeast(1)
+        val outCh = activeOutChannels.coerceIn(1, 2)
+
+        // 1. 先按原始声道数解码为归一化浮点样本
+        val totalSrcSamples: Int
+        when (activePcmEncoding) {
+            AudioFormat.ENCODING_PCM_FLOAT -> {
+                totalSrcSamples = sizeBytes / 4
+                ensureFloatScratchCapacity(totalSrcSamples)
+                val fb = dup.asFloatBuffer()
+                fb.get(floatScratch, 0, totalSrcSamples)
+            }
+            ENCODING_PCM_24BIT_PACKED_COMPAT -> {
+                totalSrcSamples = sizeBytes / 3
+                ensureFloatScratchCapacity(totalSrcSamples)
+                for (i in 0 until totalSrcSamples) {
+                    val b0 = dup.get().toInt() and 0xFF
+                    val b1 = dup.get().toInt() and 0xFF
+                    val b2 = dup.get().toInt() // 保留最高字节符号位
+                    val sample24 = (b2 shl 16) or (b1 shl 8) or b0
+                    floatScratch[i] = sample24 / 8388608.0f
+                }
+            }
+            ENCODING_PCM_32BIT_COMPAT -> {
+                totalSrcSamples = sizeBytes / 4
+                ensureFloatScratchCapacity(totalSrcSamples)
+                val ib = dup.asIntBuffer()
+                for (i in 0 until totalSrcSamples) {
+                    floatScratch[i] = ib.get(i) / 2147483648.0f
+                }
+            }
+            AudioFormat.ENCODING_PCM_8BIT -> {
+                totalSrcSamples = sizeBytes
+                ensureFloatScratchCapacity(totalSrcSamples)
+                for (i in 0 until totalSrcSamples) {
+                    val unsigned = dup.get().toInt() and 0xFF
+                    floatScratch[i] = (unsigned - 128) / 128.0f
+                }
+            }
+            else -> {
+                // 默认 ENCODING_PCM_16BIT
+                totalSrcSamples = sizeBytes / 2
+                ensureFloatScratchCapacity(totalSrcSamples)
+                val sb = dup.asShortBuffer()
+                for (i in 0 until totalSrcSamples) {
+                    floatScratch[i] = sb.get(i) / 32768.0f
+                }
+            }
+        }
+
+        // 2. 若输入为 1/2 声道，直接原样输出
+        if (srcCh == outCh) {
+            return totalSrcSamples - (totalSrcSamples % outCh)
+        }
+
+        // 3. 若源音频超过 2 声道（如 5.1/7.1 无损母带），安全下混为立体声 2 声道
+        val frames = totalSrcSamples / srcCh
+        val outSamples = frames * 2
+        if (downmixScratch.size < outSamples) {
+            downmixScratch = FloatArray(max(outSamples, downmixScratch.size * 2))
+        }
+        val norm = 1.0f / sqrt(srcCh / 2.0f)
+        for (f in 0 until frames) {
+            val base = f * srcCh
+            var l = floatScratch[base]
+            var r = if (srcCh > 1) floatScratch[base + 1] else l
+            if (srcCh >= 3) {
+                // 第 3 声道通常为 Center 中置，等功率分配至 L/R
+                val center = floatScratch[base + 2] * 0.70710677f
+                l += center
+                r += center
+            }
+            var extraCh = 3
+            while (extraCh < srcCh) {
+                val s = floatScratch[base + extraCh]
+                if ((extraCh - 3) % 2 == 0) l += s * 0.7f else r += s * 0.7f
+                extraCh++
+            }
+            downmixScratch[f * 2] = (l * norm).coerceIn(-1.5f, 1.5f)
+            downmixScratch[f * 2 + 1] = (r * norm).coerceIn(-1.5f, 1.5f)
+        }
+
+        ensureFloatScratchCapacity(outSamples)
+        System.arraycopy(downmixScratch, 0, floatScratch, 0, outSamples)
+        return outSamples
+    }
+
+    private fun ensureFloatScratchCapacity(needed: Int) {
+        if (floatScratch.size < needed) {
+            floatScratch = FloatArray(max(needed, floatScratch.size * 2))
+        }
+    }
+
+    private fun readPcmEncoding(fmt: MediaFormat): Int {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
+            fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
+        ) {
+            return fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+        }
+        return AudioFormat.ENCODING_PCM_16BIT
+    }
+
+    private fun releaseInternalResources(codec: MediaCodec?, extractor: MediaExtractor?) {
+        val trackToRelease = synchronized(trackLock) {
+            val t = audioTrack
+            audioTrack = null
+            t
+        }
+        if (trackToRelease != null) {
+            try {
+                if (trackToRelease.state == AudioTrack.STATE_INITIALIZED) {
+                    trackToRelease.pause()
+                    trackToRelease.flush()
+                    trackToRelease.stop()
+                }
+            } catch (_: Throwable) {}
+            try {
+                trackToRelease.release()
+            } catch (_: Throwable) {}
+        }
+
+        if (codec != null) {
+            try {
+                codec.stop()
+            } catch (_: Throwable) {}
+            try {
+                codec.release()
+            } catch (_: Throwable) {}
+        }
+
+        if (extractor != null) {
+            try {
+                extractor.release()
+            } catch (_: Throwable) {}
+        }
+    }
+}

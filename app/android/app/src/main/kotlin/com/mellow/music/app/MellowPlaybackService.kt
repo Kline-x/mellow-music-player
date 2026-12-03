@@ -15,14 +15,12 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.MediaPlayer
-import android.media.audiofx.BassBoost
-import android.media.audiofx.DynamicsProcessing
-import android.media.audiofx.Equalizer
-import android.media.audiofx.Virtualizer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
@@ -45,21 +43,21 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
-import kotlin.math.roundToInt
 
 /**
- * Android 原生音频播放、硬件 DSP 音效与系统超级岛/原子岛前台服务
+ * Android 原生音频播放、32-bit 浮点实时 PCM DSP 与系统超级岛/原子岛前台服务
  *
- * 架构职责：
- * 1. 托管 android.media.MediaPlayer（支持 HTTP/HTTPS 与本地文件路径异步解码起播）；
- * 2. 基于真实 audioSessionId 挂载硬件实时音效链：
- *    - API 28+ DynamicsProcessing（10 频段 PreEq + 防削顶 Limiter）
- *    - API 24~27 Equalizer 回退映射
- *    - BassBoost（0..1000）与 Virtualizer（0..1000）
- * 3. 维护规范 MediaSession + Notification.MediaStyle（512x512 专辑封面、全量动作掩码、
- *    小米澎湃超级岛 miui.focus.param.media 扩展、状态栏歌词静默 ticker）。
+ * 核心架构与合规准则：
+ * 1. 彻底移除所有 android.media.audiofx.*（DynamicsProcessing/Equalizer/BassBoost/Virtualizer），
+ *    确保任何 sessionId 上第三方 AudioEffect 数量恒为 0，100% 走系统 AudioFlinger MIXER 标准通路，
+ *    天然服从系统媒体音量与静音按键，完整保护小米 MiSound 外放调教；
+ * 2. 主引擎采用纯原生 SDK MellowAndroidPcmEngine（MediaExtractor + MediaCodec + 标准 MIXER AudioTrack）
+ *    并内联 MellowBiquadDsp 双精度浮点实时声学处理链；
+ * 3. 若特殊音频流在主引擎打开或未产出有效音频前出错，自动无缝退回至零 AudioEffect 的纯净 MediaPlayer；
+ * 4. 严格管理切歌初态 0L 进度与每 1200ms / 时长变更 MediaSession 同步，根治系统通知栏/超级岛进度满格问题。
  */
 class MellowPlaybackService : Service() {
 
@@ -91,17 +89,9 @@ class MellowPlaybackService : Service() {
         private const val FLAG_ONLY_UPDATE_TICKER = 0x02000000
 
         private const val PROGRESS_INTERVAL_MS = 200L
+        private const val MEDIA_SESSION_SYNC_INTERVAL_MS = 1200L
         private const val COVER_SIZE_PX = 512
-
-        // 10 频段标准中心频率（Hz）：31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000
-        private val BAND_CENTER_FREQS = floatArrayOf(
-            31f, 62f, 125f, 250f, 500f, 1000f, 2000f, 4000f, 8000f, 16000f
-        )
-
-        // DynamicsProcessing PreEq 各频段上限截止频率（按几何中点精确包裹 10 个倍频程频点）
-        private val BAND_CUTOFF_FREQS = floatArrayOf(
-            44f, 88f, 177f, 354f, 707f, 1414f, 2828f, 5657f, 11314f, 20000f
-        )
+        private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
 
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
@@ -121,14 +111,23 @@ class MellowPlaybackService : Service() {
     private lateinit var notificationManager: NotificationManager
     private lateinit var audioManager: AudioManager
     private lateinit var mediaSession: MediaSession
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var audioDeviceCallback: AudioDeviceCallback? = null
 
-    private var mediaPlayer: MediaPlayer? = null
-    private var attachedAudioSessionId: Int = 0
+    // 原生浮点 PCM 引擎与零 AudioEffect 回退 MediaPlayer
+    private val dsp = MellowBiquadDsp()
+    private var pcmEngine: MellowAndroidPcmEngine? = null
+    private var fallbackMediaPlayer: MediaPlayer? = null
+    private var usingFallbackPlayer: Boolean = false
+    private var currentPlayUrl: String = ""
+
     private var isPrepared: Boolean = false
     private var isPreparing: Boolean = false
+    private var wantToPlay: Boolean = false
     private var isForegroundActive: Boolean = false
     private var playSessionToken: Long = 0L
     private var pendingSeekMs: Long? = null
+    private var hasSeekedInCurrentSession: Boolean = false
     private var currentVolume: Float = 0.85f
 
     // 音频焦点状态
@@ -137,18 +136,13 @@ class MellowPlaybackService : Service() {
     private var pausedByFocusLoss: Boolean = false
     private var isBecomingNoisyRegistered: Boolean = false
 
-    // 硬件 DSP 音效当前状态
-    private var dynamicsProcessing: DynamicsProcessing? = null
-    private var legacyEqualizer: Equalizer? = null
-    private var bassBoostFx: BassBoost? = null
-    private var virtualizerFx: Virtualizer? = null
-
+    // 实时 DSP 音效当前状态（由 MellowBiquadDsp 统一接管，零系统 AudioEffect）
     private var fxEnabled: Boolean = true
     private var fxBandGainsDb: FloatArray = FloatArray(10) { 0f }
     private var fxBassBoost: Float = 0f
     private var fxSpatializer: Float = 0f
 
-    // 当前系统媒体元数据状态
+    // 当前系统媒体元数据状态与 MediaSession 同步追踪
     private var currentTrackId: String = ""
     private var currentTitle: String = "润音 Mellow Music"
     private var currentArtist: String = "正在准备播放"
@@ -160,6 +154,73 @@ class MellowPlaybackService : Service() {
     private var currentIsPlaying: Boolean = false
     private var lastLyricLine: String = ""
     private var hasActiveNowPlaying: Boolean = false
+
+    private var sessionPlayStartElapsedMs: Long = 0L
+    private var lastMediaSessionSyncElapsedMs: Long = 0L
+    private var lastSyncedSessionPositionMs: Long = -1L
+    private var lastSyncedSessionDurationMs: Long = -1L
+
+    private val pcmEngineListener = object : MellowAndroidPcmEngine.EngineListener {
+        override fun onPrepared(sessionToken: Long, durationMs: Long) {
+            mainHandler.post {
+                if (sessionToken != playSessionToken || usingFallbackPlayer) return@post
+                handlePcmEnginePrepared(durationMs)
+            }
+        }
+
+        override fun onDurationChanged(sessionToken: Long, durationMs: Long) {
+            mainHandler.post {
+                if (sessionToken != playSessionToken || usingFallbackPlayer) return@post
+                if (durationMs > 0L && durationMs != currentDurationMs) {
+                    currentDurationMs = durationMs
+                    callbackRef?.get()?.onDurationChanged(durationMs)
+                    if (hasActiveNowPlaying) {
+                        updateMetadata()
+                        updatePlaybackState()
+                    }
+                }
+            }
+        }
+
+        override fun onCompletion(sessionToken: Long) {
+            mainHandler.post {
+                if (sessionToken != playSessionToken || usingFallbackPlayer || isPreparing) return@post
+                stopProgressUpdates()
+                releaseWakeLock()
+                currentIsPlaying = false
+                if (currentDurationMs > 0L) {
+                    currentPositionMs = currentDurationMs
+                }
+                if (hasActiveNowPlaying) {
+                    updatePlaybackState()
+                }
+                callbackRef?.get()?.onPlayingChanged(false)
+                callbackRef?.get()?.onPlayerComplete()
+            }
+        }
+
+        override fun onFallbackRequired(sessionToken: Long, reason: String) {
+            mainHandler.post {
+                if (sessionToken != playSessionToken || usingFallbackPlayer) return@post
+                val url = currentPlayUrl
+                if (url.isBlank()) return@post
+                startFallbackMediaPlayer(url, sessionToken)
+            }
+        }
+
+        override fun onError(sessionToken: Long, code: String, message: String) {
+            mainHandler.post {
+                if (sessionToken != playSessionToken || usingFallbackPlayer) return@post
+                isPreparing = false
+                isPrepared = false
+                stopProgressUpdates()
+                releaseWakeLock()
+                currentIsPlaying = false
+                callbackRef?.get()?.onPlayingChanged(false)
+                callbackRef?.get()?.onPlaybackError(code, message)
+            }
+        }
+    }
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -177,29 +238,25 @@ class MellowPlaybackService : Service() {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasAudioFocus = false
                 pausedByFocusLoss = false
-                if (isActuallyPlaying()) {
+                if (isActuallyPlaying() || wantToPlay) {
                     pause()
                     notifyMediaButton("pause")
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                if (isActuallyPlaying()) {
+                if (isActuallyPlaying() || wantToPlay) {
                     pausedByFocusLoss = true
                     pause()
                     notifyMediaButton("pause")
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                try {
-                    val duckVol = (currentVolume * 0.25f).coerceIn(0.0f, 1.0f)
-                    mediaPlayer?.setVolume(duckVol, duckVol)
-                } catch (_: Throwable) {}
+                val duckVol = (currentVolume * 0.25f).coerceIn(0.0f, 1.0f)
+                setActiveOutputVolume(duckVol)
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasAudioFocus = true
-                try {
-                    mediaPlayer?.setVolume(currentVolume, currentVolume)
-                } catch (_: Throwable) {}
+                setActiveOutputVolume(currentVolume)
                 if (pausedByFocusLoss) {
                     pausedByFocusLoss = false
                     resume()
@@ -211,23 +268,81 @@ class MellowPlaybackService : Service() {
 
     private val progressRunnable = object : Runnable {
         override fun run() {
-            val mp = mediaPlayer
-            if (mp != null && isPrepared) {
+            if (!isPrepared || !currentIsPlaying) return
+
+            val now = SystemClock.elapsedRealtime()
+            var pos = 0L
+            var dur = currentDurationMs
+
+            if (!usingFallbackPlayer) {
+                val engine = pcmEngine ?: return
+                pos = engine.getPositionMs().coerceAtLeast(0L)
+                val engineDur = engine.getDurationMs()
+                if (engineDur > 0L) {
+                    dur = engineDur
+                }
+            } else {
+                val mp = fallbackMediaPlayer ?: return
                 try {
-                    if (mp.isPlaying) {
-                        val pos = mp.currentPosition.toLong().coerceAtLeast(0L)
-                        val dur = mp.duration.toLong().coerceAtLeast(0L)
-                        currentPositionMs = pos
-                        if (dur > 0L && dur != currentDurationMs) {
-                            currentDurationMs = dur
-                            callbackRef?.get()?.onDurationChanged(dur)
-                        }
-                        callbackRef?.get()?.onPositionChanged(pos)
-                        mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS)
-                        return
+                    if (!mp.isPlaying) return
+                    val rawPos = mp.currentPosition.toLong().coerceAtLeast(0L)
+                    val rawDur = mp.duration.toLong().coerceAtLeast(0L)
+                    if (rawDur > 0L) {
+                        dur = rawDur
                     }
-                } catch (_: Throwable) {}
+                    // 防御 NuPlayer 起播首帧无 Seek 时错报满格进度
+                    val sinceStartMs = now - sessionPlayStartElapsedMs
+                    pos = if (!hasSeekedInCurrentSession &&
+                        sinceStartMs < 1500L &&
+                        dur > 2000L &&
+                        rawPos >= dur - 1000L
+                    ) {
+                        0L
+                    } else {
+                        rawPos
+                    }
+                } catch (_: Throwable) {
+                    return
+                }
             }
+
+            if (dur > 0L && pos > dur) {
+                pos = dur
+            }
+
+            val durationChanged = (dur > 0L && dur != currentDurationMs)
+            if (durationChanged) {
+                currentDurationMs = dur
+                callbackRef?.get()?.onDurationChanged(dur)
+            }
+
+            currentPositionMs = pos
+            callbackRef?.get()?.onPositionChanged(pos)
+
+            if (hasActiveNowPlaying) {
+                val elapsedSinceSync = now - lastMediaSessionSyncElapsedMs
+                val expectedPos = if (lastSyncedSessionPositionMs >= 0L) {
+                    lastSyncedSessionPositionMs + elapsedSinceSync
+                } else {
+                    -1L
+                }
+                val driftMs = if (expectedPos >= 0L) abs(pos - expectedPos) else Long.MAX_VALUE
+                val needSyncDuration = (dur > 0L && dur != lastSyncedSessionDurationMs)
+
+                if (durationChanged ||
+                    needSyncDuration ||
+                    lastMediaSessionSyncElapsedMs == 0L ||
+                    elapsedSinceSync >= MEDIA_SESSION_SYNC_INTERVAL_MS ||
+                    driftMs >= MEDIA_SESSION_SYNC_INTERVAL_MS
+                ) {
+                    if (durationChanged || needSyncDuration) {
+                        updateMetadata()
+                    }
+                    updatePlaybackState()
+                }
+            }
+
+            mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS)
         }
     }
 
@@ -237,9 +352,15 @@ class MellowPlaybackService : Service() {
         notificationManager = getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MellowMusic:PlaybackWakeLock")
+            ?.apply { setReferenceCounted(false) }
+
         ensureNotificationChannel()
         initMediaSession()
         registerBecomingNoisyReceiver()
+        registerAudioDeviceMonitor()
+        refreshOutputDeviceProfile()
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -283,10 +404,11 @@ class MellowPlaybackService : Service() {
     override fun onDestroy() {
         activeInstance = null
         stopProgressUpdates()
+        unregisterAudioDeviceMonitor()
         unregisterBecomingNoisyReceiver()
         abandonAudioFocus()
-        releaseAudioEffects()
-        releaseMediaPlayer()
+        releaseActivePlayers()
+        releaseWakeLock()
         try {
             mediaSession.isActive = false
             mediaSession.release()
@@ -339,16 +461,105 @@ class MellowPlaybackService : Service() {
         }
 
         val token = ++playSessionToken
+        currentPlayUrl = trimmed
+        usingFallbackPlayer = false
         isPrepared = false
         isPreparing = true
+        wantToPlay = true
         pendingSeekMs = null
+        hasSeekedInCurrentSession = false
         pausedByFocusLoss = false
+
+        // 切歌初期彻底重置进度与时长，杜绝上一首残留时长/进度导致超级岛跳满
+        currentPositionMs = 0L
+        currentDurationMs = 0L
+        lastMediaSessionSyncElapsedMs = 0L
+        lastSyncedSessionPositionMs = -1L
+        lastSyncedSessionDurationMs = -1L
+        sessionPlayStartElapsedMs = SystemClock.elapsedRealtime()
+
+        stopProgressUpdates()
+        releaseActivePlayers()
+        refreshOutputDeviceProfile()
+        dsp.updateEffects(fxEnabled, fxBandGainsDb, fxBassBoost, fxSpatializer)
+
+        if (hasActiveNowPlaying) {
+            syncMediaSessionAndNotification()
+        }
+
+        val engine = MellowAndroidPcmEngine(
+            context = applicationContext,
+            sessionToken = token,
+            url = trimmed,
+            dsp = dsp,
+            listener = pcmEngineListener,
+            initialPaused = false,
+            initialVolume = currentVolume,
+            initialSeekMs = null
+        )
+        pcmEngine = engine
+        engine.start()
+    }
+
+    private fun handlePcmEnginePrepared(durationMs: Long) {
+        isPreparing = false
+        isPrepared = true
+
+        val seekTarget = pendingSeekMs
+        pendingSeekMs = null
+        if (seekTarget != null && seekTarget > 0L) {
+            hasSeekedInCurrentSession = true
+            pcmEngine?.seekTo(seekTarget)
+            currentPositionMs = seekTarget
+        } else {
+            // 无 pendingSeekMs 时，起播同步至 MediaSession 的初始 positionMs 必须强制为 0L
+            currentPositionMs = 0L
+        }
+
+        if (durationMs > 0L) {
+            currentDurationMs = durationMs
+            callbackRef?.get()?.onDurationChanged(durationMs)
+        }
+
+        sessionPlayStartElapsedMs = SystemClock.elapsedRealtime()
+
+        if (wantToPlay) {
+            requestAudioFocus()
+            acquireWakeLock()
+            pcmEngine?.setVolume(currentVolume)
+            pcmEngine?.resume()
+            currentIsPlaying = true
+            hasActiveNowPlaying = true
+            callbackRef?.get()?.onPlayingChanged(true)
+            startProgressUpdates()
+            syncMediaSessionAndNotification()
+        } else {
+            pcmEngine?.pause()
+            releaseWakeLock()
+            currentIsPlaying = false
+            callbackRef?.get()?.onPlayingChanged(false)
+            if (hasActiveNowPlaying) {
+                syncMediaSessionAndNotification()
+            }
+        }
+    }
+
+    /**
+     * 安全回退：当特殊容器/重定向流无法由 MediaExtractor+MediaCodec 产出音频时，
+     * 无缝退回至零 AudioEffect 的纯净 MediaPlayer，100% 走系统 MIXER 服从系统媒体音量
+     */
+    private fun startFallbackMediaPlayer(url: String, token: Long) {
+        if (token != playSessionToken) return
+
+        releasePcmEngine()
+        releaseFallbackMediaPlayer()
+
+        usingFallbackPlayer = true
+        isPrepared = false
+        isPreparing = true
         stopProgressUpdates()
 
         try {
-            releaseAudioEffects()
-            releaseMediaPlayer()
-
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -360,7 +571,7 @@ class MellowPlaybackService : Service() {
                 setVolume(currentVolume, currentVolume)
 
                 setOnPreparedListener { player ->
-                    if (token != playSessionToken) {
+                    if (token != playSessionToken || !usingFallbackPlayer) {
                         try {
                             player.release()
                         } catch (_: Throwable) {}
@@ -370,26 +581,21 @@ class MellowPlaybackService : Service() {
                     isPreparing = false
                     isPrepared = true
 
-                    requestAudioFocus()
-                    attachAudioEffectsToSession(player.audioSessionId)
-                    applyCurrentAudioEffects()
-
                     val seekTarget = pendingSeekMs
                     pendingSeekMs = null
-                    if (seekTarget != null && seekTarget > 0) {
+                    if (seekTarget != null && seekTarget > 0L) {
+                        hasSeekedInCurrentSession = true
                         try {
-                            player.seekTo(seekTarget.toInt())
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                                player.seekTo(seekTarget, MediaPlayer.SEEK_CLOSEST)
+                            } else {
+                                player.seekTo(seekTarget.toInt())
+                            }
                         } catch (_: Throwable) {}
-                    }
-
-                    try {
-                        player.setVolume(currentVolume, currentVolume)
-                        player.start()
-                    } catch (e: Throwable) {
-                        isPrepared = false
-                        callbackRef?.get()?.onPlayingChanged(false)
-                        callbackRef?.get()?.onPlaybackError("START_ERROR", e.message ?: "起播失败")
-                        return@setOnPreparedListener
+                        currentPositionMs = seekTarget
+                    } else {
+                        // 无 pendingSeekMs 时，禁止信任 NuPlayer 首帧可能错报的进度，强制以 0L 起步
+                        currentPositionMs = 0L
                     }
 
                     val dur = player.duration.toLong().coerceAtLeast(0L)
@@ -397,25 +603,56 @@ class MellowPlaybackService : Service() {
                         currentDurationMs = dur
                         callbackRef?.get()?.onDurationChanged(dur)
                     }
-                    currentPositionMs = player.currentPosition.toLong().coerceAtLeast(0L)
-                    currentIsPlaying = true
-                    hasActiveNowPlaying = true
 
-                    callbackRef?.get()?.onPlayingChanged(true)
-                    startProgressUpdates()
-                    syncMediaSessionAndNotification()
+                    sessionPlayStartElapsedMs = SystemClock.elapsedRealtime()
+
+                    if (wantToPlay) {
+                        requestAudioFocus()
+                        try {
+                            player.setVolume(currentVolume, currentVolume)
+                            player.start()
+                        } catch (e: Throwable) {
+                            isPrepared = false
+                            currentIsPlaying = false
+                            callbackRef?.get()?.onPlayingChanged(false)
+                            callbackRef?.get()?.onPlaybackError(
+                                "START_ERROR",
+                                e.message ?: "回退播放器起播失败"
+                            )
+                            return@setOnPreparedListener
+                        }
+                        currentIsPlaying = true
+                        hasActiveNowPlaying = true
+                        callbackRef?.get()?.onPlayingChanged(true)
+                        startProgressUpdates()
+                        syncMediaSessionAndNotification()
+                    } else {
+                        currentIsPlaying = false
+                        callbackRef?.get()?.onPlayingChanged(false)
+                        if (hasActiveNowPlaying) {
+                            syncMediaSessionAndNotification()
+                        }
+                    }
                 }
 
                 setOnCompletionListener {
-                    if (token != playSessionToken || isPreparing) return@setOnCompletionListener
+                    if (token != playSessionToken || !usingFallbackPlayer || isPreparing) {
+                        return@setOnCompletionListener
+                    }
                     stopProgressUpdates()
                     currentIsPlaying = false
+                    if (currentDurationMs > 0L) {
+                        currentPositionMs = currentDurationMs
+                    }
+                    if (hasActiveNowPlaying) {
+                        updatePlaybackState()
+                    }
                     callbackRef?.get()?.onPlayingChanged(false)
                     callbackRef?.get()?.onPlayerComplete()
                 }
 
                 setOnErrorListener { _, what, extra ->
-                    if (token != playSessionToken) return@setOnErrorListener true
+                    if (token != playSessionToken || !usingFallbackPlayer) return@setOnErrorListener true
                     isPreparing = false
                     isPrepared = false
                     stopProgressUpdates()
@@ -429,8 +666,8 @@ class MellowPlaybackService : Service() {
                 }
             }
 
-            mediaPlayer = mp
-            configureMediaDataSource(mp, trimmed)
+            fallbackMediaPlayer = mp
+            configureMediaDataSource(mp, url)
             mp.prepareAsync()
         } catch (e: Throwable) {
             isPreparing = false
@@ -478,16 +715,30 @@ class MellowPlaybackService : Service() {
 
     fun pause() {
         pausedByFocusLoss = false
+        wantToPlay = false
         stopProgressUpdates()
-        val mp = mediaPlayer
-        if (mp != null && isPrepared) {
-            try {
-                if (mp.isPlaying) {
-                    mp.pause()
+        releaseWakeLock()
+
+        if (!usingFallbackPlayer) {
+            val engine = pcmEngine
+            if (engine != null) {
+                engine.pause()
+                if (isPrepared) {
+                    currentPositionMs = engine.getPositionMs().coerceAtLeast(0L)
                 }
-                currentPositionMs = mp.currentPosition.toLong().coerceAtLeast(0L)
-            } catch (_: Throwable) {}
+            }
+        } else {
+            val mp = fallbackMediaPlayer
+            if (mp != null && isPrepared) {
+                try {
+                    if (mp.isPlaying) {
+                        mp.pause()
+                    }
+                    currentPositionMs = mp.currentPosition.toLong().coerceAtLeast(0L)
+                } catch (_: Throwable) {}
+            }
         }
+
         currentIsPlaying = false
         callbackRef?.get()?.onPlayingChanged(false)
         if (hasActiveNowPlaying) {
@@ -497,21 +748,38 @@ class MellowPlaybackService : Service() {
 
     fun resume() {
         pausedByFocusLoss = false
-        val mp = mediaPlayer
-        if (mp != null && isPrepared) {
-            try {
+        wantToPlay = true
+
+        if (!usingFallbackPlayer) {
+            val engine = pcmEngine
+            if (engine != null && isPrepared) {
                 requestAudioFocus()
-                if (!mp.isPlaying) {
-                    mp.setVolume(currentVolume, currentVolume)
-                    mp.start()
-                }
+                acquireWakeLock()
+                engine.setVolume(currentVolume)
+                engine.resume()
                 currentIsPlaying = true
                 hasActiveNowPlaying = true
                 callbackRef?.get()?.onPlayingChanged(true)
                 startProgressUpdates()
                 syncMediaSessionAndNotification()
-            } catch (e: Throwable) {
-                callbackRef?.get()?.onPlaybackError("RESUME_ERROR", e.message ?: "恢复播放失败")
+            }
+        } else {
+            val mp = fallbackMediaPlayer
+            if (mp != null && isPrepared) {
+                try {
+                    requestAudioFocus()
+                    if (!mp.isPlaying) {
+                        mp.setVolume(currentVolume, currentVolume)
+                        mp.start()
+                    }
+                    currentIsPlaying = true
+                    hasActiveNowPlaying = true
+                    callbackRef?.get()?.onPlayingChanged(true)
+                    startProgressUpdates()
+                    syncMediaSessionAndNotification()
+                } catch (e: Throwable) {
+                    callbackRef?.get()?.onPlaybackError("RESUME_ERROR", e.message ?: "恢复播放失败")
+                }
             }
         }
     }
@@ -520,46 +788,75 @@ class MellowPlaybackService : Service() {
         playSessionToken++
         isPreparing = false
         isPrepared = false
+        wantToPlay = false
+        usingFallbackPlayer = false
         pendingSeekMs = null
+        hasSeekedInCurrentSession = false
         pausedByFocusLoss = false
         stopProgressUpdates()
         abandonAudioFocus()
-
-        releaseAudioEffects()
-        releaseMediaPlayer()
+        releaseActivePlayers()
+        releaseWakeLock()
 
         currentIsPlaying = false
         currentPositionMs = 0L
+        currentDurationMs = 0L
         callbackRef?.get()?.onPlayingChanged(false)
         clearNowPlaying()
     }
 
     fun seek(positionMs: Long) {
-        val target = positionMs.coerceAtLeast(0L)
+        val rawTarget = positionMs.coerceAtLeast(0L)
+        val target = if (currentDurationMs > 0L) min(rawTarget, currentDurationMs) else rawTarget
+        hasSeekedInCurrentSession = true
         currentPositionMs = target
-        val mp = mediaPlayer
-        if (mp != null && isPrepared) {
-            try {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    mp.seekTo(target, MediaPlayer.SEEK_CLOSEST)
-                } else {
-                    mp.seekTo(target.toInt())
+
+        if (!usingFallbackPlayer) {
+            val engine = pcmEngine
+            if (engine != null) {
+                engine.seekTo(target)
+                if (isPreparing) {
+                    pendingSeekMs = target
                 }
-                callbackRef?.get()?.onPositionChanged(target)
-                if (hasActiveNowPlaying) {
-                    updatePlaybackState()
+                if (isPrepared) {
+                    callbackRef?.get()?.onPositionChanged(target)
+                    if (hasActiveNowPlaying) {
+                        updatePlaybackState()
+                    }
                 }
-            } catch (_: Throwable) {}
-        } else if (isPreparing) {
-            pendingSeekMs = target
+            } else if (isPreparing) {
+                pendingSeekMs = target
+            }
+        } else {
+            val mp = fallbackMediaPlayer
+            if (mp != null && isPrepared) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        mp.seekTo(target, MediaPlayer.SEEK_CLOSEST)
+                    } else {
+                        mp.seekTo(target.toInt())
+                    }
+                    callbackRef?.get()?.onPositionChanged(target)
+                    if (hasActiveNowPlaying) {
+                        updatePlaybackState()
+                    }
+                } catch (_: Throwable) {}
+            } else if (isPreparing) {
+                pendingSeekMs = target
+            }
         }
     }
 
     fun setVolume(volume: Double) {
         val clamped = volume.toFloat().coerceIn(0f, 1f)
         currentVolume = clamped
+        setActiveOutputVolume(clamped)
+    }
+
+    private fun setActiveOutputVolume(volume: Float) {
+        pcmEngine?.setVolume(volume)
         try {
-            mediaPlayer?.setVolume(clamped, clamped)
+            fallbackMediaPlayer?.setVolume(volume, volume)
         } catch (_: Throwable) {}
     }
 
@@ -577,7 +874,8 @@ class MellowPlaybackService : Service() {
         fxBassBoost = bassBoost.toFloat().coerceIn(0f, 1f)
         fxSpatializer = spatializer.toFloat().coerceIn(0f, 1f)
 
-        applyCurrentAudioEffects()
+        refreshOutputDeviceProfile()
+        dsp.updateEffects(fxEnabled, fxBandGainsDb, fxBassBoost, fxSpatializer)
     }
 
     fun updateNowPlaying(
@@ -590,17 +888,41 @@ class MellowPlaybackService : Service() {
         positionMs: Long,
         isPlaying: Boolean
     ) {
-        val trackChanged = trackId != currentTrackId || coverUrl != currentCoverUrl
+        val trackIdentityChanged = trackId != currentTrackId
+        val coverChanged = coverUrl != currentCoverUrl
         currentTrackId = trackId
         if (title.isNotBlank()) currentTitle = title
         currentArtist = artist.ifBlank { "未知歌手" }
         currentAlbum = album
-        if (durationMs > 0L) currentDurationMs = durationMs
-        if (positionMs >= 0L) currentPositionMs = positionMs
+
+        if (trackIdentityChanged) {
+            // 切换曲目立即归零旧歌时长与进度，严防通知栏/超级岛残留上首满格进度
+            currentDurationMs = if (durationMs > 0L) durationMs else 0L
+            currentPositionMs = if (hasSeekedInCurrentSession && positionMs > 0L) positionMs else 0L
+            lastMediaSessionSyncElapsedMs = 0L
+            lastSyncedSessionPositionMs = -1L
+            lastSyncedSessionDurationMs = -1L
+        } else {
+            if (durationMs > 0L) {
+                currentDurationMs = durationMs
+            }
+            if (isPreparing && pendingSeekMs == null) {
+                currentPositionMs = 0L
+            } else if (!isPrepared || !currentIsPlaying) {
+                if (positionMs >= 0L) {
+                    currentPositionMs = positionMs
+                }
+            } else if (!usingFallbackPlayer) {
+                pcmEngine?.let { engine ->
+                    currentPositionMs = engine.getPositionMs().coerceAtLeast(0L)
+                }
+            }
+        }
+
         currentIsPlaying = isPlaying
         hasActiveNowPlaying = true
 
-        if (trackChanged) {
+        if (trackIdentityChanged || coverChanged) {
             lastLyricLine = ""
             currentCoverUrl = coverUrl
             val cached = if (coverUrl.isNotBlank()) coverCache.get(coverUrl) else null
@@ -628,6 +950,9 @@ class MellowPlaybackService : Service() {
         hasActiveNowPlaying = false
         currentIsPlaying = false
         lastLyricLine = ""
+        lastMediaSessionSyncElapsedMs = 0L
+        lastSyncedSessionPositionMs = -1L
+        lastSyncedSessionDurationMs = -1L
 
         try {
             mediaSession.isActive = false
@@ -647,216 +972,20 @@ class MellowPlaybackService : Service() {
         } catch (_: Throwable) {}
     }
 
-    private fun attachAudioEffectsToSession(sessionId: Int) {
-        if (sessionId <= 0) return
-        if (attachedAudioSessionId == sessionId &&
-            (dynamicsProcessing != null || legacyEqualizer != null)
-        ) {
-            return
-        }
-
-        releaseAudioEffects()
-        attachedAudioSessionId = sessionId
-
-        // 1. 10 频段 EQ + 硬件限幅器
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            try {
-                val cfgBuilder = DynamicsProcessing.Config.Builder(
-                    DynamicsProcessing.VARIANT_FAVOR_FREQUENCY_RESOLUTION,
-                    2,
-                    true,
-                    10,
-                    false,
-                    0,
-                    false,
-                    0,
-                    true
-                )
-                cfgBuilder.setPreferredFrameDuration(10.0f)
-
-                val preEq = DynamicsProcessing.Eq(true, true, 10)
-                for (i in 0 until 10) {
-                    val band = preEq.getBand(i)
-                    band.isEnabled = true
-                    band.cutoffFrequency = BAND_CUTOFF_FREQS[i]
-                    band.gain = fxBandGainsDb[i]
-                }
-                cfgBuilder.setPreEqAllChannelsTo(preEq)
-
-                val limiter = DynamicsProcessing.Limiter(
-                    true,
-                    true,
-                    0,
-                    1.0f,
-                    60.0f,
-                    10.0f,
-                    -1.0f,
-                    0.0f
-                )
-                cfgBuilder.setLimiterAllChannelsTo(limiter)
-
-                dynamicsProcessing = DynamicsProcessing(0, sessionId, cfgBuilder.build())
-            } catch (_: Throwable) {
-                dynamicsProcessing = null
-                attachLegacyEqualizer(sessionId)
-            }
-        } else {
-            attachLegacyEqualizer(sessionId)
-        }
-
-        // 2. BassBoost 硬件低音增强
-        try {
-            bassBoostFx = BassBoost(0, sessionId)
-        } catch (_: Throwable) {
-            bassBoostFx = null
-        }
-
-        // 3. Virtualizer 硬件 3D 环绕声场
-        try {
-            virtualizerFx = Virtualizer(0, sessionId)
-        } catch (_: Throwable) {
-            virtualizerFx = null
-        }
+    private fun releaseActivePlayers() {
+        releasePcmEngine()
+        releaseFallbackMediaPlayer()
     }
 
-    private fun attachLegacyEqualizer(sessionId: Int) {
-        try {
-            legacyEqualizer = Equalizer(0, sessionId)
-        } catch (_: Throwable) {
-            legacyEqualizer = null
-        }
+    private fun releasePcmEngine() {
+        val engine = pcmEngine
+        pcmEngine = null
+        engine?.release()
     }
 
-    private fun applyCurrentAudioEffects() {
-        val enabled = fxEnabled
-
-        // 1. DynamicsProcessing (API 28+)
-        val dp = dynamicsProcessing
-        if (dp != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-            try {
-                dp.enabled = enabled
-                if (enabled) {
-                    // 计算动态防破音输入衰减补偿，避免多频段 +12dB 叠加触发失真
-                    var positivePeak = 0f
-                    for (g in fxBandGainsDb) {
-                        if (g > positivePeak) positivePeak = g
-                    }
-                    val preampCompDb = if (positivePeak > 5f) {
-                        -((positivePeak - 5f) * 0.45f).coerceIn(0f, 4.5f)
-                    } else {
-                        0f
-                    }
-                    dp.setInputGainAllChannelsTo(preampCompDb)
-
-                    for (i in 0 until 10) {
-                        val band = DynamicsProcessing.EqBand(
-                            true,
-                            BAND_CUTOFF_FREQS[i],
-                            fxBandGainsDb[i]
-                        )
-                        dp.setPreEqBandAllChannelsTo(i, band)
-                    }
-                }
-            } catch (_: Throwable) {}
-        }
-
-        // 2. API 24~27 Equalizer 回退插值
-        val eq = legacyEqualizer
-        if (eq != null) {
-            try {
-                eq.enabled = enabled
-                if (enabled) {
-                    val numBands = eq.numberOfBands.toInt()
-                    val range = eq.bandLevelRange
-                    val minMb = range[0].toFloat()
-                    val maxMb = range[1].toFloat()
-                    for (b in 0 until numBands) {
-                        val centerHz = eq.getCenterFreq(b.toShort()) / 1000f
-                        val gainDb = interpolateGainForFrequency(centerHz)
-                        val targetMb = (gainDb * 100f).coerceIn(minMb, maxMb).roundToInt().toShort()
-                        eq.setBandLevel(b.toShort(), targetMb)
-                    }
-                }
-            } catch (_: Throwable) {}
-        }
-
-        // 3. BassBoost (0..1000)
-        val bass = bassBoostFx
-        if (bass != null) {
-            try {
-                val strength = (fxBassBoost * 1000f).roundToInt().coerceIn(0, 1000).toShort()
-                if (enabled && strength > 0) {
-                    bass.enabled = true
-                    if (bass.strengthSupported) {
-                        bass.setStrength(strength)
-                    }
-                } else {
-                    bass.enabled = false
-                }
-            } catch (_: Throwable) {}
-        }
-
-        // 4. Virtualizer (0..1000)
-        val virt = virtualizerFx
-        if (virt != null) {
-            try {
-                val strength = (fxSpatializer * 1000f).roundToInt().coerceIn(0, 1000).toShort()
-                if (enabled && strength > 0) {
-                    virt.enabled = true
-                    if (virt.strengthSupported) {
-                        virt.setStrength(strength)
-                    }
-                } else {
-                    virt.enabled = false
-                }
-            } catch (_: Throwable) {}
-        }
-    }
-
-    private fun interpolateGainForFrequency(freqHz: Float): Float {
-        if (freqHz <= BAND_CENTER_FREQS.first()) return fxBandGainsDb.first()
-        if (freqHz >= BAND_CENTER_FREQS.last()) return fxBandGainsDb.last()
-        for (i in 0 until BAND_CENTER_FREQS.size - 1) {
-            val f0 = BAND_CENTER_FREQS[i]
-            val f1 = BAND_CENTER_FREQS[i + 1]
-            if (freqHz in f0..f1) {
-                val ratio = (freqHz - f0) / (f1 - f0)
-                return fxBandGainsDb[i] + (fxBandGainsDb[i + 1] - fxBandGainsDb[i]) * ratio
-            }
-        }
-        return 0f
-    }
-
-    private fun releaseAudioEffects() {
-        attachedAudioSessionId = 0
-        try {
-            dynamicsProcessing?.enabled = false
-            dynamicsProcessing?.release()
-        } catch (_: Throwable) {}
-        dynamicsProcessing = null
-
-        try {
-            legacyEqualizer?.enabled = false
-            legacyEqualizer?.release()
-        } catch (_: Throwable) {}
-        legacyEqualizer = null
-
-        try {
-            bassBoostFx?.enabled = false
-            bassBoostFx?.release()
-        } catch (_: Throwable) {}
-        bassBoostFx = null
-
-        try {
-            virtualizerFx?.enabled = false
-            virtualizerFx?.release()
-        } catch (_: Throwable) {}
-        virtualizerFx = null
-    }
-
-    private fun releaseMediaPlayer() {
-        val mp = mediaPlayer
-        mediaPlayer = null
+    private fun releaseFallbackMediaPlayer() {
+        val mp = fallbackMediaPlayer
+        fallbackMediaPlayer = null
         if (mp != null) {
             try {
                 mp.setOnPreparedListener(null)
@@ -969,11 +1098,12 @@ class MellowPlaybackService : Service() {
     }
 
     private fun updateMetadata() {
+        val durMs = currentDurationMs.coerceAtLeast(0L)
         val builder = MediaMetadata.Builder()
             .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
             .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
             .putString(MediaMetadata.METADATA_KEY_ALBUM, currentAlbum)
-            .putLong(MediaMetadata.METADATA_KEY_DURATION, currentDurationMs.coerceAtLeast(0L))
+            .putLong(MediaMetadata.METADATA_KEY_DURATION, durMs)
 
         val bmp = currentCoverBitmap
         if (bmp != null && !bmp.isRecycled) {
@@ -981,6 +1111,7 @@ class MellowPlaybackService : Service() {
             builder.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, bmp)
         }
         mediaSession.setMetadata(builder.build())
+        lastSyncedSessionDurationMs = durMs
     }
 
     private fun updatePlaybackState() {
@@ -993,13 +1124,26 @@ class MellowPlaybackService : Service() {
             PlaybackState.ACTION_STOP
 
         val state = if (currentIsPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
-        val speed = if (currentIsPlaying) 1.0f else 0.0f
+        val speed = if (currentIsPlaying && isPrepared) 1.0f else 0.0f
 
+        var safePos = if (isPreparing && pendingSeekMs == null) {
+            0L
+        } else {
+            currentPositionMs.coerceAtLeast(0L)
+        }
+        if (currentDurationMs > 0L && safePos > currentDurationMs) {
+            safePos = currentDurationMs
+        }
+
+        val now = SystemClock.elapsedRealtime()
         val playbackState = PlaybackState.Builder()
             .setActions(actions)
-            .setState(state, currentPositionMs.coerceAtLeast(0L), speed, SystemClock.elapsedRealtime())
+            .setState(state, safePos, speed, now)
             .build()
         mediaSession.setPlaybackState(playbackState)
+
+        lastMediaSessionSyncElapsedMs = now
+        lastSyncedSessionPositionMs = safePos
     }
 
     private fun buildMediaNotification(lyricTicker: String? = null): Notification {
@@ -1248,6 +1392,66 @@ class MellowPlaybackService : Service() {
         }
     }
 
+    private fun registerAudioDeviceMonitor() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            val cb = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                    refreshOutputDeviceProfile()
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                    refreshOutputDeviceProfile()
+                }
+            }
+            audioDeviceCallback = cb
+            try {
+                audioManager.registerAudioDeviceCallback(cb, mainHandler)
+            } catch (_: Throwable) {}
+        }
+    }
+
+    private fun unregisterAudioDeviceMonitor() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            audioDeviceCallback?.let { cb ->
+                try {
+                    audioManager.unregisterAudioDeviceCallback(cb)
+                } catch (_: Throwable) {}
+            }
+            audioDeviceCallback = null
+        }
+    }
+
+    private fun refreshOutputDeviceProfile() {
+        dsp.setHeadphoneOutput(isHeadphoneOrBluetoothConnected())
+    }
+
+    private fun isHeadphoneOrBluetoothConnected(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            return try {
+                val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                devices.any { dev ->
+                    when (dev.type) {
+                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                        AudioDeviceInfo.TYPE_USB_HEADSET,
+                        AudioDeviceInfo.TYPE_USB_DEVICE,
+                        AudioDeviceInfo.TYPE_USB_ACCESSORY -> true
+                        else -> (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+                            dev.type == AudioDeviceInfo.TYPE_HEARING_AID) ||
+                            (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                                dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET)
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        @Suppress("DEPRECATION")
+        return audioManager.isWiredHeadsetOn || audioManager.isBluetoothA2dpOn
+    }
+
     private fun requestAudioFocus() {
         if (hasAudioFocus) return
         val res = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1286,6 +1490,26 @@ class MellowPlaybackService : Service() {
         hasAudioFocus = false
     }
 
+    private fun acquireWakeLock() {
+        try {
+            wakeLock?.let { wl ->
+                if (!wl.isHeld) {
+                    wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
+    private fun releaseWakeLock() {
+        try {
+            wakeLock?.let { wl ->
+                if (wl.isHeld) {
+                    wl.release()
+                }
+            }
+        } catch (_: Throwable) {}
+    }
+
     private fun registerBecomingNoisyReceiver() {
         if (isBecomingNoisyRegistered) return
         try {
@@ -1309,7 +1533,11 @@ class MellowPlaybackService : Service() {
 
     private fun isActuallyPlaying(): Boolean {
         return try {
-            mediaPlayer != null && isPrepared && mediaPlayer!!.isPlaying
+            if (!usingFallbackPlayer) {
+                isPrepared && (pcmEngine?.isPlaying() == true)
+            } else {
+                fallbackMediaPlayer != null && isPrepared && fallbackMediaPlayer!!.isPlaying
+            }
         } catch (_: Throwable) {
             false
         }

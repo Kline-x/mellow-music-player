@@ -121,7 +121,7 @@ class EqualizerManager extends ChangeNotifier {
     }
     switch (defaultTargetPlatform) {
       case TargetPlatform.android:
-        return 'Android DynamicsProcessing 硬件实时音效';
+        return 'Android 原生 PCM 浮点实时 DSP';
       case TargetPlatform.iOS:
       case TargetPlatform.macOS:
         return 'Apple MTAudioProcessingTap 64-bit DSP';
