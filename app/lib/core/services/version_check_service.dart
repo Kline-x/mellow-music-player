@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 
 /// 跨平台版本升级包详情
@@ -32,9 +33,9 @@ class PlatformUpdateInfo {
         downloadUrl: json['downloadUrl'] as String?,
         storeUrl: json['storeUrl'] as String?,
         backupUrl: json['backupUrl'] as String?,
-        fileSize: json['fileSize'] as int?,
+        fileSize: (json['fileSize'] as num?)?.toInt(),
         sha256: json['sha256'] as String?,
-        versionCode: json['versionCode'] as int?,
+        versionCode: (json['versionCode'] as num?)?.toInt(),
         installMode: json['installMode'] as String? ?? 'in_app_download',
       );
 
@@ -77,7 +78,7 @@ class AppVersionInfo {
     });
 
     return AppVersionInfo(
-      versionCode: json['versionCode'] as int? ?? 1,
+      versionCode: (json['versionCode'] as num?)?.toInt() ?? 1,
       versionName: json['versionName'] as String? ?? '1.0.0',
       releaseNotes: json['releaseNotes'] as String? ?? '',
       publishDate: json['publishDate'] as String? ?? '',
@@ -143,26 +144,29 @@ class ActiveDownload {
       );
 }
 
-/// 远程版本检测与无损保留数据应用内升级服务 (VersionCheckService)
+/// 远程版本检测与安全校验应用内升级服务 (VersionCheckService)
 class VersionCheckService {
   static final VersionCheckService _instance = VersionCheckService._internal();
   factory VersionCheckService() => _instance;
   VersionCheckService._internal();
 
   Dio? _customDio;
+  Dio? _defaultDio;
+
+  /// 复用单例 Dio 实例，避免反复构造泄漏 socket 连接池
   Dio get _dio =>
       _customDio ??
-      Dio(
+      (_defaultDio ??= Dio(
         BaseOptions(
-          connectTimeout: const Duration(milliseconds: 3000),
-          receiveTimeout: const Duration(milliseconds: 4000),
+          connectTimeout: const Duration(milliseconds: 5000),
+          receiveTimeout: const Duration(milliseconds: 10000),
         ),
-      );
+      ));
 
   @visibleForTesting
   set customDio(Dio dio) => _customDio = dio;
 
-  /// 后台正在进行的下载
+  /// 后台正在进行的下载（用于防止重复触发及供弹窗恢复进度）
   final ValueNotifier<ActiveDownload?> activeDownload =
       ValueNotifier<ActiveDownload?>(null);
 
@@ -171,47 +175,76 @@ class VersionCheckService {
   MethodChannel _installerChannel =
       const MethodChannel('com.kline.mellow_music/app_installer');
 
+  MethodChannel _windowChannel =
+      const MethodChannel('com.kline.mellow_music/window');
+
   @visibleForTesting
   void setMockInstallerChannel(MethodChannel channel) {
     _installerChannel = channel;
   }
 
   @visibleForTesting
+  void setMockWindowChannel(MethodChannel channel) {
+    _windowChannel = channel;
+  }
+
+  @visibleForTesting
   bool isAndroidOverride = false;
+
+  @visibleForTesting
+  bool isMacOsOverride = false;
+
+  @visibleForTesting
+  bool isWindowsOverride = false;
+
+  /// 仅限单元测试显式放行空 SHA256 或自定义最小体积，正式环境严禁开启
+  @visibleForTesting
+  bool allowEmptySha256ForTest = false;
+
+  @visibleForTesting
+  int minInstallerBytesForTest = 1024 * 1024;
+
+  @visibleForTesting
+  Directory? downloadDirectoryOverride;
 
   bool get isAndroidPlatform =>
       isAndroidOverride || (!kIsWeb && Platform.isAndroid);
 
-  /// 当前客户端基准版本号 (动态自适应，兜底对应 pubspec.yaml: 1.1.4+6)
+  bool get isMacOsPlatform =>
+      isMacOsOverride || (!kIsWeb && Platform.isMacOS);
+
+  bool get isWindowsPlatform =>
+      isWindowsOverride || (!kIsWeb && Platform.isWindows);
+
+  /// 当前客户端基准版本号 (启动/检查时动态从原生通道同步，兜底对齐 pubspec.yaml)
   int currentVersionCode = 6;
   String currentVersionName = '1.1.4';
 
-  /// 动态从宿主平台同步最新当前版本号
+  /// 全端动态从宿主平台同步最新当前版本号
   Future<void> syncCurrentVersionFromPlatform() async {
-    if (isAndroidPlatform) {
-      try {
-        final res = await _installerChannel.invokeMethod<dynamic>('getAppVersion');
-        if (res is Map) {
-          final vName = res['versionName'] as String?;
-          final vCode = res['versionCode'];
-          if (vName != null && vName.isNotEmpty) {
-            currentVersionName = vName;
-          }
-          if (vCode is int) {
-            currentVersionCode = vCode;
-          } else if (vCode is num) {
-            currentVersionCode = vCode.toInt();
-          }
+    if (kIsWeb) return;
+    try {
+      final res = await _installerChannel.invokeMethod<dynamic>('getAppVersion');
+      if (res is Map) {
+        final vName = res['versionName'] as String?;
+        final vCode = res['versionCode'];
+        if (vName != null && vName.isNotEmpty) {
+          currentVersionName = vName;
         }
-      } catch (e) {
-        debugPrint('[VersionCheckService] 获取 Android 原生版本失败: $e');
+        if (vCode is int) {
+          currentVersionCode = vCode;
+        } else if (vCode is num) {
+          currentVersionCode = vCode.toInt();
+        }
       }
+    } catch (e) {
+      debugPrint('[VersionCheckService] 获取原生版本号失败，沿用默认值: $e');
     }
   }
 
   static const String appRepo = 'Kline-x/mellow-music-player';
 
-  /// 国内多级高可用镜像源列表
+  /// 第三方反代镜像列表（仅作为官方源直连失败时的后置备选，且产物受强 SHA256 校验保护）
   static const List<String> gitHubProxyMirrors = [
     'https://ghproxy.net/',
     'https://ghfast.top/',
@@ -220,7 +253,13 @@ class VersionCheckService {
     'https://ghproxy.cc/',
   ];
 
-  /// 生成国内高可用加速下载候选列表
+  /// 净化版本号字符串，仅保留安全字符 `[a-zA-Z0-9._+-]` 防止路径穿越或命令注入
+  static String sanitizeVersionTag(String rawVersion) {
+    final cleaned = rawVersion.replaceAll(RegExp(r'[^a-zA-Z0-9._+\-]'), '_');
+    return cleaned.isEmpty ? '0.0.0' : cleaned;
+  }
+
+  /// 生成候选下载列表：优先官方直连 URL，第三方反代置于后续备选
   static List<String> buildAcceleratedDownloadUrls(String? originalUrl) {
     if (originalUrl == null || originalUrl.trim().isEmpty) return [];
     var cleanUrl = originalUrl.trim();
@@ -231,18 +270,17 @@ class VersionCheckService {
       }
     }
 
-    final result = <String>[];
+    final result = <String>[cleanUrl];
     if (cleanUrl.contains('github.com') ||
         cleanUrl.contains('githubusercontent.com')) {
       for (final mirror in gitHubProxyMirrors) {
         result.add('$mirror$cleanUrl');
       }
     }
-    result.add(cleanUrl);
     return result.toSet().toList();
   }
 
-  /// 对候选下载节点并发轻量测速探测
+  /// 对候选下载节点并发轻量测速探测（复用共享 Dio）
   static Future<List<String>> raceCandidateUrls(
     List<String> urls, {
     Duration timeout = const Duration(milliseconds: 1500),
@@ -250,17 +288,20 @@ class VersionCheckService {
     if (urls.length <= 1) return urls;
     final results = <String, int>{};
     final futures = <Future<void>>[];
+    final probeDio = VersionCheckService()._dio;
 
     for (final url in urls) {
       futures.add(() async {
         final sw = Stopwatch()..start();
         try {
-          final dio = Dio(BaseOptions(
-            connectTimeout: timeout,
-            receiveTimeout: timeout,
-            headers: {'range': 'bytes=0-1024'},
-          ));
-          final res = await dio.head(url);
+          final res = await probeDio.head<void>(
+            url,
+            options: Options(
+              sendTimeout: timeout,
+              receiveTimeout: timeout,
+              headers: const {'range': 'bytes=0-1024'},
+            ),
+          );
           if (res.statusCode == 200 || res.statusCode == 206) {
             results[url] = sw.elapsedMilliseconds;
           }
@@ -290,11 +331,14 @@ class VersionCheckService {
 
   /// 比较两个语义化版本号，若 v1 > v2 返回 1，v1 < v2 返回 -1，相等返回 0
   static int compareVersionStrings(String v1, String v2) {
-    final cleanV1 = v1.replaceAll(RegExp(r'^[vV]'), '').split('+')[0].split('-')[0];
-    final cleanV2 = v2.replaceAll(RegExp(r'^[vV]'), '').split('+')[0].split('-')[0];
+    final cleanV1 =
+        v1.replaceAll(RegExp(r'^[vV]'), '').split('+')[0].split('-')[0];
+    final cleanV2 =
+        v2.replaceAll(RegExp(r'^[vV]'), '').split('+')[0].split('-')[0];
     final parts1 = cleanV1.split('.').map((e) => int.tryParse(e) ?? 0).toList();
     final parts2 = cleanV2.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-    final maxLen = parts1.length > parts2.length ? parts1.length : parts2.length;
+    final maxLen =
+        parts1.length > parts2.length ? parts1.length : parts2.length;
     for (int i = 0; i < maxLen; i++) {
       final p1 = i < parts1.length ? parts1[i] : 0;
       final p2 = i < parts2.length ? parts2[i] : 0;
@@ -305,23 +349,22 @@ class VersionCheckService {
 
   /// 判断远程版本是否确实新于当前客户端版本
   bool isNewerVersion(AppVersionInfo remoteInfo) {
-    // 1. 优先通过语义化版本比对 (例如 1.1.4 > 1.1.3, 1.2.0 > 1.1.3)
-    final cmp = compareVersionStrings(remoteInfo.versionName, currentVersionName);
+    final cmp =
+        compareVersionStrings(remoteInfo.versionName, currentVersionName);
     if (cmp > 0) return true;
     if (cmp < 0) return false;
 
-    // 2. 版本名完全相同时，通过归一化构建号比对
     final remoteNormCode = normalizeVersionCode(remoteInfo.versionCode);
     final localNormCode = normalizeVersionCode(currentVersionCode);
     return remoteNormCode > localNormCode;
   }
 
-  /// 远程清单高可用探测地址
+  /// 远程清单探测地址（优先官方 GitHub 直连与 jsDelivr，第三方反代仅做末位兜底）
   static List<String> get manifestEndpoints => [
-        'https://ghfast.top/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
-        'https://ghproxy.net/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
-        'https://cdn.jsdelivr.net/gh/$appRepo@main/version_manifest.json',
         'https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
+        'https://cdn.jsdelivr.net/gh/$appRepo@main/version_manifest.json',
+        'https://ghproxy.net/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
+        'https://ghfast.top/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
       ];
 
   /// 检查是否有最新版本
@@ -396,17 +439,16 @@ class VersionCheckService {
     return null;
   }
 
-  /// 跨平台执行下载与更新升级
+  /// 跨平台执行下载、校验与安装升级
   Future<void> executePlatformUpdate(
     AppVersionInfo info, {
     required void Function(double progress, [String? speedText]) onProgress,
     CancelToken? cancelToken,
   }) async {
     if (kIsWeb) {
-      return;
+      throw UnsupportedError('Web 端请直接刷新页面获取最新版本');
     }
 
-    // Android 平台：流式真实下载 APK 并通过 FileProvider 拉起系统安装器
     if (isAndroidPlatform) {
       await _downloadAndInstallAndroidApk(
         info,
@@ -416,8 +458,7 @@ class VersionCheckService {
       return;
     }
 
-    // Windows 平台：流式下载 Setup.exe 并启动执行覆盖安装
-    if (Platform.isWindows) {
+    if (isWindowsPlatform) {
       await _downloadAndExecuteWindowsInstaller(
         info,
         onProgress: onProgress,
@@ -426,8 +467,7 @@ class VersionCheckService {
       return;
     }
 
-    // macOS 平台：若有 DMG 镜像则流式下载，否则唤起下载链接
-    if (Platform.isMacOS) {
+    if (isMacOsPlatform) {
       await _downloadAndOpenMacInstaller(
         info,
         onProgress: onProgress,
@@ -436,8 +476,16 @@ class VersionCheckService {
       return;
     }
 
-    // 默认兜底：打开外部链接
-    onProgress(1.0, null);
+    if (Platform.isLinux) {
+      await _downloadAndOpenLinuxPackage(
+        info,
+        onProgress: onProgress,
+        cancelToken: cancelToken,
+      );
+      return;
+    }
+
+    throw UnsupportedError('当前平台不支持应用内直装更新，请前往官方 Release 页面获取安装包');
   }
 
   Future<void> _downloadAndInstallAndroidApk(
@@ -445,35 +493,131 @@ class VersionCheckService {
     required void Function(double progress, [String? speedText]) onProgress,
     CancelToken? cancelToken,
   }) async {
+    final safeVersion = sanitizeVersionTag(info.versionName);
+    final saveFile = await _downloadVerifiedPackage(
+      info,
+      fileName: 'mellow_music_v$safeVersion.apk',
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+    await _installerChannel.invokeMethod('installApk', {
+      'filePath': saveFile.path,
+    });
+  }
+
+  Future<void> _downloadAndExecuteWindowsInstaller(
+    AppVersionInfo info, {
+    required void Function(double progress, [String? speedText]) onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    final safeVersion = sanitizeVersionTag(info.versionName);
+    final saveFile = await _downloadVerifiedPackage(
+      info,
+      fileName: 'mellow_music_setup_v$safeVersion.exe',
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+    // 严禁 runInShell: true，防止恶意构造字符命令注入
+    await Process.start(saveFile.path, [], runInShell: false);
+  }
+
+  Future<void> _downloadAndOpenMacInstaller(
+    AppVersionInfo info, {
+    required void Function(double progress, [String? speedText]) onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    final safeVersion = sanitizeVersionTag(info.versionName);
+    final saveFile = await _downloadVerifiedPackage(
+      info,
+      fileName: 'mellow_music_v$safeVersion.dmg',
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+
+    try {
+      await _windowChannel.invokeMethod('openFile', {'path': saveFile.path});
+    } catch (e) {
+      debugPrint('[VersionCheckService] macOS window channel openFile 回退: $e');
+      await Process.run('open', [saveFile.path], runInShell: false);
+    }
+  }
+
+  Future<void> _downloadAndOpenLinuxPackage(
+    AppVersionInfo info, {
+    required void Function(double progress, [String? speedText]) onProgress,
+    CancelToken? cancelToken,
+  }) async {
+    final safeVersion = sanitizeVersionTag(info.versionName);
+    final saveFile = await _downloadVerifiedPackage(
+      info,
+      fileName: 'mellow_music_v$safeVersion.deb',
+      onProgress: onProgress,
+      cancelToken: cancelToken,
+    );
+    await Process.run('xdg-open', [saveFile.path], runInShell: false);
+  }
+
+  PlatformUpdateInfo? _resolvePlatformInfo(AppVersionInfo info) {
+    if (isAndroidOverride) return info.platforms['android'];
+    if (isMacOsOverride) return info.platforms['macos'];
+    if (isWindowsOverride) return info.platforms['windows'];
+    return info.currentPlatformInfo;
+  }
+
+  /// 统一安全流式下载与校验核心（带并发锁、无 Content-Length 进度/速率反馈及强 SHA256 校验）
+  Future<File> _downloadVerifiedPackage(
+    AppVersionInfo info, {
+    required String fileName,
+    required void Function(double progress, [String? speedText]) onProgress,
+    CancelToken? cancelToken,
+  }) async {
     final running = activeDownload.value;
     if (running != null && running.info.versionCode == info.versionCode) {
-      return;
+      throw StateError('相同版本的更新包正在下载中');
     }
 
     final token = cancelToken ?? CancelToken();
     activeDownload.value = ActiveDownload(info: info, cancelToken: token);
 
     try {
-      final tempDir = await getTemporaryDirectory();
-      final fileName = 'mellow_music_v${info.versionName}.apk';
-      final saveFile = File('${tempDir.path}/$fileName');
+      final tempDir = downloadDirectoryOverride ?? await getTemporaryDirectory();
+      final saveFile = File(p.join(tempDir.path, fileName));
+      final platformInfo = _resolvePlatformInfo(info);
 
-      final platformInfo = info.currentPlatformInfo;
+      // 优先官方直连地址，仅在官方失败时回退加速节点
       final rawCandidates = <String>{
-        ...buildAcceleratedDownloadUrls(platformInfo?.backupUrl),
         ...buildAcceleratedDownloadUrls(platformInfo?.downloadUrl),
-        ...buildAcceleratedDownloadUrls(info.downloadUrl),
+        ...buildAcceleratedDownloadUrls(platformInfo?.backupUrl),
+        if (platformInfo == null)
+          ...buildAcceleratedDownloadUrls(info.downloadUrl),
       }.toList();
 
-      final candidates = await raceCandidateUrls(rawCandidates);
-      bool downloadSuccess = false;
+      if (rawCandidates.isEmpty) {
+        throw Exception('当前版本未提供可用的下载链接');
+      }
 
-      for (final url in candidates) {
-        if (token.isCancelled) return;
+      // 正式环境提前阻断无 SHA256 摘要的下载，防止耗费流量下载未签名受信任包
+      final expectedSha = platformInfo?.sha256?.trim();
+      if ((expectedSha == null || expectedSha.isEmpty) &&
+          !allowEmptySha256ForTest) {
+        throw Exception('安全校验拒绝：版本清单缺少安装包 SHA256 校验摘要');
+      }
+
+      String? lastVerifyError;
+      for (final url in rawCandidates) {
+        if (token.isCancelled) {
+          throw DioException.requestCancelled(
+            requestOptions: RequestOptions(path: url),
+            reason: '下载已取消',
+          );
+        }
         try {
+          if (await saveFile.exists()) {
+            await saveFile.delete();
+          }
           int lastReceived = 0;
           int lastTimestamp = DateTime.now().millisecondsSinceEpoch;
-          double currentSpeedMB = 0.0;
+          double currentSpeedBytesPerSec = 0.0;
 
           final response = await _dio.download(
             url,
@@ -484,214 +628,105 @@ class VersionCheckService {
               sendTimeout: const Duration(seconds: 20),
             ),
             onReceiveProgress: (received, total) {
-              if (total > 0) {
-                final now = DateTime.now().millisecondsSinceEpoch;
-                final delta = now - lastTimestamp;
-                if (delta >= 600) {
-                  final bytesDelta = received - lastReceived;
-                  currentSpeedMB =
-                      (bytesDelta / (delta / 1000.0)) / (1024 * 1024);
-                  lastReceived = received;
-                  lastTimestamp = now;
-                }
-                final progress = (received / total).clamp(0.0, 1.0);
-                final speedStr = currentSpeedMB > 0.05
-                    ? '${currentSpeedMB.toStringAsFixed(1)} MB/s'
-                    : '';
-                final speed = speedStr.isNotEmpty ? speedStr : null;
-                activeDownload.value = activeDownload.value
-                    ?.copyWith(progress: progress, speedText: speed);
-                onProgress(progress, speed);
+              final now = DateTime.now().millisecondsSinceEpoch;
+              final deltaMs = now - lastTimestamp;
+              if (deltaMs >= 500) {
+                final bytesDelta = received - lastReceived;
+                currentSpeedBytesPerSec = bytesDelta / (deltaMs / 1000.0);
+                lastReceived = received;
+                lastTimestamp = now;
               }
+
+              final effectiveTotal = total > 0
+                  ? total
+                  : (platformInfo?.fileSize ?? 0);
+              final double progress = effectiveTotal > 0
+                  ? (received / effectiveTotal).clamp(0.0, total > 0 ? 1.0 : 0.99)
+                  : 0.0; // 未知总长时传 0.0 触发 UI 不确定进度条动画
+
+              final speedLabel = _formatSpeedLabel(
+                currentSpeedBytesPerSec,
+                receivedBytes: received,
+                unknownTotal: effectiveTotal <= 0,
+              );
+
+              activeDownload.value = activeDownload.value?.copyWith(
+                progress: progress,
+                speedText: speedLabel,
+              );
+              onProgress(progress, speedLabel);
             },
           );
 
           if (response.statusCode == 200 && await saveFile.exists()) {
-            final reason = await _verifyFile(saveFile, platformInfo);
+            final reason = await verifyDownloadedFile(saveFile, platformInfo);
             if (reason != null) {
-              debugPrint('[VersionCheckService] APK 文件校验未通过($reason)，尝试备选镜像');
+              lastVerifyError = reason;
+              debugPrint('[VersionCheckService] 文件校验未通过($reason)，尝试备选节点');
               await saveFile.delete();
               continue;
             }
-            downloadSuccess = true;
-            break;
+            onProgress(1.0, null);
+            return saveFile;
           }
         } catch (e) {
-          if (token.isCancelled) return;
-          debugPrint('[VersionCheckService] Android 下载节点 $url 异常: $e');
-        }
-      }
-
-      if (!downloadSuccess) {
-        throw Exception('所有 APK 下载节点均不可用，请检查网络后重试');
-      }
-
-      onProgress(1.0, null);
-
-      // 调用原生 MethodChannel，通过 FileProvider 优雅拉起系统安装器
-      await _installerChannel.invokeMethod('installApk', {
-        'filePath': saveFile.path,
-      });
-    } finally {
-      activeDownload.value = null;
-    }
-  }
-
-  Future<void> _downloadAndExecuteWindowsInstaller(
-    AppVersionInfo info, {
-    required void Function(double progress, [String? speedText]) onProgress,
-    CancelToken? cancelToken,
-  }) async {
-    final running = activeDownload.value;
-    if (running != null && running.info.versionCode == info.versionCode) {
-      return;
-    }
-
-    final token = cancelToken ?? CancelToken();
-    activeDownload.value = ActiveDownload(info: info, cancelToken: token);
-
-    try {
-      final tempDir = await getTemporaryDirectory();
-      final fileName = 'mellow_music_setup_v${info.versionName}.exe';
-      final saveFile = File('${tempDir.path}\\$fileName');
-
-      final platformInfo = info.currentPlatformInfo;
-      final rawCandidates = <String>{
-        ...buildAcceleratedDownloadUrls(platformInfo?.backupUrl),
-        ...buildAcceleratedDownloadUrls(platformInfo?.downloadUrl),
-        ...buildAcceleratedDownloadUrls(info.downloadUrl),
-      }.toList();
-
-      final candidates = await raceCandidateUrls(rawCandidates);
-      bool downloadSuccess = false;
-
-      for (final url in candidates) {
-        if (token.isCancelled) return;
-        try {
-          int lastReceived = 0;
-          int lastTimestamp = DateTime.now().millisecondsSinceEpoch;
-          double currentSpeedMB = 0.0;
-
-          final response = await _dio.download(
-            url,
-            saveFile.path,
-            cancelToken: token,
-            options: Options(
-              receiveTimeout: const Duration(seconds: 60),
-              sendTimeout: const Duration(seconds: 20),
-            ),
-            onReceiveProgress: (received, total) {
-              if (total > 0) {
-                final now = DateTime.now().millisecondsSinceEpoch;
-                final delta = now - lastTimestamp;
-                if (delta >= 600) {
-                  final bytesDelta = received - lastReceived;
-                  currentSpeedMB = (bytesDelta / (delta / 1000.0)) / (1024 * 1024);
-                  lastReceived = received;
-                  lastTimestamp = now;
-                }
-                final progress = (received / total).clamp(0.0, 1.0);
-                final speedStr = currentSpeedMB > 0.05
-                    ? '${currentSpeedMB.toStringAsFixed(1)} MB/s'
-                    : '';
-                final speed = speedStr.isNotEmpty ? speedStr : null;
-                activeDownload.value = activeDownload.value
-                    ?.copyWith(progress: progress, speedText: speed);
-                onProgress(progress, speed);
-              }
-            },
-          );
-
-          if (response.statusCode == 200 && await saveFile.exists()) {
-            final reason = await _verifyFile(saveFile, platformInfo);
-            if (reason != null) {
-              debugPrint('[VersionCheckService] 文件校验未通过($reason)，尝试备选镜像');
-              await saveFile.delete();
-              continue;
-            }
-            downloadSuccess = true;
-            break;
-          }
-        } catch (e) {
-          if (token.isCancelled) return;
+          if (token.isCancelled) rethrow;
           debugPrint('[VersionCheckService] 节点 $url 下载失败: $e');
         }
       }
 
-      if (!downloadSuccess) {
-        throw Exception('所有下载节点均不可用，请检查网络或稍后重试');
-      }
-
-      onProgress(1.0, null);
-
-      // 唤起 Windows 安装程序
-      await Process.start(saveFile.path, [], runInShell: true);
+      throw Exception(
+        lastVerifyError ?? '所有下载节点均不可用，请检查网络后重试',
+      );
     } finally {
       activeDownload.value = null;
     }
   }
 
-  Future<void> _downloadAndOpenMacInstaller(
-    AppVersionInfo info, {
-    required void Function(double progress, [String? speedText]) onProgress,
-    CancelToken? cancelToken,
-  }) async {
-    final tempDir = await getTemporaryDirectory();
-    final fileName = 'mellow_music_v${info.versionName}.dmg';
-    final saveFile = File('${tempDir.path}/$fileName');
-
-    final platformInfo = info.currentPlatformInfo;
-    final rawCandidates = <String>{
-      ...buildAcceleratedDownloadUrls(platformInfo?.backupUrl),
-      ...buildAcceleratedDownloadUrls(platformInfo?.downloadUrl),
-      ...buildAcceleratedDownloadUrls(info.downloadUrl),
-    }.toList();
-
-    final candidates = await raceCandidateUrls(rawCandidates);
-    bool downloadSuccess = false;
-
-    for (final url in candidates) {
-      if (cancelToken?.isCancelled == true) return;
-      try {
-        final response = await _dio.download(
-          url,
-          saveFile.path,
-          cancelToken: cancelToken,
-          options: Options(receiveTimeout: const Duration(seconds: 60)),
-          onReceiveProgress: (received, total) {
-            if (total > 0) {
-              onProgress((received / total).clamp(0.0, 1.0));
-            }
-          },
-        );
-        if (response.statusCode == 200 && await saveFile.exists()) {
-          downloadSuccess = true;
-          break;
-        }
-      } catch (_) {}
+  String? _formatSpeedLabel(
+    double bytesPerSec, {
+    required int receivedBytes,
+    required bool unknownTotal,
+  }) {
+    String? rate;
+    if (bytesPerSec >= 1024 * 1024) {
+      rate = '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    } else if (bytesPerSec >= 1024) {
+      rate = '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
     }
 
-    if (downloadSuccess) {
-      onProgress(1.0, null);
-      await Process.run('open', [saveFile.path]);
-    } else {
-      throw Exception('macOS 安装包下载失败');
+    if (unknownTotal) {
+      final downloadedMb = (receivedBytes / (1024 * 1024)).toStringAsFixed(1);
+      return rate != null ? '已下 $downloadedMb MB · $rate' : '已下 $downloadedMb MB';
     }
+    return rate;
   }
 
-  Future<String?> _verifyFile(File file, PlatformUpdateInfo? info) async {
+  /// 流式 SHA256 文件完整性与安全校验（避免 readAsBytes 引发 OOM）
+  @visibleForTesting
+  Future<String?> verifyDownloadedFile(
+    File file,
+    PlatformUpdateInfo? info,
+  ) async {
     if (!await file.exists()) return '文件不存在';
     final len = await file.length();
-    // 基础防截断防 404 错误页保护：安装包至少大于 1MB
-    if (len < 1024 * 1024) return '文件过小($len B)';
+    if (len < minInstallerBytesForTest) {
+      return '文件过小($len B)';
+    }
 
     final expectedSha = info?.sha256?.trim().toLowerCase();
-    if (expectedSha != null && expectedSha.isNotEmpty) {
-      final bytes = await file.readAsBytes();
-      final actualSha = sha256.convert(bytes).toString();
-      if (actualSha != expectedSha) {
-        return 'SHA256 不一致: 期望 $expectedSha, 实际 $actualSha';
+    if (expectedSha == null || expectedSha.isEmpty) {
+      if (allowEmptySha256ForTest) {
+        return null;
       }
+      return '安全校验拒绝：缺少 SHA256 校验摘要';
+    }
+
+    // 流式分块计算 SHA256 摘要，避免几十 MB 安装包全量读入内存导致 OOM
+    final digest = await sha256.bind(file.openRead()).first;
+    final actualSha = digest.toString().toLowerCase();
+    if (actualSha != expectedSha) {
+      return 'SHA256 不一致: 期望 $expectedSha, 实际 $actualSha';
     }
     return null;
   }
