@@ -3,7 +3,7 @@ import 'player_backend.dart';
 
 /// 非 Web 平台（Android / iOS / macOS / Windows / Linux / Test VM）安全占位实现
 /// 确保通过标准条件导出在非 Web 平台零编译错误、零 js_interop 依赖。
-class WebAudioDspBackend implements AudioPlayerBackend {
+class WebAudioDspBackend implements NativeMediaEventBackend {
   static bool get isSupported => false;
 
   final _positionController = StreamController<Duration>.broadcast();
@@ -26,8 +26,13 @@ class WebAudioDspBackend implements AudioPlayerBackend {
   @override
   Stream<void> get onPlayerComplete => _completeController.stream;
 
+  @override
   Stream<String> get onPlaybackError => _errorController.stream;
+
+  @override
   Stream<String> get onMediaButton => _mediaButtonController.stream;
+
+  @override
   Stream<Duration> get onSeekTo => _seekToController.stream;
 
   @override
@@ -47,6 +52,7 @@ class WebAudioDspBackend implements AudioPlayerBackend {
   @override
   Future<void> setVolume(double volume) async {}
 
+  @override
   Future<void> applyAudioEffects({
     required bool enabled,
     required List<double> bandGainsDb,
@@ -54,6 +60,7 @@ class WebAudioDspBackend implements AudioPlayerBackend {
     required double spatializer,
   }) async {}
 
+  @override
   Future<void> updateNowPlayingMetadata({
     required String trackId,
     required String title,
@@ -65,8 +72,10 @@ class WebAudioDspBackend implements AudioPlayerBackend {
     required bool isPlaying,
   }) async {}
 
+  @override
   Future<void> updateLyricLine(String lyric) async {}
 
+  @override
   Future<void> clearNowPlaying() async {}
 
   @override
