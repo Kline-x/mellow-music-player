@@ -311,7 +311,7 @@ class AudioPlayerService extends ChangeNotifier {
     if (backend is AndroidNativeAudioBackend) {
       overrideLabel = backend.isUsingFallback
           ? '标准音频直出（Android 原生 DSP 未就绪）'
-          : 'Android DynamicsProcessing 硬件实时音效';
+          : 'Android 原生 PCM 浮点实时 DSP';
     } else if (backend is AppleNativeAudioBackend) {
       overrideLabel = backend.isUsingFallback
           ? '标准音频直出（Apple 原生 DSP 未就绪）'
