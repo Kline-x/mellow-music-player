@@ -13,7 +13,8 @@ import '../../core/sources/online_music_service.dart';
 import '../../core/storage/storage_service.dart';
 import '../common/modals.dart';
 
-/// 桌面端独立全屏搜索主视图 (DesktopSearchView - 替代局促小弹窗)
+/// 桌面端独立全屏搜索主视图 (DesktopSearchView)
+/// 使用 ListView.builder (SliverChildBuilderDelegate) 对单曲结果实行惰性虚拟化渲染
 class DesktopSearchView extends StatefulWidget {
   final Function(String viewId, [String? extra]) onNavigate;
   final String? initialQuery;
@@ -47,7 +48,7 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
   List<String> _history = [];
   int _searchSessionToken = 0;
 
-  // 搜索即时联想状态 (输入前几个字弹出相关歌曲，即点即播)
+  // 搜索即时联想状态
   List<Track> _suggestedTracks = [];
   bool _isLoadingSuggestions = false;
   bool _showSuggestions = false;
@@ -77,7 +78,7 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
       _executeSearch(widget.initialQuery!.trim());
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) {
+      if (mounted && (widget.initialQuery == null || widget.initialQuery!.trim().isEmpty)) {
         _focusNode.requestFocus();
       }
     });
@@ -85,8 +86,13 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
 
   void _onScroll() {
     if (_scrollController.hasClients &&
-        _scrollController.position.pixels >= _scrollController.position.maxScrollExtent - 280) {
-      if (!_isLoadingMoreSongs && _hasMoreSongs && _activeCategory == 'songs' && !_isLoading) {
+        _scrollController.position.pixels >=
+            _scrollController.position.maxScrollExtent - 280) {
+      if (!_isLoadingMoreSongs &&
+          _hasMoreSongs &&
+          _activeCategory == 'songs' &&
+          !_isLoading &&
+          _searchResults.isNotEmpty) {
         _loadMoreSongs();
       }
     }
@@ -114,6 +120,11 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     final cleanQuery = query.trim();
     if (cleanQuery.isEmpty) return;
 
+    // 搜索提交后释放输入框焦点，便于用户直接使用空格/方向键控播
+    if (_focusNode.hasFocus) {
+      _focusNode.unfocus();
+    }
+
     final token = ++_searchSessionToken;
 
     setState(() {
@@ -131,11 +142,15 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     _loadHistory();
 
     try {
-      final tracksFuture = OnlineMusicService.searchOnlineTracks(cleanQuery, page: 1, limit: 35);
-      final playlistsFuture = OnlineMusicService.searchOnlinePlaylists(cleanQuery, limit: 20);
-      final artistsFuture = OnlineMusicService.searchOnlineArtists(cleanQuery, limit: 20);
+      final tracksFuture =
+          OnlineMusicService.searchOnlineTracks(cleanQuery, page: 1, limit: 35);
+      final playlistsFuture =
+          OnlineMusicService.searchOnlinePlaylists(cleanQuery, limit: 20);
+      final artistsFuture =
+          OnlineMusicService.searchOnlineArtists(cleanQuery, limit: 20);
 
-      final res = await Future.wait([tracksFuture, playlistsFuture, artistsFuture]);
+      final res =
+          await Future.wait([tracksFuture, playlistsFuture, artistsFuture]);
 
       if (mounted && token == _searchSessionToken) {
         setState(() {
@@ -163,7 +178,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
 
     try {
       final nextPage = _songPage + 1;
-      final more = await OnlineMusicService.searchOnlineTracks(_currentQuery, page: nextPage, limit: 30);
+      final more = await OnlineMusicService.searchOnlineTracks(_currentQuery,
+          page: nextPage, limit: 30);
       if (mounted && token == _searchSessionToken) {
         setState(() {
           _isLoadingMoreSongs = false;
@@ -171,19 +187,23 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           if (more.isEmpty) {
             _hasMoreSongs = false;
           } else {
-            _searchResults = OnlineMusicService.dedupeByTitleArtist([..._searchResults, ...more]);
+            _searchResults = OnlineMusicService.dedupeByTitleArtist(
+                [..._searchResults, ...more]);
           }
         });
       }
     } catch (_) {
-      if (mounted && token == _searchSessionToken) setState(() => _isLoadingMoreSongs = false);
+      if (mounted && token == _searchSessionToken) {
+        setState(() => _isLoadingMoreSongs = false);
+      }
     }
   }
 
   Future<void> _fetchPlaylistsOnly(String query) async {
     setState(() => _isLoadingPlaylists = true);
     try {
-      final res = await OnlineMusicService.searchOnlinePlaylists(query, limit: 20);
+      final res =
+          await OnlineMusicService.searchOnlinePlaylists(query, limit: 20);
       if (mounted) {
         setState(() {
           _isLoadingPlaylists = false;
@@ -198,7 +218,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
   Future<void> _fetchArtistsOnly(String query) async {
     setState(() => _isLoadingArtists = true);
     try {
-      final res = await OnlineMusicService.searchOnlineArtists(query, limit: 20);
+      final res =
+          await OnlineMusicService.searchOnlineArtists(query, limit: 20);
       if (mounted) {
         setState(() {
           _isLoadingArtists = false;
@@ -238,7 +259,6 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
       return;
     }
 
-    // 1. 本地已知曲库与预置曲目毫秒级快速匹配
     final lower = query.toLowerCase();
     final localMatches = getAllKnownTracks().where((t) {
       return t.title.toLowerCase().contains(lower) ||
@@ -254,17 +274,18 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
       }
     });
 
-    // 2. 250ms 防抖网络联想 (并发全网多源)
     final token = ++_suggestSessionToken;
     _debounceTimer = Timer(const Duration(milliseconds: 250), () async {
       try {
-        final onlineResults = await OnlineMusicService.searchOnlineTracks(query, limit: 6);
+        final onlineResults =
+            await OnlineMusicService.searchOnlineTracks(query, limit: 6);
         if (!mounted || token != _suggestSessionToken) return;
 
         final merged = <Track>[];
         final seen = <String>{};
         for (final t in [...onlineResults, ...localMatches]) {
-          final key = '${t.title.trim().toLowerCase()}_${t.artist.trim().toLowerCase()}';
+          final key =
+              '${t.title.trim().toLowerCase()}_${t.artist.trim().toLowerCase()}';
           if (seen.add(key)) {
             merged.add(t);
             if (merged.length >= 6) break;
@@ -285,23 +306,106 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     });
   }
 
+  void _appendSearchResultsToQueue(
+      BuildContext context, AudioPlayerService player) {
+    final existingIds = player.playlist.map((t) => t.id).toSet();
+    final newTracks =
+        _searchResults.where((t) => !existingIds.contains(t.id)).toList();
+    if (newTracks.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('搜索结果中的歌曲已在当前播放队列中'),
+          duration: Duration(seconds: 2),
+        ),
+      );
+      return;
+    }
+    player.appendPlaylist(newTracks);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已将 ${newTracks.length} 首歌曲加入播放队列'),
+        duration: const Duration(seconds: 2),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
-    final player = context.watch<AudioPlayerService>();
+    final player = context.read<AudioPlayerService>();
     final isDark = theme.isDarkMode;
+
+    final hasResults = _searchResults.isNotEmpty ||
+        _playlistResults.isNotEmpty ||
+        _artistResults.isNotEmpty;
+    final isVirtualizedSongList = !_isLoading &&
+        _currentQuery.isNotEmpty &&
+        hasResults &&
+        _activeCategory == 'songs' &&
+        _searchResults.isNotEmpty;
+
+    // 虚拟化结构：始终维护唯一 ListView (SliverList)，单曲列表按可视区按需实例化
+    final int itemCount = isVirtualizedSongList
+        ? 3 + _searchResults.length // [0: 头部+搜索框, 1: 操作栏+表头, 2..N+1: 歌曲行, N+2: 底部]
+        : 2; // [0: 头部+搜索框, 1: 状态/歌单/歌手/预搜索视图]
 
     return Scrollbar(
       controller: _scrollController,
       thumbVisibility: false,
-      child: ListView(
+      child: ListView.builder(
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(32, 24, 32, 128),
+        itemCount: itemCount,
+        itemBuilder: (context, index) {
+          if (index == 0) {
+            return _buildSearchHeaderAndInput(theme, player, isDark);
+          }
+
+          if (isVirtualizedSongList) {
+            if (index == 1) {
+              return _buildSongsTableHeaderSection(theme, player, isDark);
+            }
+            final songIndex = index - 2;
+            if (songIndex < _searchResults.length) {
+              final track = _searchResults[songIndex];
+              return RepaintBoundary(
+                child: _buildSongRow(context, theme, player, track, songIndex),
+              );
+            }
+            return _buildSongsFooterSection(theme);
+          }
+
+          if (_isLoading) {
+            return _buildLoadingState(theme);
+          } else if (_currentQuery.isNotEmpty && hasResults) {
+            if (_activeCategory == 'playlists') {
+              return _buildPlaylistsResultsView(theme, player);
+            } else if (_activeCategory == 'artists') {
+              return _buildArtistsResultsView(theme, player);
+            }
+            return _buildEmptySongsCategory(theme);
+          } else if (_currentQuery.isNotEmpty) {
+            return _buildEmptyResultsView(theme);
+          } else {
+            return _buildPreSearchView(theme);
+          }
+        },
+      ),
+    );
+  }
+
+  Widget _buildSearchHeaderAndInput(
+      ThemeProvider theme, AudioPlayerService player, bool isDark) {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // 1. 顶部大标题与副标题
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        // 1. 顶部大标题与分类胶囊 (使用 Wrap 防止窄视口溢出)
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 16,
+          runSpacing: 12,
           children: [
             Column(
               crossAxisAlignment: CrossAxisAlignment.start,
@@ -322,14 +426,17 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                 ),
               ],
             ),
-            // 分类筛选 Tab 胶囊
             Container(
               padding: const EdgeInsets.all(4),
               decoration: BoxDecoration(
-                color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.04),
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.05)
+                    : Colors.black.withValues(alpha: 0.04),
                 borderRadius: MellowRadii.borderPill,
                 border: Border.all(
-                  color: isDark ? Colors.white.withValues(alpha: 0.08) : Colors.black.withValues(alpha: 0.04),
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.08)
+                      : Colors.black.withValues(alpha: 0.04),
                   width: 0.5,
                 ),
               ),
@@ -337,7 +444,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   _buildCategoryTab('songs', '单曲', Icons.music_note_rounded),
-                  _buildCategoryTab('playlists', '歌单', Icons.queue_music_rounded),
+                  _buildCategoryTab(
+                      'playlists', '歌单', Icons.queue_music_rounded),
                   _buildCategoryTab('artists', '歌手', Icons.person_rounded),
                 ],
               ),
@@ -380,7 +488,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
               ),
               if (_searchController.text.isNotEmpty)
                 IconButton(
-                  icon: Icon(Icons.clear_rounded, size: 18, color: theme.textMuted),
+                  icon: Icon(Icons.clear_rounded,
+                      size: 18, color: theme.textMuted),
                   splashRadius: 18,
                   onPressed: _clearSearch,
                 ),
@@ -390,35 +499,435 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                 icon: Icons.arrow_forward_rounded,
                 isActive: true,
                 isPill: true,
-                padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
                 onTap: () => _executeSearch(_searchController.text),
               ),
             ],
           ),
         ),
 
-        // 2.5 实时歌曲联想提示 (输入前几个字弹出相关歌曲，即点即播)
-        if (_showSuggestions && (_suggestedTracks.isNotEmpty || _isLoadingSuggestions)) ...[
+        // 实时歌曲联想提示
+        if (_showSuggestions &&
+            (_suggestedTracks.isNotEmpty || _isLoadingSuggestions)) ...[
           const SizedBox(height: 12),
           _buildSearchSuggestions(theme, player),
         ],
         const SizedBox(height: 20),
-
-        // 3. 搜索内容区
-        if (_isLoading)
-          _buildLoadingState(theme)
-        else if (_currentQuery.isNotEmpty && (_searchResults.isNotEmpty || _playlistResults.isNotEmpty || _artistResults.isNotEmpty))
-          _buildResultsView(theme, player)
-        else if (_currentQuery.isNotEmpty)
-          _buildEmptyResultsView(theme)
-        else
-          _buildPreSearchView(theme),
       ],
+    );
+  }
+
+  Widget _buildSongsTableHeaderSection(
+      ThemeProvider theme, AudioPlayerService player, bool isDark) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final showAlbum = constraints.maxWidth >= 740;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 16,
+              runSpacing: 10,
+              children: [
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Flexible(
+                      child: Text(
+                        '搜索「$_currentQuery」',
+                        style: TextStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.bold,
+                          color: theme.textPrimary,
+                        ),
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: theme.accentColor.withValues(alpha: 0.15),
+                        borderRadius: MellowRadii.borderPill,
+                      ),
+                      child: Text(
+                        '${_searchResults.length} 首高保真单曲',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.bold,
+                          color: theme.accentColor,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  children: [
+                    SoftButton(
+                      label: '播放全部',
+                      icon: Icons.play_arrow_rounded,
+                      isActive: true,
+                      isPill: true,
+                      onTap: () {
+                        if (_searchResults.isNotEmpty) {
+                          player.playPlaylist(_searchResults, startIndex: 0);
+                        }
+                      },
+                    ),
+                    SoftButton(
+                      label: '加入待播队列',
+                      icon: Icons.queue_music_rounded,
+                      isPill: true,
+                      onTap: () => _appendSearchResultsToQueue(context, player),
+                    ),
+                  ],
+                ),
+              ],
+            ),
+            const SizedBox(height: 18),
+
+            // 结果列表表头（严格与数据行宽度一一对齐：36 + 58 + 标题 + 歌手 + [专辑] + 56 + 96）
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+              child: Row(
+                children: [
+                  SizedBox(
+                    width: 36,
+                    child: Text('#',
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: theme.textMuted)),
+                  ),
+                  const SizedBox(width: 58), // 对齐 44 封面 + 14 间距
+                  Expanded(
+                    flex: showAlbum ? 4 : 6,
+                    child: Text('歌曲标题',
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: theme.textMuted)),
+                  ),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    flex: showAlbum ? 3 : 4,
+                    child: Text('歌手',
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: theme.textMuted)),
+                  ),
+                  if (showAlbum) ...[
+                    const SizedBox(width: 8),
+                    Expanded(
+                      flex: 3,
+                      child: Text('专辑',
+                          style: TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                              color: theme.textMuted)),
+                    ),
+                  ],
+                  const SizedBox(width: 8),
+                  SizedBox(
+                    width: 56,
+                    child: Text('时长',
+                        style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: theme.textMuted)),
+                  ),
+                  const SizedBox(width: 96), // 对齐操作按钮区
+                ],
+              ),
+            ),
+            Divider(
+              height: 1,
+              thickness: 0.5,
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.05)
+                  : Colors.black.withValues(alpha: 0.04),
+            ),
+            const SizedBox(height: 8),
+          ],
+        );
+      },
+    );
+  }
+
+  Widget _buildSongRow(
+    BuildContext context,
+    ThemeProvider theme,
+    AudioPlayerService player,
+    Track track,
+    int index,
+  ) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final showAlbum = constraints.maxWidth >= 740;
+        final showBadges = constraints.maxWidth >= 560;
+
+        return Selector<AudioPlayerService, (bool, bool)>(
+          selector: (_, p) => (
+            p.currentTrack?.id == track.id && p.isPlaying,
+            p.isFavorite(track.id),
+          ),
+          builder: (context, rowState, _) {
+            final isPlayingCurrent = rowState.$1;
+            final isFav = rowState.$2;
+
+            return Padding(
+              padding: const EdgeInsets.only(bottom: 6),
+              child: SoftCard(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                borderRadius: MellowRadii.borderR12,
+                onTap: () {
+                  if (_focusNode.hasFocus) _focusNode.unfocus();
+                  player.playTrack(track);
+                },
+                child: Row(
+                  children: [
+                    // 序号 (36px)
+                    SizedBox(
+                      width: 36,
+                      child: isPlayingCurrent
+                          ? Icon(Icons.volume_up_rounded,
+                              size: 16, color: theme.accentColor)
+                          : Text(
+                              (index + 1).toString().padLeft(2, '0'),
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: theme.textMuted,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                    ),
+                    // 封面 (44px + 14px = 58px)
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(8),
+                      child: MellowImage(
+                        url: track.coverUrl,
+                        width: 44,
+                        height: 44,
+                      ),
+                    ),
+                    const SizedBox(width: 14),
+                    // 标题与徽章（窄视口自动收起冗余徽章且严格不溢出）
+                    Expanded(
+                      flex: showAlbum ? 4 : 6,
+                      child: Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              track.title,
+                              style: TextStyle(
+                                fontSize: 13.5,
+                                fontWeight: FontWeight.w600,
+                                color: isPlayingCurrent
+                                    ? theme.accentColor
+                                    : theme.textPrimary,
+                              ),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                          if (showBadges) ...[
+                            const SizedBox(width: 6),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 4, vertical: 1),
+                              decoration: BoxDecoration(
+                                border: Border.all(
+                                  color:
+                                      theme.accentColor.withValues(alpha: 0.5),
+                                  width: 0.8,
+                                ),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                track.source.contains('flac') ? 'SQ' : 'HQ',
+                                style: TextStyle(
+                                  fontSize: 9,
+                                  fontWeight: FontWeight.bold,
+                                  color: theme.accentColor,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 4),
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 4, vertical: 1),
+                              decoration: BoxDecoration(
+                                color:
+                                    theme.accentColor.withValues(alpha: 0.1),
+                                borderRadius: BorderRadius.circular(4),
+                              ),
+                              child: Text(
+                                AudioPlayerService.formatSourceDisplayName(
+                                    track.source),
+                                style: TextStyle(
+                                  fontSize: 8.5,
+                                  color: theme.accentColor,
+                                  fontWeight: FontWeight.bold,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    // 歌手
+                    Expanded(
+                      flex: showAlbum ? 3 : 4,
+                      child: Text(
+                        track.artist,
+                        style:
+                            TextStyle(fontSize: 13, color: theme.textSecondary),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    // 专辑
+                    if (showAlbum) ...[
+                      const SizedBox(width: 8),
+                      Expanded(
+                        flex: 3,
+                        child: Text(
+                          track.album,
+                          style:
+                              TextStyle(fontSize: 12.5, color: theme.textMuted),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(width: 8),
+                    // 时长 (56px)
+                    SizedBox(
+                      width: 56,
+                      child: Text(
+                        '${track.duration.inMinutes.remainder(60).toString().padLeft(2, '0')}:${track.duration.inSeconds.remainder(60).toString().padLeft(2, '0')}',
+                        style: TextStyle(fontSize: 12, color: theme.textMuted),
+                      ),
+                    ),
+                    // 操作按钮群 (固定 96px，严格对齐表头)
+                    SizedBox(
+                      width: 96,
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.end,
+                        children: [
+                          GestureDetector(
+                            onTap: () => player.toggleFavorite(track.id, track),
+                            child: Icon(
+                              isFav
+                                  ? Icons.favorite_rounded
+                                  : Icons.favorite_border_rounded,
+                              size: 18,
+                              color: isFav
+                                  ? const Color(0xFFEF4444)
+                                  : theme.textMuted,
+                            ),
+                          ),
+                          const SizedBox(width: 14),
+                          GestureDetector(
+                            onTap: () {
+                              showDialog(
+                                context: context,
+                                builder: (_) =>
+                                    AddToPlaylistModal(track: track),
+                              );
+                            },
+                            child: Icon(Icons.playlist_add_rounded,
+                                size: 20, color: theme.textMuted),
+                          ),
+                          const SizedBox(width: 12),
+                          GestureDetector(
+                            onTap: () => player.playTrack(track),
+                            child: Container(
+                              padding: const EdgeInsets.all(5),
+                              decoration: BoxDecoration(
+                                color:
+                                    theme.accentColor.withValues(alpha: 0.15),
+                                shape: BoxShape.circle,
+                              ),
+                              child: Icon(
+                                isPlayingCurrent
+                                    ? Icons.pause_rounded
+                                    : Icons.play_arrow_rounded,
+                                size: 16,
+                                color: theme.accentColor,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            );
+          },
+        );
+      },
+    );
+  }
+
+  Widget _buildSongsFooterSection(ThemeProvider theme) {
+    if (_hasMoreSongs && _searchResults.isNotEmpty) {
+      return Padding(
+        padding: const EdgeInsets.symmetric(vertical: 20),
+        child: Center(
+          child: SoftButton(
+            label: _isLoadingMoreSongs
+                ? '正在拉取更多高品质单曲...'
+                : '加载更多歌曲 (已呈现 ${_searchResults.length} 首)',
+            icon: _isLoadingMoreSongs
+                ? Icons.hourglass_top_rounded
+                : Icons.expand_more_rounded,
+            isPill: true,
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
+            onTap: _isLoadingMoreSongs ? null : _loadMoreSongs,
+          ),
+        ),
+      );
+    }
+    return Padding(
+      padding: const EdgeInsets.only(top: 24),
+      child: Center(
+        child: Text(
+          '已为您呈现全部 ${_searchResults.length} 首相关高保真单曲',
+          style: TextStyle(fontSize: 12, color: theme.textMuted),
+        ),
       ),
     );
   }
 
-  Widget _buildSearchSuggestions(ThemeProvider theme, AudioPlayerService player) {
+  Widget _buildEmptySongsCategory(ThemeProvider theme) {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 40),
+        child: Column(
+          children: [
+            Icon(Icons.music_off_rounded, size: 48, color: theme.textMuted),
+            const SizedBox(height: 12),
+            Text('未找到相关单曲，请尝试其它关键词',
+                style: TextStyle(color: theme.textMuted, fontSize: 13)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildSearchSuggestions(
+      ThemeProvider theme, AudioPlayerService player) {
     return Container(
       margin: const EdgeInsets.only(bottom: 8),
       child: SoftCard(
@@ -430,15 +939,19 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           children: [
             Row(
               children: [
-                Icon(Icons.auto_awesome_rounded, size: 16, color: theme.accentColor),
+                Icon(Icons.auto_awesome_rounded,
+                    size: 16, color: theme.accentColor),
                 const SizedBox(width: 8),
-                Text(
-                  '为你联想相关歌曲 (输入即搜 · 即点即播)',
-                  style: TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.bold,
-                    color: theme.accentColor,
-                    letterSpacing: 0.5,
+                Flexible(
+                  child: Text(
+                    '为你联想相关歌曲 (输入即搜 · 即点即播)',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.bold,
+                      color: theme.accentColor,
+                      letterSpacing: 0.5,
+                    ),
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
                 if (_isLoadingSuggestions) ...[
@@ -446,7 +959,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                   SizedBox(
                     width: 12,
                     height: 12,
-                    child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor),
+                    child: CircularProgressIndicator(
+                        strokeWidth: 2, color: theme.accentColor),
                   ),
                 ],
                 const Spacer(),
@@ -454,13 +968,15 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                   onTap: () => setState(() => _showSuggestions = false),
                   child: Padding(
                     padding: const EdgeInsets.all(4),
-                    child: Icon(Icons.close_rounded, size: 16, color: theme.textMuted),
+                    child: Icon(Icons.close_rounded,
+                        size: 16, color: theme.textMuted),
                   ),
                 ),
               ],
             ),
             const SizedBox(height: 8),
-            ..._suggestedTracks.map((track) => _buildSuggestionItem(theme, player, track)),
+            ..._suggestedTracks
+                .map((track) => _buildSuggestionItem(theme, player, track)),
             const Divider(height: 14),
             InkWell(
               onTap: () => _executeSearch(_searchController.text),
@@ -469,20 +985,29 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                 padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 4),
                 child: Row(
                   children: [
-                    Icon(Icons.search_rounded, size: 15, color: theme.textMuted),
+                    Icon(Icons.search_rounded,
+                        size: 15, color: theme.textMuted),
                     const SizedBox(width: 8),
-                    Text(
-                      '按回车查看「${_searchController.text.trim()}」的全部搜索结果',
-                      style: TextStyle(fontSize: 12, color: theme.textMuted),
+                    Expanded(
+                      child: Text(
+                        '按回车查看「${_searchController.text.trim()}」的全部搜索结果',
+                        style: TextStyle(fontSize: 12, color: theme.textMuted),
+                        overflow: TextOverflow.ellipsis,
+                      ),
                     ),
-                    const Spacer(),
+                    const SizedBox(width: 8),
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 2),
                       decoration: BoxDecoration(
                         color: theme.accentColor.withValues(alpha: 0.12),
                         borderRadius: BorderRadius.circular(6),
                       ),
-                      child: Text('Enter ↵', style: TextStyle(fontSize: 10, color: theme.accentColor, fontWeight: FontWeight.bold)),
+                      child: Text('Enter ↵',
+                          style: TextStyle(
+                              fontSize: 10,
+                              color: theme.accentColor,
+                              fontWeight: FontWeight.bold)),
                     ),
                   ],
                 ),
@@ -494,12 +1019,14 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     );
   }
 
-  Widget _buildSuggestionItem(ThemeProvider theme, AudioPlayerService player, Track track) {
+  Widget _buildSuggestionItem(
+      ThemeProvider theme, AudioPlayerService player, Track track) {
     final query = _searchController.text.trim();
     return InkWell(
       onTap: () {
         _searchController.text = track.title;
-        _searchController.selection = TextSelection.fromPosition(TextPosition(offset: track.title.length));
+        _searchController.selection =
+            TextSelection.fromPosition(TextPosition(offset: track.title.length));
         _executeSearch(track.title);
       },
       borderRadius: BorderRadius.circular(10),
@@ -521,14 +1048,16 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _buildHighlightedText(track.title, query, theme.textPrimary, theme.accentColor),
+                  _buildHighlightedText(
+                      track.title, query, theme.textPrimary, theme.accentColor),
                   const SizedBox(height: 3),
                   Row(
                     children: [
                       Flexible(
                         child: Text(
                           track.artist,
-                          style: TextStyle(fontSize: 11.5, color: theme.textMuted),
+                          style:
+                              TextStyle(fontSize: 11.5, color: theme.textMuted),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
@@ -536,14 +1065,18 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                       if (track.source.isNotEmpty) ...[
                         const SizedBox(width: 6),
                         Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 5, vertical: 1),
                           decoration: BoxDecoration(
                             color: theme.accentColor.withValues(alpha: 0.1),
                             borderRadius: BorderRadius.circular(4),
                           ),
                           child: Text(
                             track.source.contains('flac') ? 'FLAC' : 'HQ',
-                            style: TextStyle(fontSize: 9, color: theme.accentColor, fontWeight: FontWeight.bold),
+                            style: TextStyle(
+                                fontSize: 9,
+                                color: theme.accentColor,
+                                fontWeight: FontWeight.bold),
                           ),
                         ),
                       ],
@@ -568,7 +1101,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                       shape: BoxShape.circle,
                       color: theme.accentColor.withValues(alpha: 0.12),
                     ),
-                    child: Icon(Icons.play_arrow_rounded, size: 20, color: theme.accentColor),
+                    child: Icon(Icons.play_arrow_rounded,
+                        size: 20, color: theme.accentColor),
                   ),
                 ),
               ),
@@ -579,15 +1113,24 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     );
   }
 
-  Widget _buildHighlightedText(String text, String query, Color normalColor, Color highlightColor) {
+  Widget _buildHighlightedText(
+      String text, String query, Color normalColor, Color highlightColor) {
     if (query.isEmpty) {
-      return Text(text, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: normalColor), maxLines: 1, overflow: TextOverflow.ellipsis);
+      return Text(text,
+          style: TextStyle(
+              fontSize: 13.5, fontWeight: FontWeight.w600, color: normalColor),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis);
     }
     final lowerText = text.toLowerCase();
     final lowerQuery = query.toLowerCase();
     final index = lowerText.indexOf(lowerQuery);
     if (index == -1) {
-      return Text(text, style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: normalColor), maxLines: 1, overflow: TextOverflow.ellipsis);
+      return Text(text,
+          style: TextStyle(
+              fontSize: 13.5, fontWeight: FontWeight.w600, color: normalColor),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis);
     }
 
     final before = text.substring(0, index);
@@ -598,10 +1141,14 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
       maxLines: 1,
       overflow: TextOverflow.ellipsis,
       text: TextSpan(
-        style: TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600, color: normalColor),
+        style: TextStyle(
+            fontSize: 13.5, fontWeight: FontWeight.w600, color: normalColor),
         children: [
           TextSpan(text: before),
-          TextSpan(text: match, style: TextStyle(color: highlightColor, fontWeight: FontWeight.w900)),
+          TextSpan(
+              text: match,
+              style: TextStyle(
+                  color: highlightColor, fontWeight: FontWeight.w900)),
           TextSpan(text: after),
         ],
       ),
@@ -616,9 +1163,13 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
       onTap: () {
         setState(() => _activeCategory = id);
         if (_currentQuery.isNotEmpty) {
-          if (id == 'playlists' && _playlistResults.isEmpty && !_isLoadingPlaylists) {
+          if (id == 'playlists' &&
+              _playlistResults.isEmpty &&
+              !_isLoadingPlaylists) {
             _fetchPlaylistsOnly(_currentQuery);
-          } else if (id == 'artists' && _artistResults.isEmpty && !_isLoadingArtists) {
+          } else if (id == 'artists' &&
+              _artistResults.isEmpty &&
+              !_isLoadingArtists) {
             _fetchArtistsOnly(_currentQuery);
           }
         }
@@ -666,7 +1217,10 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           const SizedBox(height: 18),
           Text(
             '正在全网跨音源检索「$_currentQuery」高保真音轨...',
-            style: TextStyle(fontSize: 14, color: theme.textSecondary, fontWeight: FontWeight.w500),
+            style: TextStyle(
+                fontSize: 14,
+                color: theme.textSecondary,
+                fontWeight: FontWeight.w500),
           ),
           const SizedBox(height: 6),
           Text(
@@ -684,11 +1238,15 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
       alignment: Alignment.center,
       child: Column(
         children: [
-          Icon(Icons.search_off_rounded, size: 56, color: theme.textMuted.withValues(alpha: 0.6)),
+          Icon(Icons.search_off_rounded,
+              size: 56, color: theme.textMuted.withValues(alpha: 0.6)),
           const SizedBox(height: 16),
           Text(
             '未找到与「$_currentQuery」相关的曲目',
-            style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: theme.textPrimary),
+            style: TextStyle(
+                fontSize: 16,
+                fontWeight: FontWeight.bold,
+                color: theme.textPrimary),
           ),
           const SizedBox(height: 8),
           Text(
@@ -704,18 +1262,21 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        // 1. 搜索历史
         if (_history.isNotEmpty) ...[
           Row(
             mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
               Row(
                 children: [
-                  Icon(Icons.history_rounded, size: 18, color: theme.accentColor),
+                  Icon(Icons.history_rounded,
+                      size: 18, color: theme.accentColor),
                   const SizedBox(width: 8),
                   Text(
                     '历史搜索',
-                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: theme.textPrimary),
+                    style: TextStyle(
+                        fontSize: 15,
+                        fontWeight: FontWeight.bold,
+                        color: theme.textPrimary),
                   ),
                 ],
               ),
@@ -737,7 +1298,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
             runSpacing: 10,
             children: _history.map((keyword) {
               return SoftCard(
-                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 12, vertical: 7),
                 borderRadius: MellowRadii.borderPill,
                 onTap: () {
                   _searchController.text = keyword;
@@ -748,15 +1310,18 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                   children: [
                     Text(
                       keyword,
-                      style: TextStyle(fontSize: 12.5, color: theme.textPrimary),
+                      style:
+                          TextStyle(fontSize: 12.5, color: theme.textPrimary),
                     ),
                     const SizedBox(width: 6),
                     GestureDetector(
                       onTap: () async {
-                        await StorageService.instance.removeSearchHistory(keyword);
+                        await StorageService.instance
+                            .removeSearchHistory(keyword);
                         _loadHistory();
                       },
-                      child: Icon(Icons.close_rounded, size: 14, color: theme.textMuted),
+                      child: Icon(Icons.close_rounded,
+                          size: 14, color: theme.textMuted),
                     ),
                   ],
                 ),
@@ -765,15 +1330,17 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           ),
           const SizedBox(height: 32),
         ],
-
-        // 2. 热门搜索词条
         Row(
           children: [
-            Icon(Icons.local_fire_department_rounded, size: 18, color: const Color(0xFFFF5252)),
+            const Icon(Icons.local_fire_department_rounded,
+                size: 18, color: Color(0xFFFF5252)),
             const SizedBox(width: 8),
             Text(
               '热门搜索 · 流行探索',
-              style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: theme.textPrimary),
+              style: TextStyle(
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  color: theme.textPrimary),
             ),
           ],
         ),
@@ -797,10 +1364,13 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1.5),
+                    padding: const EdgeInsets.symmetric(
+                        horizontal: 6, vertical: 1.5),
                     margin: const EdgeInsets.only(right: 6),
                     decoration: BoxDecoration(
-                      color: isTop ? const Color(0xFFFF5252).withValues(alpha: 0.15) : theme.borderColor.withValues(alpha: 0.3),
+                      color: isTop
+                          ? const Color(0xFFFF5252).withValues(alpha: 0.15)
+                          : theme.borderColor.withValues(alpha: 0.3),
                       borderRadius: MellowRadii.borderPill,
                     ),
                     child: Text(
@@ -808,13 +1378,18 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                       style: TextStyle(
                         fontSize: 9.5,
                         fontWeight: FontWeight.bold,
-                        color: isTop ? const Color(0xFFFF5252) : theme.textMuted,
+                        color:
+                            isTop ? const Color(0xFFFF5252) : theme.textMuted,
                       ),
                     ),
                   ),
                   Text(
                     title,
-                    style: TextStyle(fontSize: 13, fontWeight: isTop ? FontWeight.w600 : FontWeight.normal, color: theme.textPrimary),
+                    style: TextStyle(
+                        fontSize: 13,
+                        fontWeight:
+                            isTop ? FontWeight.w600 : FontWeight.normal,
+                        color: theme.textPrimary),
                   ),
                 ],
               ),
@@ -822,29 +1397,66 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           }).toList(),
         ),
         const SizedBox(height: 36),
-
-        // 3. 探索专区风格卡片
         Text(
           '推荐分类专区',
-          style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: theme.textPrimary),
+          style: TextStyle(
+              fontSize: 15,
+              fontWeight: FontWeight.bold,
+              color: theme.textPrimary),
         ),
         const SizedBox(height: 14),
-        Row(
-          children: [
-            Expanded(child: _buildGenreCard(theme, '华语流行', '周杰伦、陈奕迅、孙燕姿', const [Color(0xFF6366F1), Color(0xFF8B5CF6)])),
-            const SizedBox(width: 14),
-            Expanded(child: _buildGenreCard(theme, '摇滚现场', 'Beyond、新裤子、草东', const [Color(0xFFEF4444), Color(0xFFF97316)])),
-            const SizedBox(width: 14),
-            Expanded(child: _buildGenreCard(theme, '唯美古风', '巫娜、琴筝合奏、山水静心', const [Color(0xFF10B981), Color(0xFF059669)])),
-            const SizedBox(width: 14),
-            Expanded(child: _buildGenreCard(theme, '治愈民谣', '告五人、房东的猫、赵雷', const [Color(0xFF0EA5E9), Color(0xFF3B82F6)])),
-          ],
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final cards = [
+              _buildGenreCard(theme, '华语流行', '周杰伦、陈奕迅、孙燕姿',
+                  const [Color(0xFF6366F1), Color(0xFF8B5CF6)]),
+              _buildGenreCard(theme, '摇滚现场', 'Beyond、新裤子、草东',
+                  const [Color(0xFFEF4444), Color(0xFFF97316)]),
+              _buildGenreCard(theme, '唯美古风', '巫娜、琴筝合奏、山水静心',
+                  const [Color(0xFF10B981), Color(0xFF059669)]),
+              _buildGenreCard(theme, '治愈民谣', '告五人、房东的猫、赵雷',
+                  const [Color(0xFF0EA5E9), Color(0xFF3B82F6)]),
+            ];
+            if (constraints.maxWidth < 720) {
+              return Column(
+                children: [
+                  Row(
+                    children: [
+                      Expanded(child: cards[0]),
+                      const SizedBox(width: 12),
+                      Expanded(child: cards[1]),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(child: cards[2]),
+                      const SizedBox(width: 12),
+                      Expanded(child: cards[3]),
+                    ],
+                  ),
+                ],
+              );
+            }
+            return Row(
+              children: [
+                Expanded(child: cards[0]),
+                const SizedBox(width: 14),
+                Expanded(child: cards[1]),
+                const SizedBox(width: 14),
+                Expanded(child: cards[2]),
+                const SizedBox(width: 14),
+                Expanded(child: cards[3]),
+              ],
+            );
+          },
         ),
       ],
     );
   }
 
-  Widget _buildGenreCard(ThemeProvider theme, String title, String sub, List<Color> colors) {
+  Widget _buildGenreCard(
+      ThemeProvider theme, String title, String sub, List<Color> colors) {
     final isDark = theme.isDarkMode;
     final primaryColor = colors.first;
     return GestureDetector(
@@ -856,10 +1468,14 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
         height: 84,
         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
         decoration: BoxDecoration(
-          color: isDark ? primaryColor.withValues(alpha: 0.16) : primaryColor.withValues(alpha: 0.08),
+          color: isDark
+              ? primaryColor.withValues(alpha: 0.16)
+              : primaryColor.withValues(alpha: 0.08),
           borderRadius: MellowRadii.borderR16,
           border: Border.all(
-            color: isDark ? primaryColor.withValues(alpha: 0.28) : primaryColor.withValues(alpha: 0.2),
+            color: isDark
+                ? primaryColor.withValues(alpha: 0.28)
+                : primaryColor.withValues(alpha: 0.2),
             width: 0.8,
           ),
           boxShadow: [
@@ -885,12 +1501,16 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                   ),
                 ),
                 const SizedBox(width: 8),
-                Text(
-                  title,
-                  style: TextStyle(
-                    fontSize: 14.5,
-                    fontWeight: FontWeight.bold,
-                    color: isDark ? Colors.white : const Color(0xFF1E293B),
+                Flexible(
+                  child: Text(
+                    title,
+                    style: TextStyle(
+                      fontSize: 14.5,
+                      fontWeight: FontWeight.bold,
+                      color: isDark ? Colors.white : const Color(0xFF1E293B),
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
                   ),
                 ),
               ],
@@ -911,338 +1531,14 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     );
   }
 
-  Widget _buildResultsView(ThemeProvider theme, AudioPlayerService player) {
-    if (_activeCategory == 'playlists') {
-      return _buildPlaylistsResultsView(theme, player);
-    } else if (_activeCategory == 'artists') {
-      return _buildArtistsResultsView(theme, player);
-    }
-    return _buildSongsResultsView(theme, player);
-  }
-
-  Widget _buildSongsResultsView(ThemeProvider theme, AudioPlayerService player) {
-    final isDark = theme.isDarkMode;
-
-    if (_searchResults.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 40),
-          child: Column(
-            children: [
-              Icon(Icons.music_off_rounded, size: 48, color: theme.textMuted),
-              const SizedBox(height: 12),
-              Text('未找到相关单曲，请尝试其它关键词', style: TextStyle(color: theme.textMuted, fontSize: 13)),
-            ],
-          ),
-        ),
-      );
-    }
-
-    return LayoutBuilder(
-      builder: (context, constraints) {
-        final showAlbum = constraints.maxWidth >= 720;
-
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            // 顶部操作栏
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 16,
-              runSpacing: 10,
-              children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Text(
-                      '搜索「$_currentQuery」',
-                      style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.textPrimary),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                      decoration: BoxDecoration(
-                        color: theme.accentColor.withValues(alpha: 0.15),
-                        borderRadius: MellowRadii.borderPill,
-                      ),
-                      child: Text(
-                        '${_searchResults.length} 首高保真单曲',
-                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: theme.accentColor),
-                      ),
-                    ),
-                  ],
-                ),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
-                  children: [
-                    SoftButton(
-                      label: '播放全部',
-                      icon: Icons.play_arrow_rounded,
-                      isActive: true,
-                      isPill: true,
-                      onTap: () {
-                        if (_searchResults.isNotEmpty) {
-                          player.playPlaylist(_searchResults, startIndex: 0);
-                        }
-                      },
-                    ),
-                    SoftButton(
-                      label: '加入待播队列',
-                      icon: Icons.queue_music_rounded,
-                      isPill: true,
-                      onTap: () {
-                        for (final track in _searchResults) {
-                          if (!player.playlist.any((t) => t.id == track.id)) {
-                            player.playPlaylist([...player.playlist, track], startIndex: player.currentIndex);
-                          }
-                        }
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text('已将 ${_searchResults.length} 首歌曲加入播放队列'),
-                            duration: const Duration(seconds: 2),
-                          ),
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ],
-            ),
-            const SizedBox(height: 18),
-
-            // 结果列表表头
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-              child: Row(
-                children: [
-                  SizedBox(
-                    width: 36,
-                    child: Text('#', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.textMuted)),
-                  ),
-                  const SizedBox(width: 56), // 封面占位
-                  Expanded(
-                    flex: showAlbum ? 4 : 6,
-                    child: Text('歌曲标题', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.textMuted)),
-                  ),
-                  Expanded(
-                    flex: showAlbum ? 3 : 4,
-                    child: Text('歌手', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.textMuted)),
-                  ),
-                  if (showAlbum)
-                    Expanded(
-                      flex: 3,
-                      child: Text('专辑', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.textMuted)),
-                    ),
-                  SizedBox(
-                    width: 60,
-                    child: Text('时长', style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.textMuted)),
-                  ),
-                  const SizedBox(width: 80), // 操作区占位
-                ],
-              ),
-            ),
-            Divider(
-              height: 1,
-              thickness: 0.5,
-              color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.04),
-            ),
-            const SizedBox(height: 8),
-
-            // 歌曲列表
-            ...List.generate(_searchResults.length, (index) {
-              final track = _searchResults[index];
-              final isPlayingCurrent = player.currentTrack?.id == track.id && player.isPlaying;
-
-              return Padding(
-                padding: const EdgeInsets.only(bottom: 6),
-                child: SoftCard(
-                  padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                  borderRadius: MellowRadii.borderR12,
-                  onTap: () => player.playTrack(track),
-                  child: Row(
-                    children: [
-                      // 序号
-                      SizedBox(
-                        width: 36,
-                        child: isPlayingCurrent
-                            ? Icon(Icons.volume_up_rounded, size: 16, color: theme.accentColor)
-                            : Text(
-                                (index + 1).toString().padLeft(2, '0'),
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  color: theme.textMuted,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                      ),
-                      // 封面大图 (带悬浮圆角)
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(8),
-                        child: MellowImage(
-                          url: track.coverUrl,
-                          width: 44,
-                          height: 44,
-                        ),
-                      ),
-                      const SizedBox(width: 14),
-                      // 标题与音质角标 + 音源标签
-                      Expanded(
-                        flex: showAlbum ? 4 : 6,
-                        child: Row(
-                          children: [
-                            Flexible(
-                              child: Text(
-                                track.title,
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: isPlayingCurrent ? theme.accentColor : theme.textPrimary,
-                                ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                              decoration: BoxDecoration(
-                                border: Border.all(color: theme.accentColor.withValues(alpha: 0.5), width: 0.8),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                'SQ',
-                                style: TextStyle(fontSize: 9, fontWeight: FontWeight.bold, color: theme.accentColor),
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 1),
-                              decoration: BoxDecoration(
-                                color: theme.accentColor.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                AudioPlayerService.formatSourceDisplayName(track.source),
-                                style: TextStyle(fontSize: 8.5, color: theme.accentColor, fontWeight: FontWeight.bold),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                      // 歌手
-                      Expanded(
-                        flex: showAlbum ? 3 : 4,
-                        child: Text(
-                          track.artist,
-                          style: TextStyle(fontSize: 13, color: theme.textSecondary),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                      // 专辑
-                      if (showAlbum)
-                        Expanded(
-                          flex: 3,
-                          child: Text(
-                            track.album,
-                            style: TextStyle(fontSize: 12.5, color: theme.textMuted),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                      // 时长
-                      SizedBox(
-                        width: 60,
-                        child: Text(
-                          '${track.duration.inMinutes.remainder(60).toString().padLeft(2, '0')}:${track.duration.inSeconds.remainder(60).toString().padLeft(2, '0')}',
-                          style: TextStyle(fontSize: 12, color: theme.textMuted),
-                        ),
-                      ),
-                  // 操作按钮群
-                  Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      // 红心收藏
-                      GestureDetector(
-                        onTap: () => player.toggleFavorite(track.id, track),
-                        child: Icon(
-                          player.isFavorite(track.id) ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                          size: 18,
-                          color: player.isFavorite(track.id) ? const Color(0xFFEF4444) : theme.textMuted,
-                        ),
-                      ),
-                      const SizedBox(width: 14),
-                      // 添加到自建歌单
-                      GestureDetector(
-                        onTap: () {
-                          showDialog(
-                            context: context,
-                            builder: (_) => AddToPlaylistModal(track: track),
-                          );
-                        },
-                        child: Icon(Icons.playlist_add_rounded, size: 20, color: theme.textMuted),
-                      ),
-                      const SizedBox(width: 12),
-                      // 即刻播放
-                      GestureDetector(
-                        onTap: () => player.playTrack(track),
-                        child: Container(
-                          padding: const EdgeInsets.all(5),
-                          decoration: BoxDecoration(
-                            color: theme.accentColor.withValues(alpha: 0.15),
-                            shape: BoxShape.circle,
-                          ),
-                          child: Icon(
-                            isPlayingCurrent ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                            size: 16,
-                            color: theme.accentColor,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          );
-        }),
-
-        // 底部“加载更多”控制条
-        if (_hasMoreSongs && _searchResults.isNotEmpty) ...[
-          const SizedBox(height: 20),
-          Center(
-            child: SoftButton(
-              label: _isLoadingMoreSongs ? '正在拉取更多高品质单曲...' : '加载更多歌曲 (已呈现 ${_searchResults.length} 首)',
-              icon: _isLoadingMoreSongs ? Icons.hourglass_top_rounded : Icons.expand_more_rounded,
-              isPill: true,
-              padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 10),
-              onTap: _isLoadingMoreSongs ? null : _loadMoreSongs,
-            ),
-          ),
-          const SizedBox(height: 20),
-        ] else if (_searchResults.isNotEmpty) ...[
-          const SizedBox(height: 24),
-          Center(
-            child: Text(
-              '已为您呈现全部 ${_searchResults.length} 首相关高保真单曲',
-              style: TextStyle(fontSize: 12, color: theme.textMuted),
-            ),
-          ),
-        ],
-      ],
-    );
-  },
-);
-  }
-
-  Widget _buildPlaylistsResultsView(ThemeProvider theme, AudioPlayerService player) {
+  Widget _buildPlaylistsResultsView(
+      ThemeProvider theme, AudioPlayerService player) {
     if (_isLoadingPlaylists) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 40),
-          child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation(theme.accentColor)),
+          child: CircularProgressIndicator(
+              valueColor: AlwaysStoppedAnimation(theme.accentColor)),
         ),
       );
     }
@@ -1255,7 +1551,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
             children: [
               Icon(Icons.queue_music_rounded, size: 48, color: theme.textMuted),
               const SizedBox(height: 12),
-              Text('未找到相关公开歌单', style: TextStyle(color: theme.textMuted, fontSize: 13)),
+              Text('未找到相关公开歌单',
+                  style: TextStyle(color: theme.textMuted, fontSize: 13)),
             ],
           ),
         ),
@@ -1269,7 +1566,10 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           children: [
             Text(
               '相关歌单',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.textPrimary),
+              style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: theme.textPrimary),
             ),
             const SizedBox(width: 8),
             Container(
@@ -1280,7 +1580,10 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
               ),
               child: Text(
                 '${_playlistResults.length} 个公开歌单',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: theme.accentColor),
+                style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: theme.accentColor),
               ),
             ),
           ],
@@ -1341,12 +1644,14 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     );
   }
 
-  Widget _buildArtistsResultsView(ThemeProvider theme, AudioPlayerService player) {
+  Widget _buildArtistsResultsView(
+      ThemeProvider theme, AudioPlayerService player) {
     if (_isLoadingArtists) {
       return Center(
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 40),
-          child: CircularProgressIndicator(valueColor: AlwaysStoppedAnimation(theme.accentColor)),
+          child: CircularProgressIndicator(
+              valueColor: AlwaysStoppedAnimation(theme.accentColor)),
         ),
       );
     }
@@ -1359,7 +1664,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
             children: [
               Icon(Icons.person_off_rounded, size: 48, color: theme.textMuted),
               const SizedBox(height: 12),
-              Text('未找到相关歌手档案', style: TextStyle(color: theme.textMuted, fontSize: 13)),
+              Text('未找到相关歌手档案',
+                  style: TextStyle(color: theme.textMuted, fontSize: 13)),
             ],
           ),
         ),
@@ -1373,7 +1679,10 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           children: [
             Text(
               '相关歌手',
-              style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.textPrimary),
+              style: TextStyle(
+                  fontSize: 18,
+                  fontWeight: FontWeight.bold,
+                  color: theme.textPrimary),
             ),
             const SizedBox(width: 8),
             Container(
@@ -1384,7 +1693,10 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
               ),
               child: Text(
                 '${_artistResults.length} 位歌手',
-                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold, color: theme.accentColor),
+                style: TextStyle(
+                    fontSize: 11,
+                    fontWeight: FontWeight.bold,
+                    color: theme.accentColor),
               ),
             ),
           ],
@@ -1433,7 +1745,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                       label: '进入歌手页',
                       icon: Icons.arrow_forward_rounded,
                       isPill: true,
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 12, vertical: 5),
                       onTap: () => widget.onNavigate('artist_detail', a.name),
                     ),
                   ],

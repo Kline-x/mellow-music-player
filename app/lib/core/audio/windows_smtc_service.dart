@@ -13,8 +13,8 @@ enum SmtcButtonAction {
   stop,
 }
 
-/// Windows 原生系统级媒体控制 (SMTC) 服务
-/// 负责与 Windows 10/11 的 SystemMediaTransportControls 以及任务栏媒体浮层进行通信
+/// 桌面端系统级媒体控制 (Windows SMTC & macOS Now Playing) 服务
+/// 负责与 Windows 10/11 SystemMediaTransportControls 及 macOS 控制中心/媒体键通信
 class WindowsSmtcService {
   static const String channelName = 'com.kline.mellow_music/smtc';
   static final WindowsSmtcService instance = WindowsSmtcService._internal();
@@ -24,6 +24,7 @@ class WindowsSmtcService {
   MethodChannel _channel = const MethodChannel(channelName);
   bool _initialized = false;
   bool _isSupportedPlatform = false;
+  bool _hasMockChannel = false;
 
   void Function(SmtcButtonAction action)? _onActionCallback;
   void Function(Duration position)? _onSeekCallback;
@@ -40,14 +41,21 @@ class WindowsSmtcService {
   Duration? get lastDuration => _lastDuration;
   bool get isInitialized => _initialized;
 
+  /// 当前是否运行在支持系统级媒体控制中心的桌面端 (Windows / macOS)
+  bool get isSupportedDesktopPlatform =>
+      !kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.macOS);
+
   /// 测试专用的 MethodChannel 注入器
   @visibleForTesting
   void setMockMethodChannel(MethodChannel channel) {
     _channel = channel;
+    _hasMockChannel = true;
     _isSupportedPlatform = true;
   }
 
-  /// 初始化 SMTC 监听
+  /// 初始化桌面系统媒体控制监听
   Future<void> init({
     required void Function(SmtcButtonAction action) onAction,
     void Function(Duration position)? onSeek,
@@ -55,8 +63,8 @@ class WindowsSmtcService {
     _onActionCallback = onAction;
     _onSeekCallback = onSeek;
 
-    // 平台检测：非 Web 且运行于 Windows
-    _isSupportedPlatform = !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
+    // 同时放开支持 Windows 与 macOS 原生媒体控制中心
+    _isSupportedPlatform = _hasMockChannel || isSupportedDesktopPlatform;
 
     _channel.setMethodCallHandler(_handleNativeMethodCall);
 
@@ -65,19 +73,21 @@ class WindowsSmtcService {
         await _channel.invokeMethod('init');
         _initialized = true;
       } catch (e) {
-        debugPrint('[WindowsSmtcService] SMTC 原生通道初始化降级或受限: $e');
+        debugPrint('[WindowsSmtcService] 系统媒体控制原生通道初始化降级: $e');
         _initialized = false;
       }
     } else {
-      _initialized = true; // 在测试/非 Win 平台保持就绪状态以供测试模拟
+      _initialized = true; // 在测试/其他平台保持就绪状态以供单测模拟
     }
   }
 
-  /// 处理来自 Windows 原生层的 SMTC 与硬件按键事件
+  /// 处理来自桌面原生层的 SMTC / Now Playing 与硬件按键事件
   Future<dynamic> _handleNativeMethodCall(MethodCall call) async {
     switch (call.method) {
       case 'onButtonPressed':
-        final String? button = call.arguments is Map ? call.arguments['button'] : call.arguments?.toString();
+        final String? button = call.arguments is Map
+            ? call.arguments['button']?.toString()
+            : call.arguments?.toString();
         if (button != null) {
           switch (button.toLowerCase()) {
             case 'play':
@@ -103,7 +113,12 @@ class WindowsSmtcService {
         return true;
 
       case 'onSeekRequested':
-        final int? positionMs = call.arguments is Map ? call.arguments['positionMs'] : call.arguments as int?;
+        final dynamic rawPos = call.arguments is Map
+            ? call.arguments['positionMs']
+            : call.arguments;
+        final int? positionMs = rawPos is int
+            ? rawPos
+            : (rawPos is num ? rawPos.toInt() : null);
         if (positionMs != null && _onSeekCallback != null) {
           _onSeekCallback!(Duration(milliseconds: positionMs));
         }
@@ -114,7 +129,7 @@ class WindowsSmtcService {
     }
   }
 
-  /// 向 Windows SMTC 推送歌曲元数据（曲名、歌手、专辑、封面图）
+  /// 向系统媒体中心推送歌曲元数据（曲名、歌手、专辑、封面图）
   Future<void> updateMetadata(Track track) async {
     _lastTrack = track;
     if (!_isSupportedPlatform) return;
@@ -133,7 +148,7 @@ class WindowsSmtcService {
     }
   }
 
-  /// 向 Windows SMTC 同步播放状态（Playing / Paused）
+  /// 向系统媒体中心同步播放状态（Playing / Paused）
   Future<void> updatePlaybackState(bool isPlaying) async {
     _lastIsPlaying = isPlaying;
     if (!_isSupportedPlatform) return;
@@ -147,7 +162,7 @@ class WindowsSmtcService {
     }
   }
 
-  /// 向 Windows SMTC 同步进度时间轴
+  /// 向系统媒体中心同步进度时间轴
   Future<void> updateTimeline(Duration position, Duration duration) async {
     _lastPosition = position;
     _lastDuration = duration;
@@ -163,7 +178,7 @@ class WindowsSmtcService {
     }
   }
 
-  /// 清除当前 SMTC 状态
+  /// 清除当前系统媒体中心状态
   Future<void> clear() async {
     _lastTrack = null;
     _lastIsPlaying = false;

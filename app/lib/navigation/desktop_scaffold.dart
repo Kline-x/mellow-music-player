@@ -12,7 +12,7 @@ import '../design_system/acoustic_mesh_glow.dart';
 import '../design_system/mellow_image.dart';
 import '../design_system/mellow_logo.dart';
 import '../core/audio/audio_player_service.dart';
-import '../core/storage/storage_service.dart';
+import '../core/audio/track_model.dart';
 import '../core/window/desktop_floating_lyric_service.dart';
 import '../views/desktop/desktop_views.dart';
 import '../views/desktop/desktop_search_view.dart';
@@ -27,40 +27,33 @@ class _CustomCallbackIntent extends Intent {
 }
 
 /// 具有文本输入感知能力的全局快捷键管理器
-/// 当焦点处于 EditableText / TextField 中时，放行空格与单键字符，避免阻断输入法与光标
+/// 当焦点真正处于 EditableText / TextField 内部时，放行单键字符与方向键，
+/// 彻底避免无限制向下扫描根焦点子树导致页面含未聚焦输入框时快捷键全瘫痪。
 class ContextAwareShortcutManager extends ShortcutManager {
   ContextAwareShortcutManager({super.shortcuts});
 
-  /// 深度探测当前全局焦点是否处于文本编辑输入控件内部
+  static const String rootFocusDebugLabel = 'desktop_root_focus';
+
+  /// 精确探测当前全局焦点是否处于文本编辑输入控件自身或祖先之内
   static bool isTextInputFocused() {
     final primaryFocus = FocusManager.instance.primaryFocus;
     if (primaryFocus == null) return false;
+    if (primaryFocus.debugLabel == rootFocusDebugLabel) return false;
+
     final ctx = primaryFocus.context;
     if (ctx == null) return false;
 
-    // 1. 直接检查当前 widget 是否为文本输入类
-    if (ctx.widget is EditableText || ctx.widget is TextField) return true;
+    // 1. 直接检查当前焦点节点所属控件是否为文本编辑控件
+    if (ctx.widget is EditableText) return true;
+    if (ctx is StatefulElement && ctx.state is EditableTextState) return true;
 
-    // 2. 检查祖先树是否包含 EditableText / TextField
+    // 2. 向上检查祖先是否包含 EditableTextState / EditableText（TextField 的 Focus 位于 EditableText 内部）
     if (ctx.findAncestorStateOfType<EditableTextState>() != null ||
-        ctx.findAncestorWidgetOfExactType<EditableText>() != null ||
-        ctx.findAncestorWidgetOfExactType<TextField>() != null) {
+        ctx.findAncestorWidgetOfExactType<EditableText>() != null) {
       return true;
     }
 
-    // 3. 检查直接子节点 (Flutter 中 TextField 的 Focus 往往包裹在 EditableText 外层)
-    bool hasEditableChild = false;
-    void visitor(Element element) {
-      if (element.widget is EditableText) {
-        hasEditableChild = true;
-        return;
-      }
-      if (!hasEditableChild) {
-        element.visitChildren(visitor);
-      }
-    }
-    ctx.visitChildElements(visitor);
-    return hasEditableChild;
+    return false;
   }
 
   @override
@@ -109,6 +102,32 @@ class ContextAwareShortcuts extends StatelessWidget {
   }
 }
 
+/// 兼容 audio-core 分支合并前后的高频播放进度订阅助手
+ValueListenable<Duration>? _resolvePositionListenable(
+    AudioPlayerService player) {
+  try {
+    final dynamic dyn = player;
+    final dynamic candidate = dyn.positionListenable;
+    if (candidate is ValueListenable<Duration>) {
+      return candidate;
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// 兼容 audio-core 分支合并前后的睡眠定时器倒计时订阅助手
+ValueListenable<Duration?>? _resolveSleepRemainingListenable(
+    AudioPlayerService player) {
+  try {
+    final dynamic dyn = player;
+    final dynamic candidate = dyn.sleepRemainingListenable;
+    if (candidate is ValueListenable<Duration?>) {
+      return candidate;
+    }
+  } catch (_) {}
+  return null;
+}
+
 /// 桌面端完整工作台脚手架 (DesktopScaffold)
 class DesktopScaffold extends StatefulWidget {
   const DesktopScaffold({super.key});
@@ -123,25 +142,14 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
   String? _toplistDetailParam;
   bool _isQueueOpen = false;
   bool _isFullscreenLyrics = false;
-  bool _isFloatingLyricEnabled = false;
-  double? _dragPositionMs;
-  final FocusNode _rootFocusNode = FocusNode();
+  final FocusNode _rootFocusNode = FocusNode(
+    debugLabel: ContextAwareShortcutManager.rootFocusDebugLabel,
+  );
 
   @override
   void initState() {
     super.initState();
-    _isFloatingLyricEnabled = DesktopFloatingLyricService.instance.isEnabled ||
-        (StorageService.instance.getFloatingLyricEnabled() ?? false);
-    DesktopFloatingLyricService.instance.addListener(_onFloatingLyricChanged);
     HardwareKeyboard.instance.addHandler(_handleGlobalHardwareKeyEvent);
-  }
-
-  void _onFloatingLyricChanged() {
-    if (mounted) {
-      setState(() {
-        _isFloatingLyricEnabled = DesktopFloatingLyricService.instance.isEnabled;
-      });
-    }
   }
 
   void _toggleFloatingLyric() {
@@ -151,7 +159,6 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
   @override
   void dispose() {
     _rootFocusNode.dispose();
-    DesktopFloatingLyricService.instance.removeListener(_onFloatingLyricChanged);
     HardwareKeyboard.instance.removeHandler(_handleGlobalHardwareKeyEvent);
     super.dispose();
   }
@@ -190,7 +197,10 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
   int _historyIndex = 0;
 
   void _navigateTo(String viewId, [String? extra]) {
-    if (_activeView == viewId && (_artistDetailParam == extra || _toplistDetailParam == extra)) return;
+    if (_activeView == viewId &&
+        (_artistDetailParam == extra || _toplistDetailParam == extra)) {
+      return;
+    }
     if (_historyIndex < _history.length - 1) {
       _history.removeRange(_historyIndex + 1, _history.length);
     }
@@ -218,7 +228,8 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         _activeView = item['view']!;
         if (item['view'] == 'artist_detail') {
           _artistDetailParam = item['extra'];
-        } else if (item['view'] == 'toplist_detail' || item['view'] == 'playlist_detail') {
+        } else if (item['view'] == 'toplist_detail' ||
+            item['view'] == 'playlist_detail') {
           _toplistDetailParam = item['extra'];
         }
       });
@@ -236,7 +247,8 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         _activeView = item['view']!;
         if (item['view'] == 'artist_detail') {
           _artistDetailParam = item['extra'];
-        } else if (item['view'] == 'toplist_detail' || item['view'] == 'playlist_detail') {
+        } else if (item['view'] == 'toplist_detail' ||
+            item['view'] == 'playlist_detail') {
           _toplistDetailParam = item['extra'];
         }
       });
@@ -253,7 +265,8 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
 
     final shortcuts = <ShortcutActivator, VoidCallback>{
       // 1. 空格播放 / 暂停
-      const SingleActivator(LogicalKeyboardKey.space): () => player.togglePlay(),
+      const SingleActivator(LogicalKeyboardKey.space): () =>
+          player.togglePlay(),
       // 2. 全局搜索 (Ctrl+K / Cmd+K)
       const SingleActivator(LogicalKeyboardKey.keyK, control: true): () {
         _navigateTo('search');
@@ -269,8 +282,10 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         player.seek(player.currentPosition + const Duration(seconds: 5));
       },
       // 4. 音量调节
-      const SingleActivator(LogicalKeyboardKey.arrowUp): () => player.setVolume(player.volume + 0.05),
-      const SingleActivator(LogicalKeyboardKey.arrowDown): () => player.setVolume(player.volume - 0.05),
+      const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+          player.setVolume(player.volume + 0.05),
+      const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+          player.setVolume(player.volume - 0.05),
       // 5. 静音切换
       const SingleActivator(LogicalKeyboardKey.keyM): () => player.toggleMute(),
       // 6. 巨幕全屏歌词
@@ -290,18 +305,26 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         }
       },
       // 9. 硬件多媒体按键直通绑定
-      const SingleActivator(LogicalKeyboardKey.mediaPlayPause): () => player.togglePlay(),
+      const SingleActivator(LogicalKeyboardKey.mediaPlayPause): () =>
+          player.togglePlay(),
       const SingleActivator(LogicalKeyboardKey.mediaPlay): () => player.play(),
       const SingleActivator(LogicalKeyboardKey.mediaPause): () => player.pause(),
-      const SingleActivator(LogicalKeyboardKey.mediaTrackNext): () => player.next(),
-      const SingleActivator(LogicalKeyboardKey.mediaTrackPrevious): () => player.previous(),
+      const SingleActivator(LogicalKeyboardKey.mediaTrackNext): () =>
+          player.next(),
+      const SingleActivator(LogicalKeyboardKey.mediaTrackPrevious): () =>
+          player.previous(),
       const SingleActivator(LogicalKeyboardKey.mediaStop): () => player.pause(),
-      const SingleActivator(LogicalKeyboardKey.audioVolumeMute): () => player.toggleMute(),
-      const SingleActivator(LogicalKeyboardKey.audioVolumeUp): () => player.setVolume(player.volume + 0.05),
-      const SingleActivator(LogicalKeyboardKey.audioVolumeDown): () => player.setVolume(player.volume - 0.05),
+      const SingleActivator(LogicalKeyboardKey.audioVolumeMute): () =>
+          player.toggleMute(),
+      const SingleActivator(LogicalKeyboardKey.audioVolumeUp): () =>
+          player.setVolume(player.volume + 0.05),
+      const SingleActivator(LogicalKeyboardKey.audioVolumeDown): () =>
+          player.setVolume(player.volume - 0.05),
       // 10. 桌面悬浮动效歌词显隐切换 (Ctrl+D / Cmd+D)
-      const SingleActivator(LogicalKeyboardKey.keyD, control: true): _toggleFloatingLyric,
-      const SingleActivator(LogicalKeyboardKey.keyD, meta: true): _toggleFloatingLyric,
+      const SingleActivator(LogicalKeyboardKey.keyD, control: true):
+          _toggleFloatingLyric,
+      const SingleActivator(LogicalKeyboardKey.keyD, meta: true):
+          _toggleFloatingLyric,
     };
 
     return ContextAwareShortcuts(
@@ -312,6 +335,7 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         child: Scaffold(
           backgroundColor: theme.canvasColor,
           body: Stack(
+            fit: StackFit.expand,
             children: [
               // 1. 全局声学弥散流体光晕背景
               const Positioned.fill(child: AcousticMeshGlow()),
@@ -321,17 +345,19 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                 child: Column(
                   children: [
                     // 顶部拟物标题栏 (TitleBar)
-                    _buildTitleBar(context),
+                    _buildTitleBar(context, theme),
 
                     // 主体区域：左侧微凹胶囊侧边栏 + 中央页面插槽
                     Expanded(
                       child: LayoutBuilder(
                         builder: (context, mainConstraints) {
-                          final isCompactSidebar = mainConstraints.maxWidth < 900;
+                          final isCompactSidebar =
+                              mainConstraints.maxWidth < 900;
                           return Row(
                             children: [
                               // 左侧侧边栏 (自适应宽屏全展开 / 紧凑屏图标坞)
-                              _buildSidebar(context, isCompact: isCompactSidebar),
+                              _buildSidebar(context, theme,
+                                  isCompact: isCompactSidebar),
 
                               // 中央工作区
                               Expanded(
@@ -345,8 +371,15 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                       ),
                     ),
 
-                    // 底部签名级悬浮播放底栏 (Pill Dock Player)
-                    _buildBottomPlayerDock(context),
+                    // 底部签名级悬浮播放底栏 (已抽离为独立局部订阅组件)
+                    DesktopBottomPlayerDock(
+                      isFullscreenLyrics: _isFullscreenLyrics,
+                      isQueueOpen: _isQueueOpen,
+                      onOpenFullscreenLyrics: () =>
+                          setState(() => _isFullscreenLyrics = true),
+                      onToggleQueue: () =>
+                          setState(() => _isQueueOpen = !_isQueueOpen),
+                    ),
                   ],
                 ),
               ),
@@ -362,51 +395,38 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                   ),
                 ),
 
-              // 4. 异常提示横幅 (ISSUE-09 友好容错)
-              if (player.playbackNotice != null)
-                Positioned(
-                  top: 58,
-                  left: 16,
-                  right: 16,
-                  child: Center(
-                    child: Container(
-                      constraints: const BoxConstraints(maxWidth: 580),
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Colors.amber.shade900.withValues(alpha: 0.92),
-                        borderRadius: MellowRadii.borderPill,
-                        boxShadow: [
-                          BoxShadow(color: Colors.black.withValues(alpha: 0.25), blurRadius: 12, offset: const Offset(0, 4)),
-                        ],
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          const Icon(Icons.info_outline_rounded, color: Colors.white, size: 17),
-                          const SizedBox(width: 8),
-                          Flexible(
-                            child: Text(
-                              player.playbackNotice!,
-                              style: const TextStyle(color: Colors.white, fontSize: 12.5, fontWeight: FontWeight.w500),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          const SizedBox(width: 10),
-                          GestureDetector(
-                            onTap: () => player.clearPlaybackNotice(),
-                            child: const Icon(Icons.close_rounded, color: Colors.white70, size: 16),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
+              // 4. 独立局部订阅的播放异常提示横幅
+              const Positioned(
+                top: 58,
+                left: 16,
+                right: 16,
+                child: _DesktopPlaybackNoticeBanner(),
+              ),
 
-              // 5. 桌面悬浮动效歌词小组件 (Desktop Floating Lyric Bar)
-              if (_isFloatingLyricEnabled)
-                DesktopFloatingLyricBar(
-                  onClose: _toggleFloatingLyric,
+              // 5. 桌面悬浮歌词：macOS / Windows 交由独立原生顶层窗口承载并静默推送；
+              //    仅在无独立原生歌词窗的平台（如 Linux / 通用测试）于 Stack 内渲染内嵌条。
+              const Positioned(
+                top: 0,
+                left: 0,
+                width: 0,
+                height: 0,
+                child: _NativeFloatingLyricSyncBridge(),
+              ),
+              Positioned.fill(
+                child: ListenableBuilder(
+                  listenable: DesktopFloatingLyricService.instance,
+                  builder: (context, _) {
+                    final lyricService = DesktopFloatingLyricService.instance;
+                    if (!lyricService.isEnabled ||
+                        lyricService.hasNativeFloatingWindow) {
+                      return const IgnorePointer(child: SizedBox.shrink());
+                    }
+                    return DesktopFloatingLyricBar(
+                      onClose: _toggleFloatingLyric,
+                    );
+                  },
                 ),
+              ),
 
               // 6. 巨幕沉浸动效大屏歌词覆盖层
               if (_isFullscreenLyrics)
@@ -423,8 +443,7 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
   }
 
   // 顶部现代桌面沉浸应用栏 (集成交通灯避让、品牌标识、路由导航栈与全局即时搜索)
-  Widget _buildTitleBar(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
+  Widget _buildTitleBar(BuildContext context, ThemeProvider theme) {
     final isDark = theme.isDarkMode;
     final isMac = Theme.of(context).platform == TargetPlatform.macOS;
 
@@ -439,7 +458,9 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
             color: MellowColors.canvas(isDark).withValues(alpha: 0.85),
             border: Border(
               bottom: BorderSide(
-                color: isDark ? Colors.white.withValues(alpha: 0.06) : Colors.black.withValues(alpha: 0.04),
+                color: isDark
+                    ? Colors.white.withValues(alpha: 0.06)
+                    : Colors.black.withValues(alpha: 0.04),
                 width: 0.5,
               ),
             ),
@@ -480,10 +501,14 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                       SoftButton(
                         icon: Icons.chevron_right_rounded,
                         iconSize: 20,
-                        tooltip: _historyIndex < _history.length - 1 ? '前进' : '无前进历史',
+                        tooltip: _historyIndex < _history.length - 1
+                            ? '前进'
+                            : '无前进历史',
                         isCircle: true,
                         padding: const EdgeInsets.all(6),
-                        onTap: _historyIndex < _history.length - 1 ? _goForward : null,
+                        onTap: _historyIndex < _history.length - 1
+                            ? _goForward
+                            : null,
                       ),
                     ],
                   ),
@@ -491,12 +516,14 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
               ),
               const SizedBox(width: 10),
 
-              // 居中/全局全网即时搜索栏 (如果在搜索页或场景歌单页则不重复展示，其余页面点击直达搜索页)
+              // 居中/全局全网即时搜索栏
               if (_activeView != 'search' && _activeView != 'scenarios')
                 Expanded(
                   child: Center(
                     child: ConstrainedBox(
-                      constraints: BoxConstraints(maxWidth: constraints.maxWidth < 900 ? 180 : 380),
+                      constraints: BoxConstraints(
+                        maxWidth: constraints.maxWidth < 900 ? 180 : 380,
+                      ),
                       child: GestureDetector(
                         onTap: () => _navigateTo('search'),
                         child: RecessedWell(
@@ -505,26 +532,39 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                           borderRadius: MellowRadii.borderPill,
                           child: Row(
                             children: [
-                              Icon(Icons.search_rounded, size: 18, color: theme.accentColor),
+                              Icon(Icons.search_rounded,
+                                  size: 18, color: theme.accentColor),
                               const SizedBox(width: 6),
                               Expanded(
                                 child: Text(
-                                  isCompact ? '搜索歌曲/歌手...' : '即时搜索全网歌曲、歌手、专辑...',
-                                  style: TextStyle(fontSize: 12.5, color: theme.textMuted),
+                                  isCompact
+                                      ? '搜索歌曲/歌手...'
+                                      : '即时搜索全网歌曲、歌手、专辑...',
+                                  style: TextStyle(
+                                      fontSize: 12.5, color: theme.textMuted),
                                   overflow: TextOverflow.ellipsis,
                                 ),
                               ),
                               if (constraints.maxWidth >= 860) ...[
                                 const SizedBox(width: 4),
                                 Container(
-                                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 6, vertical: 2),
                                   decoration: BoxDecoration(
-                                    color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.06),
+                                    color: isDark
+                                        ? Colors.white10
+                                        : Colors.black.withValues(alpha: 0.06),
                                     borderRadius: MellowRadii.borderR8,
                                   ),
                                   child: Text(
-                                    (!kIsWeb && Platform.isMacOS) ? '⌘K' : 'Ctrl+K',
-                                    style: TextStyle(fontSize: 10, color: theme.textSecondary, fontWeight: FontWeight.bold),
+                                    (!kIsWeb && Platform.isMacOS)
+                                        ? '⌘K'
+                                        : 'Ctrl+K',
+                                    style: TextStyle(
+                                      fontSize: 10,
+                                      color: theme.textSecondary,
+                                      fontWeight: FontWeight.bold,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -539,17 +579,17 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                 const Spacer(),
               const SizedBox(width: 10),
 
-              // 右侧专业工具集 (对标 AlgerMusicPlayer)
+              // 右侧专业工具集
               Row(
                 children: [
-                  // 1. 导入外部歌单
                   SoftButton(
                     icon: Icons.queue_music_rounded,
                     label: isCompact ? null : '导入歌单',
                     tooltip: '导入外部歌单',
                     isPill: !isCompact,
                     isCircle: isCompact,
-                    padding: EdgeInsets.symmetric(horizontal: isCompact ? 8 : 12, vertical: 7),
+                    padding: EdgeInsets.symmetric(
+                        horizontal: isCompact ? 8 : 12, vertical: 7),
                     onTap: () => showDialog(
                       context: context,
                       builder: (_) => const ImportPlaylistModal(),
@@ -557,14 +597,18 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                   ),
                   if (!isCompact) ...[
                     const SizedBox(width: 10),
-                    // 2. 5大声学强调色调色盘选择微胶囊
                     Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 8, vertical: 4),
                       decoration: BoxDecoration(
-                        color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.04),
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.05)
+                            : Colors.black.withValues(alpha: 0.04),
                         borderRadius: MellowRadii.borderPill,
                         border: Border.all(
-                          color: isDark ? Colors.white.withValues(alpha: 0.08) : Colors.black.withValues(alpha: 0.04),
+                          color: isDark
+                              ? Colors.white.withValues(alpha: 0.08)
+                              : Colors.black.withValues(alpha: 0.04),
                           width: 0.5,
                         ),
                       ),
@@ -579,15 +623,25 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                               onTap: () => theme.setAccentType(type),
                               child: AnimatedContainer(
                                 duration: const Duration(milliseconds: 180),
-                                margin: const EdgeInsets.symmetric(horizontal: 4),
+                                margin:
+                                    const EdgeInsets.symmetric(horizontal: 4),
                                 width: isCurrent ? 16 : 12,
                                 height: isCurrent ? 16 : 12,
                                 decoration: BoxDecoration(
                                   color: color,
                                   shape: BoxShape.circle,
-                                  border: isCurrent ? Border.all(color: Colors.white, width: 2) : null,
+                                  border: isCurrent
+                                      ? Border.all(
+                                          color: Colors.white, width: 2)
+                                      : null,
                                   boxShadow: isCurrent
-                                      ? [BoxShadow(color: color.withValues(alpha: 0.6), blurRadius: 6, offset: const Offset(0, 1))]
+                                      ? [
+                                          BoxShadow(
+                                            color: color.withValues(alpha: 0.6),
+                                            blurRadius: 6,
+                                            offset: const Offset(0, 1),
+                                          )
+                                        ]
                                       : null,
                                 ),
                               ),
@@ -606,9 +660,9 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
     );
   }
 
-  // 左侧现代化自适应侧边栏 (轻灵优雅透明底，支持完整呈现，宽屏全量/紧凑屏图标坞)
-  Widget _buildSidebar(BuildContext context, {bool isCompact = false}) {
-    final theme = context.watch<ThemeProvider>();
+  // 左侧现代化自适应侧边栏
+  Widget _buildSidebar(BuildContext context, ThemeProvider theme,
+      {bool isCompact = false}) {
     final isDark = theme.isDarkMode;
     return Container(
       width: isCompact ? 68 : 210,
@@ -616,43 +670,56 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         color: MellowColors.card(isDark).withValues(alpha: 0.35),
         border: Border(
           right: BorderSide(
-            color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.04),
+            color: isDark
+                ? Colors.white.withValues(alpha: 0.05)
+                : Colors.black.withValues(alpha: 0.04),
             width: 0.5,
           ),
         ),
       ),
       child: ListView(
-        padding: EdgeInsets.fromLTRB(isCompact ? 8 : 12, 12, isCompact ? 8 : 12, 20),
+        padding:
+            EdgeInsets.fromLTRB(isCompact ? 8 : 12, 12, isCompact ? 8 : 12, 20),
         children: [
-          if (!isCompact) _buildNavGroupTitle('在线音乐'),
-          _buildNavItem('discover', '发现音乐', Icons.explore_rounded, isCompact: isCompact),
-          _buildNavItem('search', '全网搜索', Icons.search_rounded, isCompact: isCompact),
-          _buildNavItem('playlists', '歌单广场', Icons.queue_music_rounded, isCompact: isCompact),
-          _buildNavItem('scenarios', '场景歌单', Icons.auto_awesome_motion_rounded, isCompact: isCompact),
-          _buildNavItem('toplist', '巅峰榜单', Icons.leaderboard_rounded, isCompact: isCompact),
-          _buildNavItem('artists', '热门歌手', Icons.people_alt_rounded, isCompact: isCompact),
-          _buildNavItem('podcast', '声音电台', Icons.radio_rounded, isCompact: isCompact),
+          if (!isCompact) _buildNavGroupTitle('在线音乐', isDark),
+          _buildNavItem('discover', '发现音乐', Icons.explore_rounded,
+              isCompact: isCompact),
+          _buildNavItem('search', '全网搜索', Icons.search_rounded,
+              isCompact: isCompact),
+          _buildNavItem('playlists', '歌单广场', Icons.queue_music_rounded,
+              isCompact: isCompact),
+          _buildNavItem('scenarios', '场景歌单', Icons.auto_awesome_motion_rounded,
+              isCompact: isCompact),
+          _buildNavItem('toplist', '巅峰榜单', Icons.leaderboard_rounded,
+              isCompact: isCompact),
+          _buildNavItem('artists', '热门歌手', Icons.people_alt_rounded,
+              isCompact: isCompact),
+          _buildNavItem('podcast', '声音电台', Icons.radio_rounded,
+              isCompact: isCompact),
           const SizedBox(height: 12),
-
-          if (!isCompact) _buildNavGroupTitle('我的资料库'),
-          _buildNavItem('favorite', '我喜欢的音乐', Icons.favorite_rounded, isCompact: isCompact),
-          _buildNavItem('imported', '导入与自建歌单', Icons.library_music_rounded, isCompact: isCompact),
-          _buildNavItem('history', '播放历史', Icons.history_rounded, isCompact: isCompact),
-          _buildNavItem('local', '本地与下载', Icons.folder_special_rounded, isCompact: isCompact),
+          if (!isCompact) _buildNavGroupTitle('我的资料库', isDark),
+          _buildNavItem('favorite', '我喜欢的音乐', Icons.favorite_rounded,
+              isCompact: isCompact),
+          _buildNavItem('imported', '导入与自建歌单', Icons.library_music_rounded,
+              isCompact: isCompact),
+          _buildNavItem('history', '播放历史', Icons.history_rounded,
+              isCompact: isCompact),
+          _buildNavItem('local', '本地与下载', Icons.folder_special_rounded,
+              isCompact: isCompact),
           const SizedBox(height: 12),
-
-          if (!isCompact) _buildNavGroupTitle('系统与生态'),
-          _buildNavItem('sync', '多端同步中心', Icons.cloud_sync_rounded, isCompact: isCompact),
-          _buildNavItem('sources', 'LX 音源管理', Icons.integration_instructions_rounded, isCompact: isCompact),
-          _buildNavItem('settings', '个性化设置', Icons.tune_rounded, isCompact: isCompact),
+          if (!isCompact) _buildNavGroupTitle('系统与生态', isDark),
+          _buildNavItem('sync', '多端同步中心', Icons.cloud_sync_rounded,
+              isCompact: isCompact),
+          _buildNavItem('sources', 'LX 音源管理', Icons.integration_instructions_rounded,
+              isCompact: isCompact),
+          _buildNavItem('settings', '个性化设置', Icons.tune_rounded,
+              isCompact: isCompact),
         ],
       ),
     );
   }
 
-  Widget _buildNavGroupTitle(String title) {
-    final theme = context.watch<ThemeProvider>();
-    final isDark = theme.isDarkMode;
+  Widget _buildNavGroupTitle(String title, bool isDark) {
     return Padding(
       padding: const EdgeInsets.only(left: 14, top: 4, bottom: 6),
       child: Text(
@@ -684,7 +751,8 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
     return false;
   }
 
-  Widget _buildNavItem(String id, String label, IconData icon, {bool isCompact = false}) {
+  Widget _buildNavItem(String id, String label, IconData icon,
+      {bool isCompact = false}) {
     final isSelected = _isNavItemSelected(id);
     return _DesktopSidebarNavItem(
       id: id,
@@ -746,18 +814,174 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         return DesktopDiscoverView(onNavigate: _navigateTo);
     }
   }
+}
 
-  // 底部现代化沉浸通栏播放栏 (Docked Glass Player Bar)
-  Widget _buildBottomPlayerDock(BuildContext context) {
+/// 独立局部订阅：异常提示横幅，绝不引起桌面根脚手架重建
+class _DesktopPlaybackNoticeBanner extends StatelessWidget {
+  const _DesktopPlaybackNoticeBanner();
+
+  @override
+  Widget build(BuildContext context) {
+    return Selector<AudioPlayerService, String?>(
+      selector: (_, p) => p.playbackNotice,
+      builder: (context, notice, _) {
+        if (notice == null) {
+          return const IgnorePointer(child: SizedBox.shrink());
+        }
+        final player = context.read<AudioPlayerService>();
+        return Center(
+          child: Container(
+            constraints: const BoxConstraints(maxWidth: 580),
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            decoration: BoxDecoration(
+              color: Colors.amber.shade900.withValues(alpha: 0.92),
+              borderRadius: MellowRadii.borderPill,
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(alpha: 0.25),
+                  blurRadius: 12,
+                  offset: const Offset(0, 4),
+                ),
+              ],
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Icon(Icons.info_outline_rounded,
+                    color: Colors.white, size: 17),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    notice,
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                const SizedBox(width: 10),
+                GestureDetector(
+                  onTap: () => player.clearPlaybackNotice(),
+                  child: const Icon(Icons.close_rounded,
+                      color: Colors.white70, size: 16),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+/// 零渲染桥接器：仅在 macOS / Windows 启用了原生独立歌词小窗时，
+/// 监听曲目与当前行切换并按需推送歌词（依赖服务层幂等去重，零多余通道调用）
+class _NativeFloatingLyricSyncBridge extends StatelessWidget {
+  const _NativeFloatingLyricSyncBridge();
+
+  void _pushLyricSnapshot(Track? track, Duration pos) {
+    String currentLine = '♪ Mellow Music · 润音 ♪';
+    String nextLine = track != null
+        ? (track.artist.isNotEmpty
+            ? '${track.title} - ${track.artist}'
+            : track.title)
+        : '暂无播放曲目，请在主界面点播';
+
+    if (track != null && track.lyrics.isNotEmpty) {
+      int activeIndex = -1;
+      for (int i = 0; i < track.lyrics.length; i++) {
+        if (pos >= track.lyrics[i].time) {
+          activeIndex = i;
+        } else {
+          break;
+        }
+      }
+      if (activeIndex != -1) {
+        currentLine = track.lyrics[activeIndex].text;
+        nextLine = activeIndex + 1 < track.lyrics.length
+            ? track.lyrics[activeIndex + 1].text
+            : '··· 尾奏 ···';
+      } else {
+        currentLine = track.lyrics.first.text;
+        if (track.lyrics.length > 1) {
+          nextLine = track.lyrics[1].text;
+        }
+      }
+    }
+
+    DesktopFloatingLyricService.instance.updateLyric(
+      currentLine: currentLine,
+      nextLine: nextLine,
+      track: track,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final service = DesktopFloatingLyricService.instance;
+    if (!service.hasNativeFloatingWindow) {
+      return const SizedBox.shrink();
+    }
+    return ListenableBuilder(
+      listenable: service,
+      builder: (context, _) {
+        if (!service.isEnabled) return const SizedBox.shrink();
+        final player = context.read<AudioPlayerService>();
+        return Selector<AudioPlayerService, Track?>(
+          selector: (_, p) => p.currentTrack,
+          builder: (context, track, _) {
+            final posListenable = _resolvePositionListenable(player);
+            if (posListenable != null) {
+              return ValueListenableBuilder<Duration>(
+                valueListenable: posListenable,
+                builder: (context, pos, _) {
+                  _pushLyricSnapshot(track, pos);
+                  return const SizedBox.shrink();
+                },
+              );
+            }
+            return Selector<AudioPlayerService, Duration>(
+              selector: (_, p) => p.currentPosition,
+              builder: (context, pos, _) {
+                _pushLyricSnapshot(track, pos);
+                return const SizedBox.shrink();
+              },
+            );
+          },
+        );
+      },
+    );
+  }
+}
+
+/// 独立抽离的桌面底部播放控制栏 (DesktopBottomPlayerDock)
+/// 使用精确 Selector 与高频 ValueListenableBuilder 彻底隔离 5~10Hz 进度更新重绘范围
+class DesktopBottomPlayerDock extends StatelessWidget {
+  final bool isFullscreenLyrics;
+  final bool isQueueOpen;
+  final VoidCallback onOpenFullscreenLyrics;
+  final VoidCallback onToggleQueue;
+
+  const DesktopBottomPlayerDock({
+    super.key,
+    required this.isFullscreenLyrics,
+    required this.isQueueOpen,
+    required this.onOpenFullscreenLyrics,
+    required this.onToggleQueue,
+  });
+
+  @override
+  Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
-    final player = context.watch<AudioPlayerService>();
     final isDark = theme.isDarkMode;
-    final track = player.currentTrack;
-    final screenWidth = MediaQuery.of(context).size.width;
+    final screenWidth = MediaQuery.sizeOf(context).width;
 
     return Container(
       height: 78,
-      padding: EdgeInsets.symmetric(horizontal: screenWidth < 900 ? 12 : 24, vertical: 6),
+      padding: EdgeInsets.symmetric(
+          horizontal: screenWidth < 900 ? 12 : 24, vertical: 6),
       decoration: BoxDecoration(
         color: MellowColors.card(isDark).withValues(alpha: 0.96),
         border: Border(
@@ -782,412 +1006,638 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
       ),
       child: Row(
         children: [
-          // 1. 左侧：正在播放曲目信息 (若空闲则展示优雅空状态)
-          SizedBox(
-            width: screenWidth < 900 ? 220 : 280,
-            child: track == null
-                ? Row(
-                    children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(10),
-                        child: Container(
-                          width: 48,
-                          height: 48,
-                          color: theme.accentColor.withValues(alpha: 0.1),
-                          child: Icon(Icons.music_note_rounded, size: 24, color: theme.accentColor),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Text(
-                              '润音 · 暂无播放曲目',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontWeight: FontWeight.bold,
-                                fontSize: 13.5,
-                                color: theme.textPrimary,
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              '点击全网搜索开启真实音乐',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(fontSize: 11.5, color: theme.textMuted),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  )
-                : Row(
-                    children: [
-                      ClipRRect(
-                        borderRadius: BorderRadius.circular(10),
-                        child: GestureDetector(
-                          onTap: () => setState(() => _isFullscreenLyrics = true),
-                          child: MellowImage(
-                            url: track.coverUrl,
-                            width: 48,
-                            height: 48,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          mainAxisAlignment: MainAxisAlignment.center,
-                          children: [
-                            Row(
-                              children: [
-                                Expanded(
-                                  child: Text(
-                                    track.title,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontWeight: FontWeight.bold,
-                                      fontSize: 13.5,
-                                      color: theme.textPrimary,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(width: 4),
-                                GestureDetector(
-                                  onTap: () => player.toggleFavorite(track.id, track),
-                                  child: Icon(
-                                    player.isFavorite(track.id)
-                                        ? Icons.favorite_rounded
-                                        : Icons.favorite_border_rounded,
-                                    size: 18,
-                                    color: player.isFavorite(track.id)
-                                        ? const Color(0xFFEF4444)
-                                        : theme.textMuted,
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                GestureDetector(
-                                  onTap: () => showDialog(
-                                    context: context,
-                                    builder: (_) => AddToPlaylistModal(track: track),
-                                  ),
-                                  child: Tooltip(
-                                    message: '收录到歌单',
-                                    child: Icon(
-                                      Icons.playlist_add_rounded,
-                                      size: 19,
-                                      color: theme.textMuted,
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ),
-                            const SizedBox(height: 2),
-                            Row(
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    '${track.artist} · ${track.album}',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(fontSize: 11.5, color: theme.textSecondary),
-                                  ),
-                                ),
-                                const SizedBox(width: 6),
-                                // 真实音源徽章与主动换源胶囊
-                                Tooltip(
-                                  message: '当前音源：${AudioPlayerService.formatSourceDisplayName(track.source)} (点击主动换源)',
-                                  child: GestureDetector(
-                                    onTap: () => showDialog(
-                                      context: context,
-                                      builder: (_) => SourceSwitcherModal(track: track),
-                                    ),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                                      decoration: BoxDecoration(
-                                        color: theme.accentColor.withValues(alpha: 0.12),
-                                        borderRadius: BorderRadius.circular(4),
-                                        border: Border.all(
-                                          color: theme.accentColor.withValues(alpha: 0.35),
-                                          width: 0.6,
-                                        ),
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(
-                                            AudioPlayerService.formatSourceDisplayName(track.source),
-                                            style: TextStyle(
-                                              fontSize: 9.5,
-                                              fontWeight: FontWeight.bold,
-                                              color: theme.accentColor,
-                                            ),
-                                          ),
-                                          const SizedBox(width: 2),
-                                          Icon(Icons.swap_horiz_rounded, size: 10, color: theme.accentColor),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                                if (screenWidth >= 860) ...[
-                                  const SizedBox(width: 5),
-                                  // 真实音质徽章
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                                    decoration: BoxDecoration(
-                                      color: isDark ? Colors.white.withValues(alpha: 0.08) : Colors.black.withValues(alpha: 0.05),
-                                      borderRadius: BorderRadius.circular(4),
-                                      border: Border.all(
-                                        color: isDark ? Colors.white.withValues(alpha: 0.15) : Colors.black.withValues(alpha: 0.12),
-                                        width: 0.5,
-                                      ),
-                                    ),
-                                    child: Text(
-                                      player.actualQualityLabel,
-                                      style: TextStyle(
-                                        fontSize: 9.0,
-                                        fontWeight: FontWeight.w600,
-                                        color: player.actualQualityLabel.contains('Hi-Res')
-                                            ? const Color(0xFFF59E0B)
-                                            : (player.actualQualityLabel.contains('SQ')
-                                                ? const Color(0xFF10B981)
-                                                : theme.textMuted),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+          // 1. 左侧：低频曲目信息区
+          _DockTrackInfo(
+            screenWidth: screenWidth,
+            onOpenFullscreenLyrics: onOpenFullscreenLyrics,
           ),
 
-          // 2. 中央：核心播放控制器与微细平滑进度条 (优雅呼吸感布局)
+          // 2. 中央：低频播控按键 + 高频隔离进度条
           Expanded(
             child: Padding(
-              padding: EdgeInsets.symmetric(horizontal: screenWidth < 900 ? 6 : 20),
-              child: Column(
+              padding: EdgeInsets.symmetric(
+                  horizontal: screenWidth < 900 ? 6 : 20),
+              child: const Column(
                 mainAxisAlignment: MainAxisAlignment.center,
                 children: [
-                  // 控制按键行 (自适应居中与触感微光)
-                  FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Row(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        IconButton(
-                          icon: Icon(
-                            player.playbackMode == PlaybackMode.singleLoop
-                                ? Icons.repeat_one_rounded
-                                : (player.playbackMode == PlaybackMode.shuffle
-                                    ? Icons.shuffle_rounded
-                                    : Icons.repeat_rounded),
-                            size: 18,
-                          ),
-                          color: player.playbackMode == PlaybackMode.sequence
-                              ? theme.textMuted
-                              : theme.accentColor,
-                          tooltip: player.playbackMode.label,
-                          onPressed: () => player.cyclePlaybackMode(),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        const SizedBox(width: 10),
-                        IconButton(
-                          icon: const Icon(Icons.skip_previous_rounded, size: 22),
-                          color: theme.textPrimary,
-                          tooltip: '上一首',
-                          onPressed: () => player.previous(),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        const SizedBox(width: 10),
-                        // 呼吸质感主播放键
-                        GestureDetector(
-                          onTap: () => player.togglePlay(),
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 200),
-                            width: 38,
-                            height: 38,
-                            decoration: BoxDecoration(
-                              gradient: LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: [
-                                  theme.accentColor,
-                                  theme.accentColor.withValues(alpha: 0.88),
-                                ],
-                              ),
-                              shape: BoxShape.circle,
-                              boxShadow: [
-                                BoxShadow(
-                                  color: theme.accentColor.withValues(alpha: 0.42),
-                                  blurRadius: 10,
-                                  offset: const Offset(0, 3),
-                                ),
-                              ],
-                            ),
-                            child: Icon(
-                              player.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                              color: Colors.white,
-                              size: 23,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        IconButton(
-                          icon: const Icon(Icons.skip_next_rounded, size: 22),
-                          color: theme.textPrimary,
-                          tooltip: '下一首',
-                          onPressed: () => player.next(),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(height: 2),
-                  // 进度条行 (带拖拽防抖保护，松手再 seek)
-                  Row(
-                    children: [
-                      Text(
-                        _formatSeconds(((_dragPositionMs ?? player.currentPosition.inMilliseconds) / 1000).toInt()),
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          color: theme.textMuted,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: SizedBox(
-                          height: 16,
-                          child: SliderTheme(
-                            data: SliderTheme.of(context).copyWith(
-                              trackHeight: 3.0,
-                              activeTrackColor: theme.accentColor,
-                              inactiveTrackColor: isDark ? Colors.white12 : Colors.black12,
-                              thumbColor: theme.accentColor,
-                              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4.5),
-                              overlayShape: const RoundSliderOverlayShape(overlayRadius: 8),
-                            ),
-                            child: Slider(
-                              value: track == null
-                                  ? 0.0
-                                  : (_dragPositionMs ?? player.currentPosition.inMilliseconds.toDouble())
-                                      .clamp(0.0, max(1.0, track.duration.inMilliseconds.toDouble())),
-                              max: max(1.0, track?.duration.inMilliseconds.toDouble() ?? 1.0),
-                              onChanged: track == null
-                                  ? null
-                                  : (val) {
-                                      setState(() => _dragPositionMs = val);
-                                    },
-                              onChangeEnd: track == null
-                                  ? null
-                                  : (val) {
-                                      player.seek(Duration(milliseconds: val.toInt()));
-                                      setState(() => _dragPositionMs = null);
-                                    },
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Text(
-                        track?.formattedDuration ?? '00:00',
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          color: theme.textMuted,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ],
-                  ),
+                  _DockPlayControls(),
+                  SizedBox(height: 2),
+                  _DockProgressBar(),
                 ],
               ),
             ),
           ),
 
-          // 3. 右侧：专业音效工具与音量调节 (规范分组分区容器)
-          Row(
+          // 3. 右侧：音效、定时、歌词开关、队列与音量微调
+          _DockRightTools(
+            screenWidth: screenWidth,
+            isFullscreenLyrics: isFullscreenLyrics,
+            isQueueOpen: isQueueOpen,
+            onOpenFullscreenLyrics: onOpenFullscreenLyrics,
+            onToggleQueue: onToggleQueue,
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _DockTrackInfo extends StatelessWidget {
+  final double screenWidth;
+  final VoidCallback onOpenFullscreenLyrics;
+
+  const _DockTrackInfo({
+    required this.screenWidth,
+    required this.onOpenFullscreenLyrics,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final isDark = theme.isDarkMode;
+    final player = context.read<AudioPlayerService>();
+
+    return Selector<AudioPlayerService,
+        (Track?, String?, String?, String?, bool, String)>(
+      selector: (_, p) {
+        final t = p.currentTrack;
+        return (
+          t,
+          t?.title,
+          t?.source,
+          t?.coverUrl,
+          t != null ? p.isFavorite(t.id) : false,
+          p.actualQualityLabel,
+        );
+      },
+      builder: (context, data, _) {
+        final track = data.$1;
+        final isFav = data.$5;
+        final qualityLabel = data.$6;
+
+        return SizedBox(
+          width: screenWidth < 900 ? 220 : 280,
+          child: track == null
+              ? Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: Container(
+                        width: 48,
+                        height: 48,
+                        color: theme.accentColor.withValues(alpha: 0.1),
+                        child: Icon(Icons.music_note_rounded,
+                            size: 24, color: theme.accentColor),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            '润音 · 暂无播放曲目',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 13.5,
+                              color: theme.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '点击全网搜索开启真实音乐',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                                fontSize: 11.5, color: theme.textMuted),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                )
+              : Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(10),
+                      child: GestureDetector(
+                        onTap: onOpenFullscreenLyrics,
+                        child: MellowImage(
+                          url: track.coverUrl,
+                          width: 48,
+                          height: 48,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Text(
+                                  track.title,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13.5,
+                                    color: theme.textPrimary,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              GestureDetector(
+                                onTap: () =>
+                                    player.toggleFavorite(track.id, track),
+                                child: Icon(
+                                  isFav
+                                      ? Icons.favorite_rounded
+                                      : Icons.favorite_border_rounded,
+                                  size: 18,
+                                  color: isFav
+                                      ? const Color(0xFFEF4444)
+                                      : theme.textMuted,
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              GestureDetector(
+                                onTap: () => showDialog(
+                                  context: context,
+                                  builder: (_) =>
+                                      AddToPlaylistModal(track: track),
+                                ),
+                                child: Tooltip(
+                                  message: '收录到歌单',
+                                  child: Icon(
+                                    Icons.playlist_add_rounded,
+                                    size: 19,
+                                    color: theme.textMuted,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                          const SizedBox(height: 2),
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  '${track.artist} · ${track.album}',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                      fontSize: 11.5,
+                                      color: theme.textSecondary),
+                                ),
+                              ),
+                              const SizedBox(width: 6),
+                              Tooltip(
+                                message:
+                                    '当前音源：${AudioPlayerService.formatSourceDisplayName(track.source)} (点击主动换源)',
+                                child: GestureDetector(
+                                  onTap: () => showDialog(
+                                    context: context,
+                                    builder: (_) =>
+                                        SourceSwitcherModal(track: track),
+                                  ),
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(
+                                        horizontal: 5, vertical: 1),
+                                    decoration: BoxDecoration(
+                                      color: theme.accentColor
+                                          .withValues(alpha: 0.12),
+                                      borderRadius: BorderRadius.circular(4),
+                                      border: Border.all(
+                                        color: theme.accentColor
+                                            .withValues(alpha: 0.35),
+                                        width: 0.6,
+                                      ),
+                                    ),
+                                    child: Row(
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          AudioPlayerService
+                                              .formatSourceDisplayName(
+                                                  track.source),
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.bold,
+                                            color: theme.accentColor,
+                                          ),
+                                        ),
+                                        const SizedBox(width: 2),
+                                        Icon(Icons.swap_horiz_rounded,
+                                            size: 10, color: theme.accentColor),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              if (screenWidth >= 860) ...[
+                                const SizedBox(width: 5),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 5, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: isDark
+                                        ? Colors.white.withValues(alpha: 0.08)
+                                        : Colors.black.withValues(alpha: 0.05),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: isDark
+                                          ? Colors.white.withValues(alpha: 0.15)
+                                          : Colors.black
+                                              .withValues(alpha: 0.12),
+                                      width: 0.5,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    qualityLabel,
+                                    style: TextStyle(
+                                      fontSize: 9.0,
+                                      fontWeight: FontWeight.w600,
+                                      color: qualityLabel.contains('Hi-Res')
+                                          ? const Color(0xFFF59E0B)
+                                          : (qualityLabel.contains('SQ')
+                                              ? const Color(0xFF10B981)
+                                              : theme.textMuted),
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+        );
+      },
+    );
+  }
+}
+
+class _DockPlayControls extends StatelessWidget {
+  const _DockPlayControls();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final player = context.read<AudioPlayerService>();
+
+    return Selector<AudioPlayerService, (PlaybackMode, bool)>(
+      selector: (_, p) => (p.playbackMode, p.isPlaying),
+      builder: (context, state, _) {
+        final mode = state.$1;
+        final isPlaying = state.$2;
+
+        return FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                icon: Icon(
+                  mode == PlaybackMode.singleLoop
+                      ? Icons.repeat_one_rounded
+                      : (mode == PlaybackMode.shuffle
+                          ? Icons.shuffle_rounded
+                          : Icons.repeat_rounded),
+                  size: 18,
+                ),
+                color: mode == PlaybackMode.sequence
+                    ? theme.textMuted
+                    : theme.accentColor,
+                tooltip: mode.label,
+                onPressed: () => player.cyclePlaybackMode(),
+                visualDensity: VisualDensity.compact,
+              ),
+              const SizedBox(width: 10),
+              IconButton(
+                icon: const Icon(Icons.skip_previous_rounded, size: 22),
+                color: theme.textPrimary,
+                tooltip: '上一首',
+                onPressed: () => player.previous(),
+                visualDensity: VisualDensity.compact,
+              ),
+              const SizedBox(width: 10),
+              GestureDetector(
+                onTap: () => player.togglePlay(),
+                child: AnimatedContainer(
+                  duration: const Duration(milliseconds: 200),
+                  width: 38,
+                  height: 38,
+                  decoration: BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [
+                        theme.accentColor,
+                        theme.accentColor.withValues(alpha: 0.88),
+                      ],
+                    ),
+                    shape: BoxShape.circle,
+                    boxShadow: [
+                      BoxShadow(
+                        color: theme.accentColor.withValues(alpha: 0.42),
+                        blurRadius: 10,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
+                  ),
+                  child: Icon(
+                    isPlaying
+                        ? Icons.pause_rounded
+                        : Icons.play_arrow_rounded,
+                    color: Colors.white,
+                    size: 23,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 10),
+              IconButton(
+                icon: const Icon(Icons.skip_next_rounded, size: 22),
+                color: theme.textPrimary,
+                tooltip: '下一首',
+                onPressed: () => player.next(),
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _DockProgressBar extends StatefulWidget {
+  const _DockProgressBar();
+
+  @override
+  State<_DockProgressBar> createState() => _DockProgressBarState();
+}
+
+class _DockProgressBarState extends State<_DockProgressBar> {
+  double? _dragPositionMs;
+
+  String _formatSeconds(int totalSec) {
+    final safe = max(0, totalSec);
+    final m = (safe ~/ 60).toString().padLeft(2, '0');
+    final s = (safe % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  Widget _buildSliderRow(
+    BuildContext context,
+    AudioPlayerService player,
+    ThemeProvider theme,
+    Track? track,
+    Duration currentPosition,
+    Duration totalDuration,
+  ) {
+    final isDark = theme.isDarkMode;
+    final effectiveDuration = totalDuration > Duration.zero
+        ? totalDuration
+        : (track?.duration ?? Duration.zero);
+    final maxMs = max(1.0, effectiveDuration.inMilliseconds.toDouble());
+    final currentMs = _dragPositionMs ?? currentPosition.inMilliseconds.toDouble();
+
+    return Row(
+      children: [
+        Text(
+          _formatSeconds((currentMs / 1000).toInt()),
+          style: TextStyle(
+            fontSize: 10.5,
+            color: theme.textMuted,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: SizedBox(
+            height: 16,
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 3.0,
+                activeTrackColor: theme.accentColor,
+                inactiveTrackColor: isDark ? Colors.white12 : Colors.black12,
+                thumbColor: theme.accentColor,
+                thumbShape:
+                    const RoundSliderThumbShape(enabledThumbRadius: 4.5),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 8),
+              ),
+              child: Slider(
+                value: track == null ? 0.0 : currentMs.clamp(0.0, maxMs),
+                max: maxMs,
+                onChanged: track == null
+                    ? null
+                    : (val) => setState(() => _dragPositionMs = val),
+                onChangeEnd: track == null
+                    ? null
+                    : (val) {
+                        player.seek(Duration(milliseconds: val.toInt()));
+                        setState(() => _dragPositionMs = null);
+                      },
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 10),
+        Text(
+          track != null
+              ? _formatSeconds(effectiveDuration.inSeconds)
+              : '00:00',
+          style: TextStyle(
+            fontSize: 10.5,
+            color: theme.textMuted,
+            fontFeatures: const [FontFeature.tabularFigures()],
+          ),
+        ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final player = context.read<AudioPlayerService>();
+
+    return Selector<AudioPlayerService, (Track?, Duration)>(
+      selector: (_, p) => (p.currentTrack, p.duration),
+      builder: (context, trackInfo, _) {
+        final track = trackInfo.$1;
+        final totalDuration = trackInfo.$2;
+        final posListenable = _resolvePositionListenable(player);
+        if (posListenable != null) {
+          return ValueListenableBuilder<Duration>(
+            valueListenable: posListenable,
+            builder: (context, pos, _) => _buildSliderRow(
+              context,
+              player,
+              theme,
+              track,
+              pos,
+              totalDuration,
+            ),
+          );
+        }
+        return Selector<AudioPlayerService, Duration>(
+          selector: (_, p) => p.currentPosition,
+          builder: (context, pos, _) => _buildSliderRow(
+            context,
+            player,
+            theme,
+            track,
+            pos,
+            totalDuration,
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _DockRightTools extends StatelessWidget {
+  final double screenWidth;
+  final bool isFullscreenLyrics;
+  final bool isQueueOpen;
+  final VoidCallback onOpenFullscreenLyrics;
+  final VoidCallback onToggleQueue;
+
+  const _DockRightTools({
+    required this.screenWidth,
+    required this.isFullscreenLyrics,
+    required this.isQueueOpen,
+    required this.onOpenFullscreenLyrics,
+    required this.onToggleQueue,
+  });
+
+  Widget _buildSleepButton(
+    BuildContext context,
+    ThemeProvider theme,
+    int? sleepMinutes,
+    int remainingSeconds,
+  ) {
+    return IconButton(
+      icon: const Icon(Icons.hourglass_bottom_rounded, size: 17),
+      color: sleepMinutes != null ? theme.accentColor : theme.textSecondary,
+      tooltip: sleepMinutes != null
+          ? '睡眠定时进行中 (${remainingSeconds ~/ 60}分)'
+          : '设置睡眠定时器',
+      visualDensity: VisualDensity.compact,
+      onPressed: () => showDialog(
+        context: context,
+        builder: (_) => const SleepTimerModal(),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final isDark = theme.isDarkMode;
+    final player = context.read<AudioPlayerService>();
+    final shortcutKey =
+        Theme.of(context).platform == TargetPlatform.macOS ? '⌘D' : 'Ctrl+D';
+
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (screenWidth >= 920) ...[
+          IconButton(
+            icon: const Icon(Icons.tune_rounded, size: 17),
+            color: theme.textSecondary,
+            tooltip: '10 频段专业声学 EQ',
+            visualDensity: VisualDensity.compact,
+            onPressed: () => showDialog(
+              context: context,
+              builder: (_) => const EqualizerModal(),
+            ),
+          ),
+          Selector<AudioPlayerService, (int?, int)>(
+            selector: (_, p) =>
+                (p.sleepTimerMinutes, p.sleepTimerRemainingSeconds),
+            builder: (context, sleepInfo, _) {
+              final sleepListenable = _resolveSleepRemainingListenable(player);
+              if (sleepListenable != null) {
+                return ValueListenableBuilder<Duration?>(
+                  valueListenable: sleepListenable,
+                  builder: (context, rem, _) => _buildSleepButton(
+                    context,
+                    theme,
+                    sleepInfo.$1,
+                    rem?.inSeconds ?? sleepInfo.$2,
+                  ),
+                );
+              }
+              return _buildSleepButton(
+                  context, theme, sleepInfo.$1, sleepInfo.$2);
+            },
+          ),
+          Container(
+            width: 0.8,
+            height: 14,
+            margin: const EdgeInsets.symmetric(horizontal: 4),
+            color: isDark ? Colors.white12 : Colors.black12,
+          ),
+        ],
+        IconButton(
+          icon: const Icon(Icons.lyrics_rounded, size: 17),
+          color:
+              isFullscreenLyrics ? theme.accentColor : theme.textSecondary,
+          tooltip: '展开巨幕全屏歌词',
+          visualDensity: VisualDensity.compact,
+          onPressed: onOpenFullscreenLyrics,
+        ),
+        ListenableBuilder(
+          listenable: DesktopFloatingLyricService.instance,
+          builder: (context, _) {
+            final enabled = DesktopFloatingLyricService.instance.isEnabled;
+            return IconButton(
+              icon: const Icon(Icons.subtitles_rounded, size: 17),
+              color: enabled ? theme.accentColor : theme.textSecondary,
+              tooltip: enabled
+                  ? '关闭桌面歌词 ($shortcutKey)'
+                  : '开启桌面歌词 ($shortcutKey)',
+              visualDensity: VisualDensity.compact,
+              onPressed: () =>
+                  DesktopFloatingLyricService.instance.toggleEnabled(),
+            );
+          },
+        ),
+        IconButton(
+          icon: const Icon(Icons.queue_music_rounded, size: 17),
+          color: isQueueOpen ? theme.accentColor : theme.textSecondary,
+          tooltip: '待播队列 (Q)',
+          visualDensity: VisualDensity.compact,
+          onPressed: onToggleQueue,
+        ),
+        Container(
+          width: 0.8,
+          height: 14,
+          margin: const EdgeInsets.symmetric(horizontal: 4),
+          color: isDark ? Colors.white12 : Colors.black12,
+        ),
+        Selector<AudioPlayerService, double>(
+          selector: (_, p) => p.volume,
+          builder: (context, volume, _) => Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              // 群组 A：声学与定时 (在中宽屏以上完整展示，紧凑小屏收起以保护主进度条)
-              if (screenWidth >= 920) ...[
-                IconButton(
-                  icon: const Icon(Icons.tune_rounded, size: 17),
-                  color: theme.textSecondary,
-                  tooltip: '10 频段专业声学 EQ',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => showDialog(context: context, builder: (_) => const EqualizerModal()),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.hourglass_bottom_rounded, size: 17),
-                  color: player.sleepTimerMinutes != null ? theme.accentColor : theme.textSecondary,
-                  tooltip: player.sleepTimerMinutes != null
-                      ? '睡眠定时进行中 (${player.sleepTimerRemainingSeconds ~/ 60}分)'
-                      : '设置睡眠定时器',
-                  visualDensity: VisualDensity.compact,
-                  onPressed: () => showDialog(context: context, builder: (_) => const SleepTimerModal()),
-                ),
-
-                // 优雅微细分隔线
-                Container(
-                  width: 0.8,
-                  height: 14,
-                  margin: const EdgeInsets.symmetric(horizontal: 4),
-                  color: isDark ? Colors.white12 : Colors.black12,
-                ),
-              ],
-
-              // 群组 B：视界与队列
-              IconButton(
-                icon: const Icon(Icons.lyrics_rounded, size: 17),
-                color: _isFullscreenLyrics ? theme.accentColor : theme.textSecondary,
-                tooltip: '展开巨幕全屏歌词',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => setState(() => _isFullscreenLyrics = true),
-              ),
-              Builder(
-                builder: (context) {
-                  final shortcutKey = Theme.of(context).platform == TargetPlatform.macOS ? '⌘D' : 'Ctrl+D';
-                  return IconButton(
-                    icon: const Icon(Icons.subtitles_rounded, size: 17),
-                    color: _isFloatingLyricEnabled ? theme.accentColor : theme.textSecondary,
-                    tooltip: _isFloatingLyricEnabled ? '关闭桌面歌词 ($shortcutKey)' : '开启桌面歌词 ($shortcutKey)',
-                    visualDensity: VisualDensity.compact,
-                    onPressed: _toggleFloatingLyric,
-                  );
-                },
-              ),
-              IconButton(
-                icon: const Icon(Icons.queue_music_rounded, size: 17),
-                color: _isQueueOpen ? theme.accentColor : theme.textSecondary,
-                tooltip: '待播队列 (Q)',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => setState(() => _isQueueOpen = !_isQueueOpen),
-              ),
-
-              // 优雅微细分隔线
-              Container(
-                width: 0.8,
-                height: 14,
-                margin: const EdgeInsets.symmetric(horizontal: 4),
-                color: isDark ? Colors.white12 : Colors.black12,
-              ),
-
-              // 群组 C：音量调节微胶囊
               GestureDetector(
                 onTap: () => player.toggleMute(),
                 child: Icon(
-                  player.volume == 0 ? Icons.volume_off_rounded : Icons.volume_up_rounded,
+                  volume == 0
+                      ? Icons.volume_off_rounded
+                      : Icons.volume_up_rounded,
                   size: 17,
                   color: theme.textSecondary,
                 ),
@@ -1199,31 +1649,27 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                   data: SliderTheme.of(context).copyWith(
                     trackHeight: 2.8,
                     activeTrackColor: theme.accentColor,
-                    inactiveTrackColor: isDark ? Colors.white12 : Colors.black12,
+                    inactiveTrackColor:
+                        isDark ? Colors.white12 : Colors.black12,
                     thumbColor: theme.accentColor,
-                    thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 4.0),
+                    thumbShape:
+                        const RoundSliderThumbShape(enabledThumbRadius: 4.0),
                   ),
                   child: Slider(
-                    value: player.volume,
+                    value: volume.clamp(0.0, 1.0),
                     onChanged: (v) => player.setVolume(v),
                   ),
                 ),
               ),
             ],
           ),
-        ],
-      ),
+        ),
+      ],
     );
-  }
-
-  String _formatSeconds(int totalSec) {
-    final m = (totalSec ~/ 60).toString().padLeft(2, '0');
-    final s = (totalSec % 60).toString().padLeft(2, '0');
-    return '$m:$s';
   }
 }
 
-/// 专为桌面端打造的轻灵现代侧栏导航项 (告别白色药丸堆积，支持极简透明/微浅浮动/高亮激活/紧凑图标坞)
+/// 专为桌面端打造的轻灵现代侧栏导航项
 class _DesktopSidebarNavItem extends StatefulWidget {
   final String id;
   final String label;
@@ -1268,7 +1714,9 @@ class _DesktopSidebarNavItemState extends State<_DesktopSidebarNavItem> {
         ),
       ];
     } else if (_isHovered) {
-      bgColor = isDark ? Colors.white.withValues(alpha: 0.08) : Colors.black.withValues(alpha: 0.04);
+      bgColor = isDark
+          ? Colors.white.withValues(alpha: 0.08)
+          : Colors.black.withValues(alpha: 0.04);
       fgColor = theme.textPrimary;
       shadows = null;
     } else {
@@ -1288,7 +1736,8 @@ class _DesktopSidebarNavItemState extends State<_DesktopSidebarNavItem> {
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOutCubic,
-            padding: EdgeInsets.symmetric(horizontal: widget.isCompact ? 8 : 14, vertical: 8.5),
+            padding: EdgeInsets.symmetric(
+                horizontal: widget.isCompact ? 8 : 14, vertical: 8.5),
             decoration: BoxDecoration(
               color: bgColor,
               borderRadius: MellowRadii.borderPill,
@@ -1320,7 +1769,9 @@ class _DesktopSidebarNavItemState extends State<_DesktopSidebarNavItem> {
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 13,
-                            fontWeight: widget.isSelected ? FontWeight.w600 : FontWeight.w500,
+                            fontWeight: widget.isSelected
+                                ? FontWeight.w600
+                                : FontWeight.w500,
                             color: fgColor,
                             letterSpacing: -0.2,
                           ),
@@ -1334,4 +1785,3 @@ class _DesktopSidebarNavItemState extends State<_DesktopSidebarNavItem> {
     );
   }
 }
-

@@ -6,10 +6,18 @@
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
 
-#include <memory>
-#include <string>
 #include <shellapi.h>
+#include <windows.media.h>
+#include <wrl/client.h>
 
+#include <cstdint>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <string>
+
+#include "floating_lyric_window.h"
+#include "mellow_win_audio_engine.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -27,6 +35,12 @@ class FlutterWindow : public Win32Window {
                          LPARAM const lparam) noexcept override;
 
  private:
+  struct SmtcUiEvent {
+    bool is_seek = false;
+    std::string button;
+    int64_t position_ms = 0;
+  };
+
   // The project to run.
   flutter::DartProject project_;
 
@@ -35,7 +49,26 @@ class FlutterWindow : public Win32Window {
 
   // Windows System Media Transport Controls (SMTC) & Hardware Media Key Channel
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> smtc_channel_;
+  Microsoft::WRL::ComPtr<ABI::Windows::Media::ISystemMediaTransportControls> smtc_;
+  Microsoft::WRL::ComPtr<ABI::Windows::Media::ISystemMediaTransportControls2> smtc2_;
+  EventRegistrationToken smtc_button_token_ = {};
+  EventRegistrationToken smtc_seek_token_ = {};
+  bool smtc_button_subscribed_ = false;
+  bool smtc_seek_subscribed_ = false;
+  std::mutex smtc_event_mutex_;
+  std::deque<SmtcUiEvent> smtc_event_queue_;
+
   void SetupSmtcChannel();
+  void InitWinRtSmtc();
+  void ShutdownWinRtSmtc();
+  void UpdateWinRtSmtcMetadata(const std::string& title,
+                               const std::string& artist,
+                               const std::string& album,
+                               const std::string& cover_url);
+  void UpdateWinRtSmtcPlaybackState(bool is_playing);
+  void UpdateWinRtSmtcTimeline(int64_t position_ms, int64_t duration_ms);
+  void ClearWinRtSmtc();
+  void DispatchPendingSmtcEvents();
   void HandleAppCommand(short app_command);
 
   // Windows System Tray (Shell_NotifyIcon) & Background Close Control
@@ -49,15 +82,27 @@ class FlutterWindow : public Win32Window {
   void UpdateTrayTooltip(const std::wstring& tooltip);
   void ShowTrayContextMenu();
 
-  // Windows Floating Lyric & Window TopMost Channel
-  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> floating_lyric_channel_;
+  // Windows Independent Transparent Floating Lyric Window & TopMost Channel
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      floating_lyric_channel_;
+  std::unique_ptr<FloatingLyricWindow> floating_lyric_window_;
   bool is_always_on_top_ = false;
   bool is_click_through_ = false;
   void SetupFloatingLyricChannel();
 
-  // Windows Modern Framing & Theme Channel
+  // Windows Native Audio Engine (Media Foundation + XAudio2 DSP)
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      win_audio_channel_;
+  std::unique_ptr<MellowWinAudioEngine> win_audio_engine_;
+  void SetupWinAudioChannel();
+  void DispatchPendingWinAudioEvents();
+
+  // Windows Framing, Theme & App Installer Channels
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      app_installer_channel_;
   void SetupWindowChannel();
+  void SetupAppInstallerChannel();
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_
