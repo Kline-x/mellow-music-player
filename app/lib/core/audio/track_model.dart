@@ -18,10 +18,31 @@ class LyricLine {
     r'\[offset:\s*([+-]?\d+)\]',
     caseSensitive: false,
   );
-  // 支持 [mm:ss], [mm:ss.xx], [mm:ss:xxx], 以及 [hh:mm:ss], [hh:mm:ss.xxx]
+  // 支持 [mm:ss]、[mm:ss.xx]、[mm:ss.xxx]、[mm:ss:xx]、[mm:ss:xxx]、[hh:mm:ss] 与 [hh:mm:ss.xxx]
   static final RegExp _timeTagPattern = RegExp(
-    r'\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]',
+    r'\[(\d{1,3}):(\d{1,2})(?::(\d{1,3}))?(?:\.(\d{1,3}))?\]',
   );
+
+  /// 将 1~3 位小数字符串归一化为毫秒（"8" -> 800ms, "80" -> 800ms, "123" -> 123ms）
+  static int _normalizeMillis(String raw) {
+    if (raw.isEmpty) return 0;
+    return int.tryParse(raw.padRight(3, '0').substring(0, 3)) ?? 0;
+  }
+
+  /// 判断整份 LRC 是否采用冒号分隔百分秒/毫秒（如 [00:20:80] 与 [01:15:30] 混用）
+  static bool _detectColonMillisStyle(String lrcContent) {
+    for (final m in _timeTagPattern.allMatches(lrcContent)) {
+      final third = m.group(3);
+      final fourth = m.group(4);
+      if (third != null && fourth == null) {
+        final v3 = int.tryParse(third) ?? 0;
+        if (third.length == 3 || v3 >= 60) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
 
   /// 提取 LRC 文本中的 [offset:±ms] 整体偏移量（正值表示歌词整体提前出现）
   static Duration extractLrcOffset(String lrcContent) {
@@ -31,8 +52,12 @@ class LyricLine {
     return Duration(milliseconds: ms);
   }
 
-  /// 解析宽容模式 LRC 歌词行，支持 [hh:mm:ss]、单双位分钟、点号/冒号毫秒、单行多时间戳展开及偏移补偿
-  static List<LyricLine> parseMultiple(String line, {Duration offset = Duration.zero}) {
+  /// 解析宽容模式 LRC 歌词行，支持 [hh:mm:ss.xx]、[mm:ss:xx]、单双位分钟、单行多时间戳展开及偏移补偿
+  static List<LyricLine> parseMultiple(
+    String line, {
+    Duration offset = Duration.zero,
+    bool preferColonMillis = false,
+  }) {
     final trimmed = line.trim();
     if (trimmed.isEmpty) return const [];
 
@@ -51,14 +76,49 @@ class LyricLine {
 
     final result = <LyricLine>[];
     for (final m in matches) {
-      final hasHours = m.group(1) != null;
-      final hours = hasHours ? (int.tryParse(m.group(1)!) ?? 0) : 0;
-      final min = int.tryParse(m.group(2) ?? '0') ?? 0;
-      final sec = int.tryParse(m.group(3) ?? '0') ?? 0;
-      final milliRaw = m.group(4) ?? '0';
-      // 归一化毫秒：如果是 2 位数 "45" -> 450ms，如果是 3 位数 "456" -> 456ms
-      final milli = int.tryParse(milliRaw.padRight(3, '0').substring(0, 3)) ?? 0;
-      final rawTime = Duration(hours: hours, minutes: min, seconds: sec, milliseconds: milli);
+      final g1 = m.group(1) ?? '0';
+      final g2 = m.group(2) ?? '0';
+      final g3 = m.group(3);
+      final g4 = m.group(4);
+
+      final v1 = int.tryParse(g1) ?? 0;
+      final v2 = int.tryParse(g2) ?? 0;
+
+      late final Duration rawTime;
+      if (g3 != null && g4 != null) {
+        // 明确四段格式：[hh:mm:ss.xx] 或 [hh:mm:ss.xxx]
+        final v3 = int.tryParse(g3) ?? 0;
+        rawTime = Duration(
+          hours: v1,
+          minutes: v2,
+          seconds: v3,
+          milliseconds: _normalizeMillis(g4),
+        );
+      } else if (g3 != null) {
+        // 三段纯冒号格式 [a:b:c]：区分 [mm:ss:cc/ms] 与 [hh:mm:ss]
+        final v3 = int.tryParse(g3) ?? 0;
+        final isColonMillis = preferColonMillis ||
+            g3.length == 3 ||
+            v3 >= 60 ||
+            v1 == 0;
+        if (isColonMillis) {
+          rawTime = Duration(
+            minutes: v1,
+            seconds: v2,
+            milliseconds: _normalizeMillis(g3),
+          );
+        } else {
+          rawTime = Duration(hours: v1, minutes: v2, seconds: v3);
+        }
+      } else {
+        // 标准二段格式：[mm:ss] 或 [mm:ss.xx] / [mm:ss.xxx]
+        rawTime = Duration(
+          minutes: v1,
+          seconds: v2,
+          milliseconds: g4 != null ? _normalizeMillis(g4) : 0,
+        );
+      }
+
       // LRC 规范：正 offset 使歌词提前显示（等价于时间戳减去 offset，最低钳制为 0）
       final adjusted = rawTime - offset;
       result.add(LyricLine(
@@ -70,19 +130,32 @@ class LyricLine {
   }
 
   /// 单行解析向后兼容接口
-  static LyricLine? parse(String line, {Duration offset = Duration.zero}) {
-    final list = parseMultiple(line, offset: offset);
+  static LyricLine? parse(
+    String line, {
+    Duration offset = Duration.zero,
+    bool preferColonMillis = false,
+  }) {
+    final list = parseMultiple(
+      line,
+      offset: offset,
+      preferColonMillis: preferColonMillis,
+    );
     return list.isNotEmpty ? list.first : null;
   }
 
-  /// 批量解析完整 LRC 歌词文本 (支持 [offset:] 偏移补偿、[hh:mm:ss] 与排序容错)
+  /// 批量解析完整 LRC 歌词文本 (支持 [offset:] 偏移补偿、[hh:mm:ss.xx]、[mm:ss:xx] 与排序容错)
   static List<LyricLine> parseLrc(String lrcContent) {
     if (lrcContent.trim().isEmpty) return const [];
     final offset = extractLrcOffset(lrcContent);
+    final preferColonMillis = _detectColonMillisStyle(lrcContent);
     final lines = lrcContent.split(RegExp(r'\r?\n'));
     final result = <LyricLine>[];
     for (final line in lines) {
-      final parsedList = parseMultiple(line, offset: offset);
+      final parsedList = parseMultiple(
+        line,
+        offset: offset,
+        preferColonMillis: preferColonMillis,
+      );
       for (final p in parsedList) {
         if (p.text.isNotEmpty) {
           result.add(p);
