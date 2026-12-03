@@ -1,10 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- 允许酷我、酷狗及内网 HTTP 明文音频流传输 -->
-    <base-config cleartextTrafficPermitted="true" />
+    <!-- 默认禁用全局明文 HTTP 流量，仅对受信音频 CDN 域名与本地环回地址放行 -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">mobilecdnbj.kugou.com</domain>
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
         <domain includeSubdomains="true">kuwo.cn</domain>
+        <domain includeSubdomains="true">kugou.com</domain>
+        <domain includeSubdomains="true">126.net</domain>
+        <domain includeSubdomains="true">music.163.com</domain>
+        <domain includeSubdomains="true">qqmusic.qq.com</domain>
+        <domain includeSubdomains="true">gtimg.cn</domain>
         <domain includeSubdomains="true">nxinxz.com</domain>
     </domain-config>
 </network-security-config>
