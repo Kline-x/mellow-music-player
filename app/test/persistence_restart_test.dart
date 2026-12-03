@@ -222,5 +222,18 @@ void main() {
       expect(StorageService.instance.getEqualizerBassBoost(), 0.75);
       expect(StorageService.instance.getEqualizerSpatializer(), 0.6);
     });
+
+    testWidgets('testWidgets FakeAsync 环境下未传 overridePath 自动安全回退且不发生 I/O 死锁',
+        (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      await StorageService.instance.init();
+      expect(StorageService.instance.isShardedFileBackendActive, isFalse);
+
+      await StorageService.instance.saveBlockedTrackIds({'fm-fakeasync-1'});
+      expect(
+        StorageService.instance.getBlockedTrackIds(),
+        contains('fm-fakeasync-1'),
+      );
+    });
   });
 }
