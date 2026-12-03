@@ -80,8 +80,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 200));
 
-      // 验证存在每日推荐专区与播放全部按钮
-      expect(find.text('每日推荐 · Daily Recommend'), findsOneWidget);
+      // 验证存在每日推荐专区与播放全部按钮（纯净中文标题）
+      expect(find.text('每日推荐 · Daily Recommend'), findsNothing);
+      expect(find.text('每日推荐'), findsOneWidget);
+      expect(find.text('今日专属推荐'), findsOneWidget);
       final playAllBtn = find.text('播放全部').first;
       expect(playAllBtn, findsOneWidget);
 

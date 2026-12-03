@@ -21,6 +21,8 @@ void main() {
     late EqualizerManager equalizerManager;
 
     setUp(() {
+      MellowDynamicIslandController.enabledNotifier.value = true;
+      MellowDynamicIslandController.resetExpandedQuietly();
       themeProvider = ThemeProvider();
       audioService = AudioPlayerService();
       audioService.pause();
@@ -66,10 +68,23 @@ void main() {
       final currentTrackTitle = audioService.currentTrack!.title;
       expect(find.text(currentTrackTitle), findsWidgets);
 
-      // 3. 点击灵动岛，呼出全屏播放器底部抽屉
+      // 3. 点击灵动岛，先原地二段式弹性膨胀展开原子播控卡
       await tester.tap(find.byKey(const Key('dynamic_island_capsule')));
       await tester.pump();
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.pump(const Duration(milliseconds: 400));
+
+      // 验证展开态原子控制卡完整出现（含播停、切歌、歌词/专辑展示、进黑胶页入口），此时尚未弹出底部全屏抽屉
+      expect(find.byKey(const Key('dynamic_island_expanded_card')), findsOneWidget);
+      expect(find.byKey(const Key('dynamic_island_play_button')), findsOneWidget);
+      expect(find.byKey(const Key('dynamic_island_prev_button')), findsOneWidget);
+      expect(find.byKey(const Key('dynamic_island_next_button')), findsOneWidget);
+      expect(find.byKey(const Key('dynamic_island_fullscreen_button')), findsOneWidget);
+      expect(find.byType(MobilePlayerBottomSheet), findsNothing);
+
+      // 4. 点击黑胶全屏入口按钮，打开 MobilePlayerBottomSheet
+      await tester.tap(find.byKey(const Key('dynamic_island_fullscreen_button')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
 
       // 验证底部全屏播放抽屉弹出
       expect(find.byType(MobilePlayerBottomSheet), findsOneWidget);
@@ -103,9 +118,10 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
       expect(themeProvider.isDarkMode, isFalse);
 
-      // 3. 验证全幅药丸搜索框与麦克风语音图标
+      // 3. 验证全幅药丸搜索框并确认已净化移除装饰性假麦克风图标
       expect(find.text('搜索歌曲、歌手、专辑、播客...'), findsOneWidget);
-      expect(find.byIcon(Icons.mic_none_rounded), findsOneWidget);
+      expect(find.byIcon(Icons.mic_none_rounded), findsNothing);
+      expect(find.byIcon(Icons.arrow_forward_ios_rounded), findsOneWidget);
 
       // 4. 点击搜索框进入全屏搜索页面 MobileSearchPage
       await tester.tap(find.text('搜索歌曲、歌手、专辑、播客...'));
@@ -150,7 +166,7 @@ void main() {
       expect(find.text('发现音乐'), findsOneWidget);
     });
 
-    testWidgets('MOB-04: “每日推荐 · Daily Recommend” 1 + 4 不对称网格矩阵与全量播放交互', (tester) async {
+    testWidgets('MOB-04: “今日专属推荐 / 每日推荐” 1 + 4 不对称网格矩阵与全量播放交互', (tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -158,8 +174,10 @@ void main() {
       await tester.pumpWidget(buildMobileApp());
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 1. 验证标题栏与一键播放全部按钮
-      expect(find.text('每日推荐 · Daily Recommend'), findsOneWidget);
+      // 1. 验证标题栏已纯净中文化（不再含 ' · Daily Recommend'）与一键播放全部按钮
+      expect(find.text('每日推荐 · Daily Recommend'), findsNothing);
+      expect(find.text('每日推荐'), findsOneWidget);
+      expect(find.text('今日专属推荐'), findsOneWidget);
       expect(find.text('播放全部'), findsWidgets);
 
       // 2. 点击「播放全部」
