@@ -1,4 +1,5 @@
 import '../audio/track_model.dart';
+import 'netease_music_service.dart';
 
 /// 探索曲库多样性去重与丰富度过滤引擎 (ExploreDeduplicator)
 ///
@@ -102,10 +103,13 @@ class ExploreDeduplicator {
         continue;
       }
 
-      // 2. 封面 URL 严格去重 (忽略空封面或无效封面)
+      // 2. 封面 URL 严格去重 (忽略空封面、无效封面及共享的 fallbackCovers 兜底池封面，避免误杀不同歌曲)
       final cover = track.coverUrl.trim();
-      final hasCover = cover.isNotEmpty && cover.startsWith('http');
-      if (hasCover && seenCovers.contains(cover)) {
+      final isSharedFallbackCover = NeteaseMusicService.fallbackCovers.any(
+        (fc) => cover == fc || cover.startsWith('$fc?'),
+      );
+      final hasUniqueCover = cover.isNotEmpty && cover.startsWith('http') && !isSharedFallbackCover;
+      if (hasUniqueCover && seenCovers.contains(cover)) {
         continue;
       }
 
@@ -126,7 +130,7 @@ class ExploreDeduplicator {
 
       // 满足所有多样性要求，加入结果集
       if (trackId.isNotEmpty) seenIds.add(trackId);
-      if (hasCover) seenCovers.add(cover);
+      if (hasUniqueCover) seenCovers.add(cover);
       if (artist.isNotEmpty) {
         artistCounts[artist] = (artistCounts[artist] ?? 0) + 1;
       }

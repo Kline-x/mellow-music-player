@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show InternetAddress, InternetAddressType;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'lx_source_model.dart';
@@ -22,11 +23,7 @@ class LxRequestContext {
 /// 落雪脚本解析与运行时引擎 (LX Script Engine & Custom API Runner)
 ///
 /// 遵循落雪音乐 (LX-Music) 自定义音源规范 (User Script Specification) 与
-/// AlgerMusicPlayer (AlgerMusic) 自定义 API JSON 配置规范。
-///
-/// 支持两类音源：
-/// 1. 标准落雪自定义 JavaScript 音源脚本（基于 globalThis.lx 通信协议规范）；
-/// 2. AlgerMusicPlayer 风格的声明式 JSON API 配置文件（声明 apiUrl, params, responseUrlPath）。
+/// AlgerMusicPlayer 风格的声明式 JSON API 配置规范。
 class LxScriptRunner {
   final http.Client _client;
 
@@ -35,6 +32,115 @@ class LxScriptRunner {
   /// 释放网络资源
   void dispose() {
     _client.close();
+  }
+
+  // ===========================================================================
+  // 0. SSRF 内网私网安全校验防线 (127/8, 10/8, 172.16/12, 192.168/16, ::1, localhost)
+  // ===========================================================================
+
+  /// 判断 IPv4 四字节地址是否属于受保护的内网/环回/保留网段
+  static bool _isPrivateIpv4Bytes(List<int> octets) {
+    if (octets.length != 4) return false;
+    final a = octets[0];
+    final b = octets[1];
+    if (a == 127) return true; // 127.0.0.0/8 环回
+    if (a == 10) return true; // 10.0.0.0/8 私网
+    if (a == 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 私网
+    if (a == 192 && b == 168) return true; // 192.168.0.0/16 私网
+    if (a == 0) return true; // 0.0.0.0/8 本网段
+    if (a == 169 && b == 254) return true; // 169.254.0.0/16 链路本地/云元数据
+    if (a == 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+    return false;
+  }
+
+  /// 检测 URI 是否指向内网/环回/受限私有主机（防 SSRF）
+  static bool isForbiddenPrivateHost(Uri uri) {
+    if (!uri.isScheme('http') && !uri.isScheme('https')) return true;
+    var host = uri.host.trim().toLowerCase();
+    if (host.isEmpty) return true;
+
+    // 剥离 IPv6 方括号
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.substring(1, host.length - 1);
+    }
+    // 剥离 IPv6 Zone ID (如 fe80::1%eth0)
+    final zoneIdx = host.indexOf('%');
+    if (zoneIdx != -1) {
+      host = host.substring(0, zoneIdx);
+    }
+
+    if (host == 'localhost' ||
+        host == 'localhost.localdomain' ||
+        host.endsWith('.localhost') ||
+        host.endsWith('.local') ||
+        host.endsWith('.internal') ||
+        host == '::1' ||
+        host == '::' ||
+        host == '0:0:0:0:0:0:0:1' ||
+        host == 'ip6-localhost' ||
+        host == 'ip6-loopback') {
+      return true;
+    }
+
+    // 显式点分十进制 IPv4 判断（兼容 Web 环境无 dart:io InternetAddress 解析的场景）
+    final v4Match = RegExp(r'^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$').firstMatch(host);
+    if (v4Match != null) {
+      final octets = [
+        int.tryParse(v4Match.group(1)!) ?? -1,
+        int.tryParse(v4Match.group(2)!) ?? -1,
+        int.tryParse(v4Match.group(3)!) ?? -1,
+        int.tryParse(v4Match.group(4)!) ?? -1,
+      ];
+      if (octets.any((o) => o < 0 || o > 255)) return true;
+      return _isPrivateIpv4Bytes(octets);
+    }
+
+    // 利用 InternetAddress 解析全格式 IPv6（含 ::ffff:127.0.0.1 等 IPv4-mapped IPv6 绕过）
+    if (!kIsWeb) {
+      final addr = InternetAddress.tryParse(host);
+      if (addr != null) {
+        if (addr.isLoopback || addr.isLinkLocal || addr.isMulticast) return true;
+        final raw = addr.rawAddress;
+        if (addr.type == InternetAddressType.IPv4 && raw.length == 4) {
+          return _isPrivateIpv4Bytes(raw);
+        }
+        if (addr.type == InternetAddressType.IPv6 && raw.length == 16) {
+          // ::1
+          final isV6Loopback = raw.take(15).every((b) => b == 0) && raw[15] == 1;
+          final isV6Unspecified = raw.every((b) => b == 0);
+          if (isV6Loopback || isV6Unspecified) return true;
+          // fc00::/7 唯一本地私网 (fc00..fdff)
+          if ((raw[0] & 0xFE) == 0xFC) return true;
+          // fe80::/10 链路本地
+          if (raw[0] == 0xFE && (raw[1] & 0xC0) == 0x80) return true;
+          // IPv4-mapped IPv6 (::ffff:a.b.c.d)
+          final isV4Mapped = raw.take(10).every((b) => b == 0) && raw[10] == 0xFF && raw[11] == 0xFF;
+          if (isV4Mapped) {
+            return _isPrivateIpv4Bytes(raw.sublist(12, 16));
+          }
+        }
+      }
+    }
+
+    return false;
+  }
+
+  /// 校验外链 URL 是否安全合规，若命中 SSRF 私网/非法协议则抛出 LxSourceException
+  static Uri validateExternalUrl(String rawUrl) {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
+      throw const LxSourceException(
+        '非法的网络地址：仅支持 HTTP/HTTPS 协议',
+        type: LxSourceErrorType.scriptError,
+      );
+    }
+    if (isForbiddenPrivateHost(uri)) {
+      throw LxSourceException(
+        '安全策略拦截：禁止访问本地回环或内网私网地址 (${uri.host})',
+        type: LxSourceErrorType.scriptError,
+      );
+    }
+    return uri;
   }
 
   // ===========================================================================
@@ -63,6 +169,9 @@ class LxScriptRunner {
   }) async {
     final apiUrl = config['apiUrl']?.toString() ?? '';
     if (apiUrl.isEmpty) return null;
+
+    // SSRF 防线：在发起外部请求前严格校验 apiUrl 非本地回环/内网私网地址
+    final baseUri = validateExternalUrl(apiUrl);
 
     final method = (config['method']?.toString() ?? 'GET').toUpperCase();
     final qualityMapping = config['qualityMapping'] as Map<String, dynamic>?;
@@ -96,15 +205,15 @@ class LxScriptRunner {
       final isJsonBody = headers['Content-Type']?.contains('application/json') ?? true;
       response = await _client
           .post(
-            Uri.parse(apiUrl),
+            baseUri,
             headers: headers,
             body: isJsonBody ? jsonEncode(resolvedParams) : resolvedParams,
           )
           .timeout(timeoutDuration);
     } else {
-      final uri = Uri.parse(apiUrl).replace(
+      final uri = baseUri.replace(
         queryParameters: {
-          ...Uri.parse(apiUrl).queryParameters,
+          ...baseUri.queryParameters,
           ...resolvedParams,
         },
       );
@@ -165,7 +274,7 @@ class LxScriptRunner {
     // 1. 尝试匹配显式声明的 baseUrl / API_URL / host / server 常量
     final urlRegexes = [
       RegExp(r'''(?:const|let|var)\s+(?:API_URL|baseUrl|HOST|SERVER_URL|API_HOST|url)\s*=\s*['"](https?://[^'"]+)['"]''', caseSensitive: false),
-      RegExp(r'''['"](https?://[a-zA-Z0-9\.\-_:\/]+(?:/url|/api/|/link)[^'"]*)['"]''', caseSensitive: false),
+      RegExp(r'''['"](https?://[a-zA-Z0-9\.\-_:\[\]\/]+(?:/url|/api/|/link)[^'"]*)['"]''', caseSensitive: false),
       RegExp(r'''lx\.request\s*\(\s*[`'"](https?://[^`'"]+)[`'"]''', caseSensitive: false),
     ];
 
@@ -179,14 +288,20 @@ class LxScriptRunner {
     }
 
     if (foundUrl == null) {
-      // 备选方案：查找任何公网 http 路径
-      final generalHttp = RegExp(r'''['"](https?://[a-zA-Z0-9\.\-_:]+)(?:/|['"])''').firstMatch(scriptContent);
+      // 备选方案：查找任何公网 http 路径（兼容 IPv6 方括号形式以便 SSRF 检测准确拦截）
+      final generalHttp = RegExp(r'''['"](https?://[a-zA-Z0-9\.\-_:\[\]]+)(?:/|['"])''').firstMatch(scriptContent);
       if (generalHttp != null) {
         foundUrl = generalHttp.group(1);
       }
     }
 
     if (foundUrl == null) return null;
+
+    // SSRF 防线：若提取的端点指向本机/内网私网地址，坚决拦截返回 null
+    final parsedEndpointUri = Uri.tryParse(foundUrl.trim());
+    if (parsedEndpointUri == null || isForbiddenPrivateHost(parsedEndpointUri)) {
+      return null;
+    }
 
     // 2. 检查支持的音质声明
     final supportedQualities = <AudioQuality>[];
@@ -238,6 +353,9 @@ class LxScriptRunner {
     String? title,
     String? artist,
   }) async {
+    // SSRF 防线：校验端点域名非内网私网地址
+    validateExternalUrl(endpoint.baseUrl);
+
     final cleanMid = songMid.isNotEmpty ? songMid : songId;
     final qualitiesToTry = [quality, ...quality.fallbackChain];
 

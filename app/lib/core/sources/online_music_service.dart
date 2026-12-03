@@ -1,13 +1,51 @@
+import 'dart:collection';
 import 'dart:convert';
+import 'package:dio/dio.dart';
 import 'package:http/http.dart' as http;
 import '../audio/track_model.dart';
 import 'itunes_music_service.dart';
 import 'netease_music_service.dart';
+import 'lx_official_driver.dart';
 import 'lx_script_sandbox.dart';
 import 'lx_source_model.dart';
 
 export 'netease_music_service.dart' show NeteaseMusicService, NeteaseQuality, NeteaseStreamResult;
 export 'itunes_music_service.dart' show ItunesMusicService;
+
+/// 带 15 分钟 TTL 与 200 容量上限的 LRU 音频直链缓存
+class _TimedUrlCache {
+  final int maxEntries;
+  final Duration ttl;
+  final LinkedHashMap<String, ({String url, DateTime expiresAt})> _entries = LinkedHashMap();
+
+  _TimedUrlCache({
+    this.maxEntries = 200,
+    this.ttl = const Duration(minutes: 15),
+  });
+
+  String? get(String key) {
+    final entry = _entries[key];
+    if (entry == null) return null;
+    if (DateTime.now().isAfter(entry.expiresAt)) {
+      _entries.remove(key);
+      return null;
+    }
+    _entries.remove(key);
+    _entries[key] = entry;
+    return entry.url;
+  }
+
+  void put(String key, String url) {
+    if (url.isEmpty || OnlineMusicService.isPoisonedAudioUrl(url)) return;
+    _entries.remove(key);
+    if (_entries.length >= maxEntries) {
+      _entries.remove(_entries.keys.first);
+    }
+    _entries[key] = (url: url, expiresAt: DateTime.now().add(ttl));
+  }
+
+  void clear() => _entries.clear();
+}
 
 /// 导入与自建歌单模型
 class ImportedPlaylist {
@@ -58,10 +96,70 @@ class ImportedPlaylist {
   }
 }
 
-/// 在线音乐与公开歌单服务引擎 (多源真实高保真音频引擎：酷我高保真 + 网易云真实流 + iTunes 官方试听)
+/// 在线音乐与公开歌单服务引擎 (多源真实高保真音频引擎：网易云真实流 + 酷我高保真 + iTunes 官方试听)
 class OnlineMusicService {
   static const Duration _timeout = Duration(seconds: 6);
-  static final Map<String, String> _urlCache = {};
+  static const String _desktopUa =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36';
+
+  static final Dio _dio = Dio(
+    BaseOptions(
+      connectTimeout: _timeout,
+      receiveTimeout: const Duration(seconds: 8),
+      headers: const {'User-Agent': _desktopUa},
+    ),
+  );
+
+  static final _TimedUrlCache _urlCache = _TimedUrlCache(
+    maxEntries: 200,
+    ttl: const Duration(minutes: 15),
+  );
+
+  /// 清空直链缓存（测试隔离或用户切源时调用）
+  static void clearUrlCache() => _urlCache.clear();
+
+  /// 判断链接是否属于失效/污染/占位黑名单直链
+  static bool isPoisonedAudioUrl(String url) {
+    final lower = url.toLowerCase();
+    return lower.contains('nxinxz.com') ||
+        lower.contains('soundhelix.com') ||
+        lower.contains('588957081') ||
+        lower.contains('/nf/') ||
+        lower.contains('/404') ||
+        lower.contains('stream.internal.testing') ||
+        lower.contains('stream.mellowmusic.io') ||
+        lower.contains('custom-cdn');
+  }
+
+  /// 判断链接是否为常见 302 代理直链入口
+  static bool _isProxyAudioEndpoint(String url) {
+    final lower = url.toLowerCase();
+    return lower.contains('/outer/url') ||
+        lower.contains('convert_url') ||
+        lower.contains('kw.php') ||
+        lower.contains('nxinxz.com') ||
+        lower.contains('/api/music/url');
+  }
+
+  /// TLS 验证通过的 HTTPS 升级主机白名单（拒绝盲目强升无证边缘 CDN）
+  static const List<String> _httpsWhitelistDomains = [
+    'music.126.net',
+    'music.163.com',
+    'y.gtimg.cn',
+    'qqmusic.qq.com',
+    'mzstatic.com',
+    'apple.com',
+  ];
+
+  static bool _matchesAllowedHttpsHost(String host) {
+    final lowerHost = host.toLowerCase();
+    for (final domain in _httpsWhitelistDomains) {
+      if (lowerHost == domain || lowerHost.endsWith('.$domain')) {
+        return true;
+      }
+    }
+    return false;
+  }
 
   /// 可注入的真实音源子服务实例（便于单元测试 Mock）
   static NeteaseMusicService neteaseService = NeteaseMusicService();
@@ -154,22 +252,32 @@ class OnlineMusicService {
     }
   }
 
-  static Future<List<Track>> _searchKuwoTracks(String cleanQuery, {required int limit, int page = 0}) async {
-    final kwUri = Uri.parse(
-      'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(cleanQuery)}&pn=$page&rn=$limit&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1',
+  static Future<List<Track>> _searchKuwoTracks(
+    String cleanQuery, {
+    required int limit,
+    int page = 0,
+    CancelToken? cancelToken,
+  }) async {
+    final kwUri =
+        'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(cleanQuery)}&pn=$page&rn=$limit&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1';
+    final kwResp = await _dio.get<List<int>>(
+      kwUri,
+      cancelToken: cancelToken,
+      options: Options(
+        responseType: ResponseType.bytes,
+        receiveTimeout: _timeout,
+      ),
     );
-    final kwResp = await http.get(kwUri, headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-    }).timeout(_timeout);
 
-    if (kwResp.statusCode != 200) return [];
+    if (kwResp.statusCode != 200 || kwResp.data == null) return [];
 
-    final data = jsonDecode(utf8.decode(kwResp.bodyBytes));
+    final data = jsonDecode(utf8.decode(kwResp.data!));
     final songs = data['abslist'] as List?;
     if (songs == null || songs.isEmpty) return [];
 
     final results = <Track>[];
     for (final item in songs) {
+      if (item is! Map) continue;
       final rawMid = (item['DC_TARGETID'] ?? item['MUSICRID'] ?? '').toString();
       final mid = rawMid.replaceAll('MUSIC_', '');
       if (mid.isEmpty) continue;
@@ -201,9 +309,7 @@ class OnlineMusicService {
         coverUrl = NeteaseMusicService.fallbackCoverFor(name, artist);
       }
 
-      final audioUrl = 'http://music.nxinxz.com/kw.php?id=$mid&level=standard&type=mp3';
-      _urlCache['$name::$artist'] = audioUrl;
-
+      // 不预塞未验证的失效代理死链，播放时再按精准 ID 惰性解析真实音频流
       results.add(Track(
         id: 'kw_$mid',
         title: name.isEmpty ? '未知曲目' : name,
@@ -212,11 +318,58 @@ class OnlineMusicService {
         coverUrl: coverUrl,
         duration: duration,
         source: 'kuwo-sq',
-        audioUrl: audioUrl,
+        audioUrl: null,
         lyrics: const [],
       ));
     }
     return results;
+  }
+
+  /// 跨源歌名与歌手匹配校验，避免搜偏串歌
+  static bool _isCandidateMatch({
+    required String targetTitle,
+    required String targetArtist,
+    required String candTitle,
+    required String candArtist,
+    Duration? targetDuration,
+    Duration? candDuration,
+  }) {
+    final normTargetTitle = _normalizeForMatch(cleanSongTitle(targetTitle));
+    final normCandTitle = _normalizeForMatch(cleanSongTitle(candTitle));
+    if (normTargetTitle.isEmpty || normCandTitle.isEmpty) return false;
+
+    final titleMatched = normCandTitle == normTargetTitle ||
+        normCandTitle.contains(normTargetTitle) ||
+        normTargetTitle.contains(normCandTitle);
+    if (!titleMatched) return false;
+
+    final normTargetArtist = _normalizeForMatch(targetArtist);
+    final normCandArtist = _normalizeForMatch(candArtist);
+    if (normTargetArtist.isNotEmpty && normCandArtist.isNotEmpty) {
+      final targetTokens = targetArtist
+          .split(RegExp(r'[/,&、·]'))
+          .map(_normalizeForMatch)
+          .where((s) => s.isNotEmpty)
+          .toList();
+      final candTokens = candArtist
+          .split(RegExp(r'[/,&、·]'))
+          .map(_normalizeForMatch)
+          .where((s) => s.isNotEmpty)
+          .toList();
+      final artistMatched = targetTokens.any((t) => normCandArtist.contains(t)) ||
+          candTokens.any((c) => normTargetArtist.contains(c));
+      if (!artistMatched) return false;
+    }
+
+    if (targetDuration != null &&
+        targetDuration > Duration.zero &&
+        candDuration != null &&
+        candDuration > Duration.zero) {
+      if ((targetDuration - candDuration).abs() > const Duration(seconds: 5)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /// 真实高保真音源智能解析与 Fallback 调度 (严格过滤失效提示音，精准匹配原声)
@@ -226,118 +379,128 @@ class OnlineMusicService {
     String? trackId,
     String? defaultUrl,
     bool forceRefresh = false,
+    CancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled ?? false) return null;
+
     final cleanTitle = title.trim();
     final cleanArtist = artist.trim();
-    final cacheKey = '$cleanTitle::$cleanArtist';
+    final idPart = (trackId ?? '').trim();
+    final cacheKey = idPart.isNotEmpty ? '$idPart::$cleanTitle::$cleanArtist' : '$cleanTitle::$cleanArtist';
 
-    if (!forceRefresh && _urlCache.containsKey(cacheKey)) {
-      final cached = _urlCache[cacheKey]!;
-      if (cached.isNotEmpty && !cached.contains('588957081') && !cached.contains('/nf/')) {
+    if (!forceRefresh) {
+      final cached = _urlCache.get(cacheKey);
+      if (cached != null && cached.isNotEmpty && !isPoisonedAudioUrl(cached)) {
         return cached;
       }
     }
 
-    // 若原有链接为有效外部独立链接且不是已知 404/302 的网易云 outer 或 soundhelix 或 nxinxz
+    // 若原有链接为有效外部独立链接且不是已知 404/失效代理，验证并展开重定向
     if (!forceRefresh &&
         defaultUrl != null &&
         defaultUrl.isNotEmpty &&
-        !defaultUrl.contains('soundhelix.com') &&
-        !defaultUrl.contains('nxinxz.com') &&
-        !defaultUrl.contains('588957081') &&
-        !defaultUrl.contains('/nf/') &&
+        !isPoisonedAudioUrl(defaultUrl) &&
         !defaultUrl.contains('music.163.com/song/media/outer/url')) {
-      final unwrapped = await unwrapRedirects(defaultUrl);
-      if (!unwrapped.contains('588957081') && !unwrapped.contains('/nf/')) {
+      final unwrapped = await unwrapRedirects(defaultUrl, cancelToken: cancelToken);
+      if (cancelToken?.isCancelled ?? false) return null;
+      if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) {
+        _urlCache.put(cacheKey, unwrapped);
         return unwrapped;
       }
     }
 
-    // 0. 若为网易云真实曲目 ID，优先尝试网易云原生高品质增强流（320k 物理高保真直链）
+    // 0. 若为网易云真实曲目 ID（严格白名单校验，绝不将 kw_/itunes_/artist- 当作网易云 ID），优先直连取流
     final neId = NeteaseMusicService.pureSongId(trackId ?? defaultUrl ?? '');
     if (neId != null) {
       try {
         final res = await neteaseService.resolveStreamUrl(neId, quality: NeteaseQuality.br320k);
-        if (res.isPlayable && res.url != null && res.url!.isNotEmpty) {
+        if (cancelToken?.isCancelled ?? false) return null;
+        if (res.isPlayable && res.url != null && res.url!.isNotEmpty && !isPoisonedAudioUrl(res.url!)) {
           final directUrl = upgradeToSecureUrl(res.url!);
-          _urlCache[cacheKey] = directUrl;
+          _urlCache.put(cacheKey, directUrl);
           return directUrl;
         }
       } catch (_) {}
     }
 
-    // 1. 优先尝试酷我高保真音轨库 (精准词优先，若未命中回退纯歌名，带 nxinxz 备选通道)
+    // 1. 若为酷我 ID 直接直链探测；否则通过歌名+歌手在酷我高保真库精准匹配
     final firstArtist = cleanArtist.split(RegExp(r'[/,&、·]')).first.trim();
     final candidateQueries = [
       '$cleanTitle $firstArtist'.trim(),
       cleanTitle,
     ];
-    final targetTitleNorm = _normalizeForMatch(cleanTitle);
-    final targetArtistNorm = _normalizeForMatch(cleanArtist);
+
+    Future<String?> fetchKuwoAntiUrl(String mid) async {
+      if (mid.isEmpty || (cancelToken?.isCancelled ?? false)) return null;
+      try {
+        final antiUri = 'http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=$mid&format=mp3&response=url';
+        final antiResp = await _dio.get<List<int>>(
+          antiUri,
+          cancelToken: cancelToken,
+          options: Options(
+            responseType: ResponseType.bytes,
+            receiveTimeout: const Duration(milliseconds: 2200),
+          ),
+        );
+        if (antiResp.statusCode == 200 && antiResp.data != null) {
+          final antiUrl = utf8.decode(antiResp.data!).trim();
+          if ((antiUrl.startsWith('http://') || antiUrl.startsWith('https://')) &&
+              !isPoisonedAudioUrl(antiUrl)) {
+            return upgradeToSecureUrl(antiUrl);
+          }
+        }
+      } catch (_) {}
+      return null;
+    }
 
     Future<String?> tryKuwoDirect() async {
-      for (final q in candidateQueries) {
-        if (q.isEmpty) continue;
-        try {
-          final uri = Uri.parse(
-            'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(q)}&pn=0&rn=5&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1',
-          );
-          final resp = await http.get(uri, headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          }).timeout(const Duration(milliseconds: 2000));
+      if (cancelToken?.isCancelled ?? false) return null;
+      if (trackId != null && trackId.startsWith('kw_')) {
+        final directMid = trackId.substring(3).trim();
+        final kwDirect = await fetchKuwoAntiUrl(directMid);
+        if (kwDirect != null && kwDirect.isNotEmpty) return kwDirect;
+      }
 
-          if (resp.statusCode == 200) {
-            final data = jsonDecode(utf8.decode(resp.bodyBytes));
+      for (final q in candidateQueries) {
+        if (q.isEmpty || (cancelToken?.isCancelled ?? false)) continue;
+        try {
+          final uri =
+              'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(q)}&pn=0&rn=5&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1';
+          final resp = await _dio.get<List<int>>(
+            uri,
+            cancelToken: cancelToken,
+            options: Options(
+              responseType: ResponseType.bytes,
+              receiveTimeout: const Duration(milliseconds: 2200),
+            ),
+          );
+
+          if (resp.statusCode == 200 && resp.data != null) {
+            final data = jsonDecode(utf8.decode(resp.data!));
             final songs = data['abslist'] as List?;
             if (songs != null && songs.isNotEmpty) {
               Map<String, dynamic>? bestSong;
               for (final item in songs) {
                 if (item is! Map) continue;
-                final sName = _normalizeForMatch(item['SONGNAME']?.toString() ?? '');
-                final sArtist = _normalizeForMatch(item['ARTIST']?.toString() ?? '');
-                if (sName == targetTitleNorm && (sArtist.contains(targetArtistNorm) || targetArtistNorm.contains(sArtist))) {
+                final sName = item['SONGNAME']?.toString() ?? '';
+                final sArtist = item['ARTIST']?.toString() ?? '';
+                if (_isCandidateMatch(
+                  targetTitle: cleanTitle,
+                  targetArtist: cleanArtist,
+                  candTitle: sName,
+                  candArtist: sArtist,
+                )) {
                   bestSong = item.cast<String, dynamic>();
                   break;
                 }
-                if (sName.contains(targetTitleNorm) && (sArtist.contains(targetArtistNorm) || targetArtistNorm.contains(sArtist))) {
-                  bestSong ??= item.cast<String, dynamic>();
-                }
               }
-              bestSong ??= (songs.first is Map) ? (songs.first as Map).cast<String, dynamic>() : null;
 
               if (bestSong != null) {
                 final rawMid = (bestSong['DC_TARGETID'] ?? bestSong['MUSICRID'] ?? '').toString();
                 final mid = rawMid.replaceAll('MUSIC_', '');
-                if (mid.isNotEmpty) {
-                  // 1.1 anti.s 官方直链
-                  try {
-                    final antiUri = Uri.parse(
-                      'http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=$mid&format=mp3&response=url',
-                    );
-                    final antiResp = await http.get(antiUri, headers: {
-                      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                    }).timeout(const Duration(milliseconds: 2000));
-                    if (antiResp.statusCode == 200) {
-                      final antiUrl = antiResp.body.trim();
-                      if ((antiUrl.startsWith('http://') || antiUrl.startsWith('https://')) &&
-                          !antiUrl.contains('588957081') &&
-                          !antiUrl.contains('/nf/')) {
-                        return upgradeToSecureUrl(antiUrl);
-                      }
-                    }
-                  } catch (_) {}
-
-                  // 1.2 nxinxz 备用物理直链
-                  try {
-                    final streamUrl = 'http://music.nxinxz.com/kw.php?id=$mid&level=standard&type=mp3';
-                    final unwrapped = await unwrapRedirects(streamUrl);
-                    if (unwrapped.isNotEmpty &&
-                        !unwrapped.contains('nxinxz.com') &&
-                        !unwrapped.contains('588957081') &&
-                        !unwrapped.contains('/nf/')) {
-                      return upgradeToSecureUrl(unwrapped);
-                    }
-                  } catch (_) {}
+                final antiUrl = await fetchKuwoAntiUrl(mid);
+                if (antiUrl != null && antiUrl.isNotEmpty) {
+                  return antiUrl;
                 }
               }
             }
@@ -347,18 +510,29 @@ class OnlineMusicService {
       return null;
     }
 
-    // 2. 真实网易云原生转搜 Fallback (取最契合首项，超时 1500ms)
+    // 2. 真实网易云原生转搜 Fallback (带标题+歌手精准校验)
     Future<String?> tryNeteaseFallback() async {
+      if (cancelToken?.isCancelled ?? false) return null;
       try {
         final neQuery = candidateQueries.first;
-        final neTracks = await neteaseService.search(neQuery, limit: 2).timeout(const Duration(milliseconds: 1500));
+        if (neQuery.isEmpty) return null;
+        final neTracks = await neteaseService.search(neQuery, limit: 3).timeout(const Duration(milliseconds: 2000));
         for (final nt in neTracks) {
+          if (cancelToken?.isCancelled ?? false) return null;
+          if (!_isCandidateMatch(
+            targetTitle: cleanTitle,
+            targetArtist: cleanArtist,
+            candTitle: nt.title,
+            candArtist: nt.artist,
+          )) {
+            continue;
+          }
           final pureId = NeteaseMusicService.pureSongId(nt.id);
           if (pureId != null) {
             final res = await neteaseService
                 .resolveStreamUrl(pureId, quality: NeteaseQuality.br320k)
-                .timeout(const Duration(milliseconds: 1500));
-            if (res.isPlayable && res.url != null && res.url!.isNotEmpty) {
+                .timeout(const Duration(milliseconds: 2000));
+            if (res.isPlayable && res.url != null && res.url!.isNotEmpty && !isPoisonedAudioUrl(res.url!)) {
               return upgradeToSecureUrl(res.url!);
             }
           }
@@ -367,9 +541,15 @@ class OnlineMusicService {
       return null;
     }
 
-    // 3. 落雪社区核心驱动快速取流
+    // 3. 落雪社区自定义外部脚本驱动快速取流（若存在有效非自环驱动）
     Future<String?> tryLxDriverFallback() async {
+      if (cancelToken?.isCancelled ?? false) return null;
       try {
+        final engine = LxSourceEngine.instance;
+        final activeDriver = engine.activeDriver;
+        // 避免与当前正在执行的 LxOfficialSourceDriver 重复跑同一套酷我/网易云
+        if (activeDriver is LxOfficialSourceDriver) return null;
+
         String primaryPlatform = 'wy';
         String primaryMid = '';
         if (trackId != null && trackId.startsWith('netease_')) {
@@ -380,7 +560,6 @@ class OnlineMusicService {
           primaryMid = trackId.replaceAll('kw_', '');
         }
 
-        final activeDriver = LxSourceEngine.instance.activeDriver;
         final mid = primaryMid.isNotEmpty ? primaryMid : '${cleanTitle.hashCode}';
         final lxSong = LxSongInfo(
           id: trackId ?? '${primaryPlatform}_${cleanTitle.hashCode}',
@@ -392,12 +571,14 @@ class OnlineMusicService {
           duration: Duration.zero,
         );
         final lxUrl = await activeDriver
-            .getMusicUrl(lxSong, LxSourceEngine.instance.preferredQuality)
-            .timeout(const Duration(milliseconds: 1600), onTimeout: () => null);
+            .getMusicUrl(lxSong, engine.preferredQuality)
+            .timeout(const Duration(milliseconds: 1800), onTimeout: () => null);
 
-        if (lxUrl != null && lxUrl.isNotEmpty && lxUrl.startsWith('http')) {
-          final directUrl = await unwrapRedirects(lxUrl).timeout(const Duration(milliseconds: 1200), onTimeout: () => lxUrl);
-          if (directUrl.isNotEmpty && !directUrl.contains('588957081') && !directUrl.contains('/nf/')) {
+        if (cancelToken?.isCancelled ?? false) return null;
+        if (lxUrl != null && lxUrl.isNotEmpty && lxUrl.startsWith('http') && !isPoisonedAudioUrl(lxUrl)) {
+          final directUrl = await unwrapRedirects(lxUrl, cancelToken: cancelToken)
+              .timeout(const Duration(milliseconds: 1500), onTimeout: () => lxUrl);
+          if (directUrl.isNotEmpty && !isPoisonedAudioUrl(directUrl)) {
             return upgradeToSecureUrl(directUrl);
           }
         }
@@ -405,31 +586,26 @@ class OnlineMusicService {
       return null;
     }
 
-    // 阶梯竞速调度：优先酷我直链，若未命中快速并发尝试网易云与落雪源
     final kuwoUrl = await tryKuwoDirect();
-    if (kuwoUrl != null && kuwoUrl.isNotEmpty) {
-      _urlCache[cacheKey] = kuwoUrl;
+    if (cancelToken?.isCancelled ?? false) return null;
+    if (kuwoUrl != null && kuwoUrl.isNotEmpty && !isPoisonedAudioUrl(kuwoUrl)) {
+      _urlCache.put(cacheKey, kuwoUrl);
       return kuwoUrl;
     }
 
-    // 酷我未中，网易云与落雪阶梯并发竞争
-    final fallbackFutures = <Future<String?>>[
+    final fallbackResults = await Future.wait([
       tryNeteaseFallback(),
       tryLxDriverFallback(),
-    ];
-    final fallbackResults = await Future.wait(fallbackFutures);
+    ]);
+    if (cancelToken?.isCancelled ?? false) return null;
     for (final res in fallbackResults) {
-      if (res != null && res.isNotEmpty) {
-        _urlCache[cacheKey] = res;
+      if (res != null && res.isNotEmpty && !isPoisonedAudioUrl(res)) {
+        _urlCache.put(cacheKey, res);
         return res;
       }
     }
 
-    // 如果无法解析，回退默认并展开重定向
-    if (defaultUrl != null && defaultUrl.isNotEmpty) {
-      return await unwrapRedirects(defaultUrl);
-    }
-    return defaultUrl;
+    return null;
   }
 
   /// 针对指定目标音源主动解析 (支持用户主动手动换源：酷我、网易云、QQ、酷狗、咪咕、润音官方、iTunes、落雪脚本)
@@ -438,30 +614,44 @@ class OnlineMusicService {
     String artist,
     String targetSource, {
     String? trackId,
+    CancelToken? cancelToken,
   }) async {
+    if (cancelToken?.isCancelled ?? false) return null;
     final cleanTitle = title.trim();
     final cleanArtist = artist.trim();
     final firstArtist = cleanArtist.split(RegExp(r'[/,&、·]')).first.trim();
 
     if (targetSource.contains('kuwo') || targetSource == 'kw') {
       try {
-        final uri = Uri.parse(
-          'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent('$cleanTitle $firstArtist')}&pn=0&rn=3&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1',
+        final uri =
+            'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent('$cleanTitle $firstArtist')}&pn=0&rn=3&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1';
+        final resp = await _dio.get<List<int>>(
+          uri,
+          cancelToken: cancelToken,
+          options: Options(responseType: ResponseType.bytes, receiveTimeout: _timeout),
         );
-        final resp = await http.get(uri, headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        }).timeout(_timeout);
-        if (resp.statusCode == 200) {
-          final data = jsonDecode(utf8.decode(resp.bodyBytes));
+        if (resp.statusCode == 200 && resp.data != null) {
+          final data = jsonDecode(utf8.decode(resp.data!));
           final songs = data['abslist'] as List?;
           if (songs != null && songs.isNotEmpty) {
             final rawMid = (songs.first['DC_TARGETID'] ?? songs.first['MUSICRID'] ?? '').toString();
             final mid = rawMid.replaceAll('MUSIC_', '');
             if (mid.isNotEmpty) {
-              final streamUrl = 'http://music.nxinxz.com/kw.php?id=$mid&level=standard&type=mp3';
-              final unwrapped = await unwrapRedirects(streamUrl);
-              if (unwrapped.isNotEmpty && !unwrapped.contains('nxinxz.com') && !unwrapped.contains('588957081')) {
-                return unwrapped;
+              final antiUri = 'http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=$mid&format=mp3&response=url';
+              final antiResp = await _dio.get<List<int>>(
+                antiUri,
+                cancelToken: cancelToken,
+                options: Options(responseType: ResponseType.bytes, receiveTimeout: _timeout),
+              );
+              if (antiResp.statusCode == 200 && antiResp.data != null) {
+                final direct = utf8.decode(antiResp.data!).trim();
+                if ((direct.startsWith('http://') || direct.startsWith('https://')) &&
+                    !isPoisonedAudioUrl(direct)) {
+                  final unwrapped = await unwrapRedirects(direct, cancelToken: cancelToken);
+                  if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) {
+                    return unwrapped;
+                  }
+                }
               }
             }
           }
@@ -471,11 +661,13 @@ class OnlineMusicService {
       try {
         final neTracks = await neteaseService.search('$cleanTitle $firstArtist', limit: 3);
         for (final nt in neTracks) {
+          if (cancelToken?.isCancelled ?? false) return null;
           final pureId = NeteaseMusicService.pureSongId(nt.id);
           if (pureId != null) {
             final res = await neteaseService.resolveStreamUrl(pureId);
             if (res.isPlayable && res.url != null && res.url!.isNotEmpty) {
-              return await unwrapRedirects(res.url!);
+              final unwrapped = await unwrapRedirects(res.url!, cancelToken: cancelToken);
+              if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) return unwrapped;
             }
           }
         }
@@ -492,37 +684,43 @@ class OnlineMusicService {
           duration: Duration.zero,
         );
         final engine = LxSourceEngine.instance;
-        final targetDriverId = engine.drivers.containsKey('lx_sixyin') ? 'lx_sixyin' : LxPlatformId.tx;
         final res = await engine.resolveMusicUrlWithFallback(
           lxSong,
-          sourceId: targetDriverId,
+          sourceId: engine.hasExternalCustomSource ? engine.activeSourceId : LxPlatformId.tx,
           enableSourceFallback: true,
         );
-        if (res.url.isNotEmpty && (res.url.startsWith('http://') || res.url.startsWith('https://'))) {
-          return await unwrapRedirects(res.url);
+        if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
+          final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
+          if (unwrapped.isNotEmpty) return unwrapped;
         }
       } catch (_) {}
     } else if (targetSource.contains('kugou') || targetSource == 'kg') {
       try {
-        final uri = Uri.parse(
-          'http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${Uri.encodeComponent('$cleanTitle $firstArtist')}&page=1&pagesize=3',
+        final uri =
+            'http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${Uri.encodeComponent('$cleanTitle $firstArtist')}&page=1&pagesize=3';
+        final resp = await _dio.get<List<int>>(
+          uri,
+          cancelToken: cancelToken,
+          options: Options(responseType: ResponseType.bytes, receiveTimeout: _timeout),
         );
-        final resp = await http.get(uri, headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        }).timeout(_timeout);
-        if (resp.statusCode == 200) {
-          final data = jsonDecode(utf8.decode(resp.bodyBytes));
+        if (resp.statusCode == 200 && resp.data != null) {
+          final data = jsonDecode(utf8.decode(resp.data!));
           final songs = data['data']?['info'] as List?;
           if (songs != null && songs.isNotEmpty) {
             final hash = (songs.first['hash'] ?? '').toString();
             if (hash.isNotEmpty) {
-              final infoUri = Uri.parse('http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash');
-              final infoResp = await http.get(infoUri).timeout(_timeout);
-              if (infoResp.statusCode == 200) {
-                final infoData = jsonDecode(utf8.decode(infoResp.bodyBytes));
+              final infoUri = 'http://m.kugou.com/app/i/getSongInfo.php?cmd=playInfo&hash=$hash';
+              final infoResp = await _dio.get<List<int>>(
+                infoUri,
+                cancelToken: cancelToken,
+                options: Options(responseType: ResponseType.bytes, receiveTimeout: _timeout),
+              );
+              if (infoResp.statusCode == 200 && infoResp.data != null) {
+                final infoData = jsonDecode(utf8.decode(infoResp.data!));
                 final url = (infoData['url'] ?? '').toString();
-                if (url.isNotEmpty && url.startsWith('http')) {
-                  return await unwrapRedirects(url);
+                if (url.isNotEmpty && url.startsWith('http') && !isPoisonedAudioUrl(url)) {
+                  final unwrapped = await unwrapRedirects(url, cancelToken: cancelToken);
+                  if (unwrapped.isNotEmpty) return unwrapped;
                 }
               }
             }
@@ -540,14 +738,14 @@ class OnlineMusicService {
           duration: Duration.zero,
         );
         final engine = LxSourceEngine.instance;
-        final targetDriverId = engine.drivers.containsKey('lx_sixyin') ? 'lx_sixyin' : LxPlatformId.kg;
         final res = await engine.resolveMusicUrlWithFallback(
           lxSong,
-          sourceId: targetDriverId,
+          sourceId: engine.hasExternalCustomSource ? engine.activeSourceId : LxPlatformId.kg,
           enableSourceFallback: true,
         );
-        if (res.url.isNotEmpty && (res.url.startsWith('http://') || res.url.startsWith('https://'))) {
-          return await unwrapRedirects(res.url);
+        if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
+          final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
+          if (unwrapped.isNotEmpty) return unwrapped;
         }
       } catch (_) {}
     } else if (targetSource.contains('migu') || targetSource == 'mg') {
@@ -562,14 +760,14 @@ class OnlineMusicService {
           duration: Duration.zero,
         );
         final engine = LxSourceEngine.instance;
-        final targetDriverId = engine.drivers.containsKey('lx_sixyin') ? 'lx_sixyin' : LxPlatformId.mg;
         final res = await engine.resolveMusicUrlWithFallback(
           lxSong,
-          sourceId: targetDriverId,
+          sourceId: engine.hasExternalCustomSource ? engine.activeSourceId : LxPlatformId.mg,
           enableSourceFallback: true,
         );
-        if (res.url.isNotEmpty && (res.url.startsWith('http://') || res.url.startsWith('https://'))) {
-          return await unwrapRedirects(res.url);
+        if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
+          final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
+          if (unwrapped.isNotEmpty) return unwrapped;
         }
       } catch (_) {}
     } else if (targetSource.contains('mellow') || targetSource.contains('preset')) {
@@ -588,8 +786,9 @@ class OnlineMusicService {
           sourceId: LxPlatformId.mellow,
           enableSourceFallback: true,
         );
-        if (res.url.isNotEmpty && (res.url.startsWith('http://') || res.url.startsWith('https://'))) {
-          return await unwrapRedirects(res.url);
+        if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
+          final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
+          if (unwrapped.isNotEmpty) return unwrapped;
         }
       } catch (_) {}
     } else if (targetSource.contains('itunes')) {
@@ -609,12 +808,8 @@ class OnlineMusicService {
       final engine = LxSourceEngine.instance;
       String driverId = targetSource;
       if (!engine.drivers.containsKey(driverId)) {
-        if (targetSource.contains('sixyin')) {
-          driverId = 'lx_sixyin';
-        } else if (targetSource.contains('huibq')) {
-          driverId = 'lx_huibq';
-        } else if (targetSource.contains('ikun')) {
-          driverId = 'lx_ikun';
+        if (targetSource.contains('official')) {
+          driverId = 'lx_official_builtin';
         } else {
           driverId = engine.activeDriver.metadata.id;
         }
@@ -634,6 +829,7 @@ class OnlineMusicService {
 
         final platforms = {primaryPlatform, 'tx', 'kg', 'kw', 'mg'}.toList();
         for (final plat in platforms) {
+          if (cancelToken?.isCancelled ?? false) return null;
           try {
             final mid = (plat == primaryPlatform && primaryMid.isNotEmpty)
                 ? primaryMid
@@ -644,15 +840,16 @@ class OnlineMusicService {
               title: cleanTitle,
               artist: cleanArtist,
               album: '',
-              source: plat, // 严正传入真实平台代码
+              source: plat,
               duration: Duration.zero,
             );
             final url = await lxDriver
                 .getMusicUrl(lxSong, engine.preferredQuality)
                 .timeout(const Duration(milliseconds: 2000), onTimeout: () => null);
 
-            if (url != null && url.isNotEmpty && (url.startsWith('http://') || url.startsWith('https://'))) {
-              return await unwrapRedirects(url);
+            if (url != null && url.isNotEmpty && url.startsWith('http') && !isPoisonedAudioUrl(url)) {
+              final unwrapped = await unwrapRedirects(url, cancelToken: cancelToken);
+              if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) return unwrapped;
             }
           } catch (_) {}
         }
@@ -662,89 +859,215 @@ class OnlineMusicService {
     return null;
   }
 
-  /// 将所有支持 HTTPS 的音频 CDN 直链统一升级为安全 HTTPS 传输，彻底杜绝系统 ATS 拦截
+  /// 仅将已验证支持有效 TLS 证书的白名单音频 CDN 主机升级为 HTTPS，防止无证边缘节点握手失败
   static String upgradeToSecureUrl(String url) {
     if (url.startsWith('http://')) {
       final uri = Uri.tryParse(url);
-      if (uri != null) {
-        final host = uri.host.toLowerCase();
-        if (host.endsWith('music.126.net') ||
-            host.endsWith('music.163.com') ||
-            host.endsWith('kuwo.cn') ||
-            host.endsWith('kugou.com') ||
-            host.endsWith('migu.cn') ||
-            host.endsWith('qq.com') ||
-            host.endsWith('apple.com')) {
-          return url.replaceFirst('http://', 'https://');
-        }
+      if (uri != null && _matchesAllowedHttpsHost(uri.host)) {
+        return url.replaceFirst('http://', 'https://');
       }
     }
     return url;
   }
 
-  /// 展开任意 HTTP 301/302 重定向，获取最终物理直接可播放地址 (最多追踪 3 跳，保证 client.close 杜绝句柄泄漏)
-  static Future<String> unwrapRedirects(String url, {http.Client? customClient, int maxRedirects = 3}) async {
+  /// 展开任意 HTTP 301/302 重定向并校验媒体有效性。
+  /// 若代理接口未发生有效重定向且 Content-Type 非 audio/* 时严格返回 ''，严禁回退原代理死链污染缓存。
+  static Future<String> unwrapRedirects(
+    String url, {
+    http.Client? customClient,
+    int maxRedirects = 3,
+    CancelToken? cancelToken,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) return '';
     if (!url.startsWith('http://') && !url.startsWith('https://')) return url;
 
-    // 若已经是最终静态音频文件且非重定向代理，直接升级安全协议后快速返回，避免发起无谓的大文件下载请求
+    final isProxy = _isProxyAudioEndpoint(url);
     final lower = url.toLowerCase();
-    if (!lower.contains('/outer/url') &&
-        !lower.contains('convert_url') &&
-        !lower.contains('kw.php') &&
-        (lower.contains('.mp3') || lower.contains('.flac') || lower.contains('.m4a') || lower.contains('.aac'))) {
+    // 若已经是静态音频文件直链且非代理接口、非黑名单，直接按白名单升级协议返回
+    if (!isProxy &&
+        !isPoisonedAudioUrl(url) &&
+        (lower.contains('.mp3') ||
+            lower.contains('.flac') ||
+            lower.contains('.m4a') ||
+            lower.contains('.aac') ||
+            lower.contains('.ogg') ||
+            lower.contains('.wav'))) {
       return upgradeToSecureUrl(url);
     }
 
-    final client = customClient ?? http.Client();
     var currentUrl = url;
     var hops = 0;
+    var redirectCount = 0;
+
     try {
       while (hops < maxRedirects) {
+        if (cancelToken?.isCancelled ?? false) return '';
         final uri = Uri.tryParse(currentUrl);
-        if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) break;
-
-        // 优先使用轻量级 HEAD 请求，仅读取响应头，不读取大文件 body
-        final req = http.Request('HEAD', uri)..followRedirects = false;
-        req.headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-        req.headers['Referer'] = 'https://music.163.com/';
-        http.StreamedResponse response;
-        try {
-          response = await client.send(req).timeout(const Duration(milliseconds: 2500));
-        } catch (_) {
-          // 若 HEAD 失败或遇到 405，回退到 Range 首字节 GET 探测
-          final getReq = http.Request('GET', uri)..followRedirects = false;
-          getReq.headers['User-Agent'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-          getReq.headers['Referer'] = 'https://music.163.com/';
-          getReq.headers['Range'] = 'bytes=0-0';
-          response = await client.send(getReq).timeout(const Duration(milliseconds: 2500));
+        if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
+          return '';
         }
 
-        if (response.isRedirect && response.headers.containsKey('location')) {
-          final loc = response.headers['location']!;
-          if (loc.contains('/404') || loc.endsWith('/404.mp3')) {
-            currentUrl = '';
-            break;
+        int statusCode = 0;
+        String? location;
+        String contentType = '';
+
+        if (customClient != null) {
+          http.StreamedResponse response;
+          try {
+            final req = http.Request('HEAD', uri)..followRedirects = false;
+            req.headers['User-Agent'] = _desktopUa;
+            req.headers['Referer'] = 'https://music.163.com/';
+            response = await customClient.send(req).timeout(const Duration(milliseconds: 2500));
+            if (response.statusCode == 405) {
+              await response.stream.drain<void>();
+              throw Exception('Method Not Allowed');
+            }
+          } catch (_) {
+            final getReq = http.Request('GET', uri)..followRedirects = false;
+            getReq.headers['User-Agent'] = _desktopUa;
+            getReq.headers['Referer'] = 'https://music.163.com/';
+            getReq.headers['Range'] = 'bytes=0-0';
+            response = await customClient.send(getReq).timeout(const Duration(milliseconds: 2500));
           }
-          final resolvedUri = uri.resolve(loc);
-          currentUrl = resolvedUri.toString();
-          hops++;
+          statusCode = response.statusCode;
+          location = response.headers['location'];
+          contentType = (response.headers['content-type'] ?? '').toLowerCase();
+          await response.stream.drain<void>();
         } else {
-          break;
+          Response<dynamic> dioResp;
+          final opts = Options(
+            followRedirects: false,
+            validateStatus: (_) => true,
+            receiveTimeout: const Duration(milliseconds: 2500),
+            sendTimeout: const Duration(milliseconds: 2500),
+            responseType: ResponseType.bytes,
+            headers: const {'Referer': 'https://music.163.com/'},
+          );
+          try {
+            dioResp = await _dio.headUri<dynamic>(uri, cancelToken: cancelToken, options: opts);
+            if (dioResp.statusCode == 405) {
+              throw Exception('Method Not Allowed');
+            }
+          } catch (_) {
+            if (cancelToken?.isCancelled ?? false) return '';
+            dioResp = await _dio.getUri<dynamic>(
+              uri,
+              cancelToken: cancelToken,
+              options: opts.copyWith(
+                headers: const {
+                  'Referer': 'https://music.163.com/',
+                  'Range': 'bytes=0-0',
+                },
+              ),
+            );
+          }
+          statusCode = dioResp.statusCode ?? 0;
+          location = dioResp.headers.value('location');
+          contentType = (dioResp.headers.value('content-type') ?? '').toLowerCase();
         }
+
+        final isRedirect = statusCode >= 300 && statusCode < 400 && location != null && location.isNotEmpty;
+        if (isRedirect) {
+          final locLower = location.toLowerCase();
+          if (locLower.contains('/404') || locLower.contains('588957081') || locLower.contains('/nf/')) {
+            return '';
+          }
+          currentUrl = uri.resolve(location).toString();
+          redirectCount++;
+          hops++;
+          continue;
+        }
+
+        // 落地响应检查：异常状态码或无有效重定向且 Content-Type 非 audio/* 时拒绝
+        if (statusCode < 200 || statusCode >= 400) {
+          return '';
+        }
+
+        final isAudioContent = contentType.startsWith('audio/');
+        final isExplicitNonAudio = contentType.contains('text/html') ||
+            contentType.contains('application/json') ||
+            contentType.contains('text/plain') ||
+            contentType.contains('application/xml');
+
+        if (isExplicitNonAudio) {
+          return '';
+        }
+
+        if (_isProxyAudioEndpoint(currentUrl) || isProxy) {
+          if (redirectCount == 0 && !isAudioContent) {
+            return '';
+          }
+          if (_isProxyAudioEndpoint(currentUrl) && !isAudioContent) {
+            return '';
+          }
+        }
+
+        if (isPoisonedAudioUrl(currentUrl)) {
+          return '';
+        }
+        return upgradeToSecureUrl(currentUrl);
       }
+
+      // 超过最大跳转次数后若仍停留在代理或污染地址，坚决拒绝
+      if (_isProxyAudioEndpoint(currentUrl) || isPoisonedAudioUrl(currentUrl)) {
+        return '';
+      }
+      return upgradeToSecureUrl(currentUrl);
     } catch (_) {
-    } finally {
-      if (customClient == null) {
-        client.close();
-      }
+      return '';
     }
-    return currentUrl.isNotEmpty ? upgradeToSecureUrl(currentUrl) : '';
+  }
+
+  /// 解析网易云歌曲 JSON 为 Track（供歌单导入与批量详情复用）
+  static Track? _parseNeteaseSongItem(
+    Map<dynamic, dynamic> item, {
+    required Map<String, int> privilegePlMap,
+    String? defaultCover,
+  }) {
+    final id = item['id']?.toString() ?? '';
+    if (id.isEmpty) return null;
+    final name = item['name']?.toString() ?? '未知曲目';
+    final artists = (item['artists'] as List? ?? item['ar'] as List?)
+            ?.map((a) => a is Map ? (a['name']?.toString() ?? '') : '')
+            .where((s) => s.isNotEmpty)
+            .join(' / ') ??
+        '未知歌手';
+    final albumNode = item['album'] ?? item['al'];
+    final album = (albumNode is Map ? albumNode['name']?.toString() : null) ?? '未知专辑';
+    final durationMs = ((item['duration'] ?? item['dt']) as num?)?.toInt() ?? 240000;
+    final duration = Duration(milliseconds: durationMs);
+    final rawItemCover = albumNode is Map ? albumNode['picUrl']?.toString() : null;
+    final itemCover = (rawItemCover != null && rawItemCover.isNotEmpty)
+        ? rawItemCover
+        : (defaultCover != null && defaultCover.isNotEmpty
+            ? defaultCover
+            : NeteaseMusicService.fallbackCoverFor(name, artists));
+
+    final hasExplicitPrivilege = privilegePlMap.containsKey(id);
+    final pl = hasExplicitPrivilege
+        ? ((privilegePlMap[id]! <= 0 && ((item['st'] as num?)?.toInt() ?? 0) < 0) ? 0 : 320000)
+        : ((item['fee'] == 0 || item['fee'] == 8) ? 320000 : 0);
+
+    return Track(
+      id: 'netease_$id',
+      title: name,
+      artist: artists,
+      album: album,
+      coverUrl: itemCover,
+      duration: duration,
+      source: pl > 0 ? 'netease-playlist' : 'netease-unlicensed',
+      audioUrl: null,
+      lyrics: const [],
+    );
   }
 
   /// 2. 网易云/公开歌单解析与一键导入
-  static Future<ImportedPlaylist?> importNeteasePlaylist(String input) async {
+  static Future<ImportedPlaylist?> importNeteasePlaylist(
+    String input, {
+    CancelToken? cancelToken,
+  }) async {
     final cleanInput = input.trim();
-    if (cleanInput.isEmpty) return null;
+    if (cleanInput.isEmpty || (cancelToken?.isCancelled ?? false)) return null;
 
     String? playlistId;
     final idMatch = RegExp(r'id=(\d+)').firstMatch(cleanInput);
@@ -757,24 +1080,25 @@ class OnlineMusicService {
     if (playlistId == null) return null;
 
     try {
-      // 优先请求 v6 高精接口，获取完整曲目元数据与 trackIds 完整序列
-      final uri = Uri.parse('https://music.163.com/api/v6/playlist/detail?id=$playlistId');
-      final resp = await http.get(uri, headers: {
-        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        'Referer': 'https://music.163.com/',
-      }).timeout(_timeout);
+      final resp = await _dio.get<List<int>>(
+        'https://music.163.com/api/v6/playlist/detail?id=$playlistId',
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.bytes,
+          receiveTimeout: _timeout,
+          headers: const {'Referer': 'https://music.163.com/'},
+        ),
+      );
 
-      if (resp.statusCode == 200) {
-        final data = jsonDecode(utf8.decode(resp.bodyBytes));
+      if (resp.statusCode == 200 && resp.data != null) {
+        final data = jsonDecode(utf8.decode(resp.data!));
         final plData = (data['playlist'] ?? data['result']) as Map<String, dynamic>?;
         if (plData != null) {
           final title = plData['name']?.toString() ?? '导入歌单';
-          final coverUrl = plData['coverImgUrl']?.toString() ??
-              'https://p1.music.126.net/6y-UleORITEDbvrOLAL-vQ==/109951164803975765.jpg';
+          final coverUrl = plData['coverImgUrl']?.toString() ?? NeteaseMusicService.fallbackCovers.first;
           final description = plData['description']?.toString() ?? '来自网易云音乐公开歌单';
           final totalTrackCount = (plData['trackCount'] as num?)?.toInt() ?? 0;
 
-          // 提取全量 trackIds 列表 (杜绝仅下发前 6~10 首限制)
           final rawTrackIds = plData['trackIds'] as List? ?? [];
           final allTrackIds = <String>[];
           for (final item in rawTrackIds) {
@@ -785,7 +1109,6 @@ class OnlineMusicService {
             }
           }
 
-          // 提取 privileges 权限映射：key 为 id, value 为 pl (当前真实可播比特率，pl <= 0 代表官方已无版权下架)
           final privList = data['privileges'] as List? ?? [];
           final plMap = <String, int>{};
           for (final p in privList) {
@@ -799,45 +1122,18 @@ class OnlineMusicService {
           final tracksJson = plData['tracks'] as List? ?? [];
           List<Track> parsedTracks = <Track>[];
           for (final item in tracksJson) {
-            final id = item['id']?.toString() ?? '';
-            if (id.isEmpty) continue;
-            final name = item['name']?.toString() ?? '未知曲目';
-            final artists = (item['artists'] as List? ?? item['ar'] as List?)
-                    ?.map((a) => a['name']?.toString() ?? '')
-                    .where((s) => s.isNotEmpty)
-                    .join(' / ') ??
-                '未知歌手';
-            final album = (item['album']?['name'] ?? item['al']?['name'])?.toString() ?? '未知专辑';
-            final durationMs = ((item['duration'] ?? item['dt']) as num?)?.toInt() ?? 240000;
-            final duration = Duration(milliseconds: durationMs);
-            final rawItemCover = (item['album']?['picUrl'] ?? item['al']?['picUrl'])?.toString();
-            final itemCover = (rawItemCover != null && rawItemCover.isNotEmpty)
-                ? rawItemCover
-                : (coverUrl.isNotEmpty ? coverUrl : NeteaseMusicService.fallbackCoverFor(name, artists));
-
-            final isExplicitlyBanned = plMap[id] != null && plMap[id]! <= 0 && ((item['st'] as num?)?.toInt() ?? 0) < 0;
-            final pl = isExplicitlyBanned ? 0 : 320000;
-            final audioUrl = 'https://music.163.com/song/media/outer/url?id=$id.mp3';
-
-            parsedTracks.add(Track(
-              id: 'netease_$id',
-              title: name,
-              artist: artists,
-              album: album,
-              coverUrl: itemCover,
-              duration: duration,
-              source: pl > 0 ? 'netease-playlist' : 'netease-unlicensed',
-              audioUrl: audioUrl,
-              lyrics: const [],
-            ));
+            if (item is! Map) continue;
+            final t = _parseNeteaseSongItem(item, privilegePlMap: plMap, defaultCover: coverUrl);
+            if (t != null) parsedTracks.add(t);
           }
 
-          // 极致性能：首屏 0 延迟秒开机制！
-          // 服务端自带的前 10~20 首曲目已具备完整元数据，直接返回秒开上屏；
-          // 全量 trackIds 携带在 allTrackIds 中，由详情页在后台无感流式增量补齐，彻底消灭进入歌单的白屏等待！
           if (parsedTracks.isEmpty && allTrackIds.isNotEmpty) {
             final initialBatchIds = allTrackIds.take(25).toList();
-            final enriched = await fetchTracksByIds(initialBatchIds, defaultCover: coverUrl);
+            final enriched = await fetchTracksByIds(
+              initialBatchIds,
+              defaultCover: coverUrl,
+              cancelToken: cancelToken,
+            );
             if (enriched.isNotEmpty) {
               parsedTracks = enriched;
             }
@@ -860,7 +1156,7 @@ class OnlineMusicService {
       }
     } catch (_) {}
 
-    // 兜底降级：若 v6 请求异常，尝试通过 neteaseService.importPlaylist 进行应急解析
+    if (cancelToken?.isCancelled ?? false) return null;
     try {
       final fallbackResult = await neteaseService.importPlaylist(cleanInput);
       if (fallbackResult != null) return fallbackResult;
@@ -868,196 +1164,196 @@ class OnlineMusicService {
     return null;
   }
 
-  /// 批量拉取歌曲详情列表 (官方稳定 GET /api/song/detail + POST /api/v3/song/detail 双通道高可用，支持全量与分页懒加载)
-  static Future<List<Track>> fetchTracksByIds(List<String> rawIds, {String? defaultCover}) async {
+  /// 批量拉取歌曲详情列表 (按 100 条分块请求防 URL 过长/限流，GET + POST 双通道高可用)
+  static Future<List<Track>> fetchTracksByIds(
+    List<String> rawIds, {
+    String? defaultCover,
+    CancelToken? cancelToken,
+  }) async {
     final cleanIds = rawIds
-        .map((id) => id.replaceAll('netease_', '').trim())
-        .where((id) => id.isNotEmpty)
+        .map((id) => NeteaseMusicService.pureSongId(id) ?? id.replaceAll('netease_', '').trim())
+        .where((id) => RegExp(r'^\d+$').hasMatch(id))
         .toList();
-    if (cleanIds.isEmpty) return const [];
+    if (cleanIds.isEmpty || (cancelToken?.isCancelled ?? false)) return const [];
 
-    // 通道 1: 官方轻量稳定的 GET /api/song/detail?ids=[...] 接口
+    const int chunkSize = 100;
+    final allParsed = <Track>[];
+    for (int i = 0; i < cleanIds.length; i += chunkSize) {
+      if (cancelToken?.isCancelled ?? false) break;
+      final end = (i + chunkSize > cleanIds.length) ? cleanIds.length : i + chunkSize;
+      final chunk = cleanIds.sublist(i, end);
+      final chunkTracks = await _fetchTracksByIdsChunk(
+        chunk,
+        defaultCover: defaultCover,
+        cancelToken: cancelToken,
+      );
+      allParsed.addAll(chunkTracks);
+    }
+    return allParsed;
+  }
+
+  static Future<List<Track>> _fetchTracksByIdsChunk(
+    List<String> cleanIds, {
+    String? defaultCover,
+    CancelToken? cancelToken,
+  }) async {
+    if (cleanIds.isEmpty || (cancelToken?.isCancelled ?? false)) return const [];
+
+    List<Track> parseSongsFromPayload(Map<dynamic, dynamic> data) {
+      final songs = data['songs'] as List? ?? [];
+      if (songs.isEmpty) return const [];
+      final privList = data['privileges'] as List? ?? [];
+      final plMap = <String, int>{};
+      for (final p in privList) {
+        if (p is Map) {
+          final pid = p['id']?.toString() ?? '';
+          final pl = (p['pl'] as num?)?.toInt() ?? 0;
+          if (pid.isNotEmpty) plMap[pid] = pl;
+        }
+      }
+      final parsed = <Track>[];
+      for (final item in songs) {
+        if (item is! Map) continue;
+        final t = _parseNeteaseSongItem(item, privilegePlMap: plMap, defaultCover: defaultCover);
+        if (t != null) parsed.add(t);
+      }
+      return parsed;
+    }
+
+    // 通道 1: GET /api/song/detail
     try {
-      final getUri = Uri.parse('https://music.163.com/api/song/detail?ids=%5B${cleanIds.join('%2C')}%5D');
-      final getResp = await http.get(
-        getUri,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          'Referer': 'https://music.163.com/',
-        },
-      ).timeout(_timeout);
-
-      if (getResp.statusCode == 200) {
-        final data = jsonDecode(utf8.decode(getResp.bodyBytes));
-        final songs = data['songs'] as List? ?? [];
-        if (songs.isNotEmpty) {
-          final privList = data['privileges'] as List? ?? [];
-          final plMap = <String, int>{};
-          for (final p in privList) {
-            if (p is Map) {
-              final pid = p['id']?.toString() ?? '';
-              final pl = (p['pl'] as num?)?.toInt() ?? 0;
-              if (pid.isNotEmpty) plMap[pid] = pl;
-            }
-          }
-
-          final parsedTracks = <Track>[];
-          for (final item in songs) {
-            if (item is! Map) continue;
-            final id = item['id']?.toString() ?? '';
-            if (id.isEmpty) continue;
-            final name = item['name']?.toString() ?? '未知曲目';
-            final artists = (item['artists'] as List? ?? item['ar'] as List?)
-                    ?.map((a) => a is Map ? (a['name']?.toString() ?? '') : '')
-                    .where((s) => s.isNotEmpty)
-                    .join(' / ') ??
-                '未知歌手';
-            final album = (item['album'] is Map
-                ? (item['album']['name']?.toString() ?? '未知专辑')
-                : (item['al'] is Map ? item['al']['name']?.toString() ?? '未知专辑' : '未知专辑'));
-            final durationMs = ((item['duration'] ?? item['dt']) as num?)?.toInt() ?? 240000;
-            final duration = Duration(milliseconds: durationMs);
-            final rawItemCover = (item['album'] is Map
-                ? item['album']['picUrl']?.toString()
-                : (item['al'] is Map ? item['al']['picUrl']?.toString() : null));
-            final itemCover = (rawItemCover != null && rawItemCover.isNotEmpty)
-                ? rawItemCover
-                : (defaultCover ?? NeteaseMusicService.fallbackCoverFor(name, artists));
-            final isExplicitlyBanned = plMap[id] != null && plMap[id]! <= 0 && ((item['st'] as num?)?.toInt() ?? 0) < 0;
-            final pl = isExplicitlyBanned ? 0 : 320000;
-            final audioUrl = 'https://music.163.com/song/media/outer/url?id=$id.mp3';
-
-            parsedTracks.add(Track(
-              id: 'netease_$id',
-              title: name,
-              artist: artists,
-              album: album,
-              coverUrl: itemCover,
-              duration: duration,
-              source: pl > 0 ? 'netease-playlist' : 'netease-unlicensed',
-              audioUrl: audioUrl,
-              lyrics: const [],
-            ));
-          }
-
-          if (parsedTracks.isNotEmpty) {
-            return parsedTracks;
-          }
+      final getResp = await _dio.get<List<int>>(
+        'https://music.163.com/api/song/detail?ids=%5B${cleanIds.join('%2C')}%5D',
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.bytes,
+          receiveTimeout: _timeout,
+          headers: const {'Referer': 'https://music.163.com/'},
+        ),
+      );
+      if (getResp.statusCode == 200 && getResp.data != null) {
+        final data = jsonDecode(utf8.decode(getResp.data!));
+        if (data is Map) {
+          final parsed = parseSongsFromPayload(data);
+          if (parsed.isNotEmpty) return parsed;
         }
       }
     } catch (_) {}
 
-    // 通道 2: POST /api/v3/song/detail 备用通道
+    if (cancelToken?.isCancelled ?? false) return const [];
+
+    // 通道 2: POST /api/v3/song/detail
     try {
-      final uri = Uri.parse('https://music.163.com/api/v3/song/detail');
       final cPayload = jsonEncode(cleanIds.map((id) => {'id': id}).toList());
-      final resp = await http.post(
-        uri,
-        headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-          'Referer': 'https://music.163.com/',
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: {'c': cPayload},
-      ).timeout(_timeout);
+      final resp = await _dio.post<List<int>>(
+        'https://music.163.com/api/v3/song/detail',
+        data: {'c': cPayload},
+        cancelToken: cancelToken,
+        options: Options(
+          contentType: Headers.formUrlEncodedContentType,
+          responseType: ResponseType.bytes,
+          receiveTimeout: _timeout,
+          headers: const {'Referer': 'https://music.163.com/'},
+        ),
+      );
+      if (resp.statusCode == 200 && resp.data != null) {
+        final data = jsonDecode(utf8.decode(resp.data!));
+        if (data is Map) {
+          return parseSongsFromPayload(data);
+        }
+      }
+    } catch (_) {}
 
-      if (resp.statusCode == 200) {
-        final data = jsonDecode(utf8.decode(resp.bodyBytes));
-        final songs = data['songs'] as List? ?? [];
-        final privList = data['privileges'] as List? ?? [];
-        final plMap = <String, int>{};
-        for (final p in privList) {
-          if (p is Map) {
-            final pid = p['id']?.toString() ?? '';
-            final pl = (p['pl'] as num?)?.toInt() ?? 0;
-            if (pid.isNotEmpty) plMap[pid] = pl;
+    return const [];
+  }
+
+  /// 3. 获取单曲真实 LRC 歌词 (聚合 网易云直连 + 网易云搜索匹配 + 酷狗PC官方接口 + 酷我)
+  static String cleanSongTitle(String title) {
+    var s = title.trim();
+    s = s.replaceAll(
+      RegExp(
+        r'\s*[\(（【\[][^\)）】\]]*(Live|现场|伴奏|Inst|Instrumental|Remix|Cover|翻唱|电视剧|电影|网剧|OST|主题曲|片尾曲|插曲|原声|纯音乐|feat\.|ft\.)[^\)）】\]]*[\)）】\]]',
+        caseSensitive: false,
+      ),
+      ' ',
+    );
+    s = s.replaceAll(
+      RegExp(r'\s*[-–—]\s*(电视剧|电影|网剧|网综|动漫|动画|游戏|网游|手游|广播剧|《|OST|主题曲|片尾曲|插曲)[^$]*', caseSensitive: false),
+      ' ',
+    );
+    s = s.replaceAll(RegExp(r'\s*[\(（][^\)）]*[\)）]'), ' ');
+    return s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  static Future<List<LyricLine>> _fetchKuwoLyricByMid(
+    String mid, {
+    CancelToken? cancelToken,
+  }) async {
+    if (mid.isEmpty || (cancelToken?.isCancelled ?? false)) return const [];
+    try {
+      final resp = await _dio.get<List<int>>(
+        'http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=$mid',
+        cancelToken: cancelToken,
+        options: Options(responseType: ResponseType.bytes, receiveTimeout: _timeout),
+      );
+      if (resp.statusCode == 200 && resp.data != null) {
+        final data = jsonDecode(utf8.decode(resp.data!));
+        final lrclist = data['data']?['lrclist'] as List?;
+        if (lrclist != null && lrclist.isNotEmpty) {
+          final parsed = <LyricLine>[];
+          for (final line in lrclist) {
+            final timeSec = double.tryParse(line['time']?.toString() ?? '0') ?? 0.0;
+            final lineText = line['lineLyric']?.toString() ?? '';
+            if (lineText.trim().isNotEmpty) {
+              parsed.add(LyricLine(
+                time: Duration(milliseconds: (timeSec * 1000).toInt()),
+                text: lineText.trim(),
+              ));
+            }
           }
+          return parsed;
         }
-
-        final parsedTracks = <Track>[];
-        for (final item in songs) {
-          if (item is! Map) continue;
-          final id = item['id']?.toString() ?? '';
-          if (id.isEmpty) continue;
-          final name = item['name']?.toString() ?? '未知曲目';
-          final artists = (item['ar'] as List? ?? item['artists'] as List?)
-                  ?.map((a) => a is Map ? (a['name']?.toString() ?? '') : '')
-                  .where((s) => s.isNotEmpty)
-                  .join(' / ') ??
-              '未知歌手';
-          final album = item['al'] is Map
-              ? (item['al']['name']?.toString() ?? '未知专辑')
-              : (item['album'] is Map ? item['album']['name']?.toString() ?? '未知专辑' : '未知专辑');
-          final durationMs = ((item['dt'] ?? item['duration']) as num?)?.toInt() ?? 240000;
-          final duration = Duration(milliseconds: durationMs);
-          final rawItemCover = item['al'] is Map
-              ? item['al']['picUrl']?.toString()
-              : (item['album'] is Map ? item['album']['picUrl']?.toString() : null);
-          final itemCover = (rawItemCover != null && rawItemCover.isNotEmpty)
-              ? rawItemCover
-              : (defaultCover ?? NeteaseMusicService.fallbackCoverFor(name, artists));
-          final pl = plMap[id] ?? ((item['fee'] == 0 || item['fee'] == 8) ? 320000 : 0);
-          final audioUrl = 'https://music.163.com/song/media/outer/url?id=$id.mp3';
-
-          parsedTracks.add(Track(
-            id: 'netease_$id',
-            title: name,
-            artist: artists,
-            album: album,
-            coverUrl: itemCover,
-            duration: duration,
-            source: pl > 0 ? 'netease-playlist' : 'netease-unlicensed',
-            audioUrl: audioUrl,
-            lyrics: const [],
-          ));
-        }
-        return parsedTracks;
       }
     } catch (_) {}
     return const [];
   }
 
-  /// 3. 获取单曲真实 LRC 歌词 (聚合 网易云直连 + 网易云搜索匹配 + 酷狗PC官方接口 + 酷我)
-  /// 智能清洗歌曲标题噪音（剔除 Live、伴奏、电视剧片头尾、副标题、feat 等干扰词，提升跨源搜索歌词命中率）
-  static String cleanSongTitle(String title) {
-    var s = title.trim();
-    // 剔除包含 Live、现场、伴奏、原声、纯音、电视剧、电影、网剧、OST、主题曲、片尾曲、翻唱等的括号说明
-    s = s.replaceAll(
-      RegExp(r'\s*[\(（【\[][^\)）】\]]*(Live|现场|伴奏|Inst|Instrumental|Remix|Cover|翻唱|电视剧|电影|网剧|OST|主题曲|片尾曲|插曲|原声|纯音乐|feat\.|ft\.)[^\)）】\]]*[\)）】\]]', caseSensitive: false),
-      ' ',
-    );
-    // 剔除破折号后的电视剧/电影/动画/游戏副标题 (例如 "起风了 - 电视剧《xxx》主题曲" 或 "孤勇者 - 动画《xxx》中文主题曲")
-    s = s.replaceAll(RegExp(r'\s*[-–—]\s*(电视剧|电影|网剧|网综|动漫|动画|游戏|网游|手游|广播剧|《|OST|主题曲|片尾曲|插曲)[^$]*', caseSensitive: false), ' ');
-    // 剔除普通括号中包含的多余副标
-    s = s.replaceAll(RegExp(r'\s*[\(（][^\)）]*[\)）]'), ' ');
-    return s.replaceAll(RegExp(r'\s+'), ' ').trim();
-  }
+  /// 3. 增强型多源梯级歌词检索引擎（带跨源标题/歌手/时长一致性核验 + 双语翻译 + CancelToken 支持）
+  static Future<List<LyricLine>> fetchTrackLyric(
+    String trackId, {
+    String? title,
+    String? artist,
+    Duration? expectedDuration,
+    CancelToken? cancelToken,
+  }) async {
+    if (cancelToken?.isCancelled ?? false) return const [];
 
-  /// 3. 增强型多源梯级歌词检索引擎（集成落雪音源原生歌词驱动、智能歌名清洗与多级容错）
-  static Future<List<LyricLine>> fetchTrackLyric(String trackId, {String? title, String? artist}) async {
     final cleanTitle = title?.trim() ?? '';
     final cleanArtist = artist?.trim() ?? '';
     final firstArtist = cleanArtist.split(RegExp(r'[/,&、·]')).first.trim();
     final simplifiedTitle = cleanSongTitle(cleanTitle);
 
-    // 辅助检查：判断歌词是否真实有效（排除“暂无歌词”、“由自定义音源脚本解析提供”等伪占位）
     bool isValidLyrics(List<LyricLine> list) {
       if (list.isEmpty) return false;
-      if (list.length <= 2) {
-        final combined = list.map((e) => e.text).join(' ');
-        if (combined.contains('暂无歌词') ||
-            combined.contains('暂无滚动歌词') ||
-            combined.contains('纯音乐') ||
-            combined.contains('自定义音源脚本') ||
-            combined.contains('解析提供')) {
-          return false;
-        }
+      final combined = list.map((e) => e.text).join(' ');
+      if (combined.contains('暂无歌词') ||
+          combined.contains('暂无滚动歌词') ||
+          combined.contains('请欣赏纯音乐') ||
+          combined.contains('自定义音源脚本') ||
+          combined.contains('解析提供') ||
+          combined.contains('Mellow 官方声学工坊') ||
+          combined.contains('Modern Soft Sound Studio') ||
+          combined.contains('清风拂过绿水波澜起伏')) {
+        return false;
+      }
+      if (list.length <= 2 && combined.contains('纯音乐')) {
+        return false;
       }
       return true;
     }
 
-    // 0. 优先尝试落雪扩展脚本原生歌词引擎 (若用户配置了第三方或官方落雪源)
-    if (LxSourceEngine.instance.isAnySourceLoaded && cleanTitle.isNotEmpty) {
+    // 0. 优先尝试真正的外部第三方自定义脚本歌词引擎
+    if (LxSourceEngine.instance.hasExternalCustomSource && cleanTitle.isNotEmpty) {
       try {
         final lxSong = LxSongInfo(
           id: trackId,
@@ -1065,10 +1361,11 @@ class OnlineMusicService {
           title: cleanTitle,
           artist: cleanArtist,
           album: '',
-          duration: Duration.zero,
+          duration: expectedDuration ?? Duration.zero,
           source: trackId.contains('_') ? trackId.split('_').first : 'kw',
         );
         final lxResult = await LxSourceEngine.instance.getLyricWithFallback(lxSong).timeout(const Duration(seconds: 4));
+        if (cancelToken?.isCancelled ?? false) return const [];
         if (lxResult.lyric.isNotEmpty) {
           final parsed = lxResult.toLyricLines();
           if (isValidLyrics(parsed)) return parsed;
@@ -1078,34 +1375,14 @@ class OnlineMusicService {
 
     // 1. 若为 Kuwo 音轨
     if (trackId.startsWith('kw_')) {
-      final mid = trackId.replaceAll('kw_', '');
-      try {
-        final uri = Uri.parse('http://m.kuwo.cn/newh5/singles/songinfoandlrc?musicId=$mid');
-        final resp = await http.get(uri, headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        }).timeout(_timeout);
-        if (resp.statusCode == 200) {
-          final data = jsonDecode(utf8.decode(resp.bodyBytes));
-          final lrclist = data['data']?['lrclist'] as List?;
-          if (lrclist != null && lrclist.isNotEmpty) {
-            final parsed = <LyricLine>[];
-            for (final line in lrclist) {
-              final timeSec = double.tryParse(line['time']?.toString() ?? '0') ?? 0.0;
-              final lineText = line['lineLyric']?.toString() ?? '';
-              if (lineText.trim().isNotEmpty) {
-                parsed.add(LyricLine(
-                  time: Duration(milliseconds: (timeSec * 1000).toInt()),
-                  text: lineText.trim(),
-                ));
-              }
-            }
-            if (isValidLyrics(parsed)) return parsed;
-          }
-        }
-      } catch (_) {}
+      final mid = trackId.substring(3);
+      final parsed = await _fetchKuwoLyricByMid(mid, cancelToken: cancelToken);
+      if (isValidLyrics(parsed)) return parsed;
     }
 
-    // 2. 若为网易云音轨或纯数字 ID
+    if (cancelToken?.isCancelled ?? false) return const [];
+
+    // 2. 若为网易云音轨或纯数字 ID（严格白名单校验，杜绝异源 ID 误匹配）
     final pureId = NeteaseMusicService.pureSongId(trackId);
     if (pureId != null) {
       try {
@@ -1114,7 +1391,9 @@ class OnlineMusicService {
       } catch (_) {}
     }
 
-    // 3. 跨源通过 标题 + 歌手 搜索网易云匹配真实歌词 (清洗后纯净标题高优先级，杜绝副标/Live干扰)
+    if (cancelToken?.isCancelled ?? false || cleanTitle.isEmpty) return const [];
+
+    // 3. 跨源通过 标题 + 歌手 搜索网易云匹配真实歌词 (校验标题/歌手/时长一致性)
     final searchQueries = <String>[
       if (simplifiedTitle.isNotEmpty && firstArtist.isNotEmpty) '$simplifiedTitle $firstArtist',
       if (cleanTitle.isNotEmpty && firstArtist.isNotEmpty && cleanTitle != simplifiedTitle) '$cleanTitle $firstArtist',
@@ -1123,9 +1402,21 @@ class OnlineMusicService {
     ];
 
     for (final q in searchQueries.take(2)) {
+      if (cancelToken?.isCancelled ?? false) return const [];
       try {
-        final neTracks = await neteaseService.search(q, limit: 3);
+        final neTracks = await neteaseService.search(q, limit: 5);
         for (final nt in neTracks) {
+          if (cancelToken?.isCancelled ?? false) return const [];
+          if (!_isCandidateMatch(
+            targetTitle: cleanTitle,
+            targetArtist: cleanArtist,
+            candTitle: nt.title,
+            candArtist: nt.artist,
+            targetDuration: expectedDuration,
+            candDuration: nt.duration,
+          )) {
+            continue;
+          }
           final matchedPureId = NeteaseMusicService.pureSongId(nt.id);
           if (matchedPureId != null && matchedPureId != pureId) {
             final lyrics = await neteaseService.fetchLyric(matchedPureId);
@@ -1135,33 +1426,56 @@ class OnlineMusicService {
       } catch (_) {}
     }
 
-    // 4. 聚合酷狗官方公开歌词接口 (多轮降噪梯级尝试与 base64 自动解码)
+    // 4. 聚合酷狗官方公开歌词接口 (校验标题/歌手/时长一致性)
     for (final queryStr in searchQueries) {
+      if (cancelToken?.isCancelled ?? false) return const [];
       try {
-        final searchUri = Uri.parse(
-          'http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${Uri.encodeComponent(queryStr)}&duration=0&hash=',
+        final durMs = (expectedDuration != null && expectedDuration > Duration.zero)
+            ? expectedDuration.inMilliseconds
+            : 0;
+        final searchUri =
+            'http://lyrics.kugou.com/search?ver=1&man=yes&client=pc&keyword=${Uri.encodeComponent(queryStr)}&duration=$durMs&hash=';
+        final searchResp = await _dio.get<List<int>>(
+          searchUri,
+          cancelToken: cancelToken,
+          options: Options(responseType: ResponseType.bytes, receiveTimeout: const Duration(seconds: 4)),
         );
-        final searchResp = await http.get(searchUri, headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        }).timeout(const Duration(seconds: 4));
 
-        if (searchResp.statusCode == 200) {
-          final searchData = jsonDecode(utf8.decode(searchResp.bodyBytes));
+        if (searchResp.statusCode == 200 && searchResp.data != null) {
+          final searchData = jsonDecode(utf8.decode(searchResp.data!));
           final candidates = searchData['candidates'] as List?;
           if (candidates != null && candidates.isNotEmpty) {
-            for (final candidate in candidates.take(2)) {
+            for (final candidate in candidates.take(4)) {
+              if (cancelToken?.isCancelled ?? false) return const [];
+              if (candidate is! Map) continue;
+              final candTitle = candidate['song']?.toString() ?? '';
+              final candArtist = candidate['singer']?.toString() ?? '';
+              final candDurMs = (candidate['duration'] as num?)?.toInt() ?? 0;
+              if (candTitle.isNotEmpty &&
+                  !_isCandidateMatch(
+                    targetTitle: cleanTitle,
+                    targetArtist: cleanArtist,
+                    candTitle: candTitle,
+                    candArtist: candArtist,
+                    targetDuration: expectedDuration,
+                    candDuration: candDurMs > 0 ? Duration(milliseconds: candDurMs) : null,
+                  )) {
+                continue;
+              }
+
               final lyricId = candidate['id']?.toString() ?? '';
               final accessKey = candidate['accesskey']?.toString() ?? '';
               if (lyricId.isNotEmpty && accessKey.isNotEmpty) {
-                final dlUri = Uri.parse(
-                  'http://lyrics.kugou.com/download?ver=1&client=pc&id=$lyricId&accesskey=$accessKey&fmt=lrc&charset=utf8',
+                final dlUri =
+                    'http://lyrics.kugou.com/download?ver=1&client=pc&id=$lyricId&accesskey=$accessKey&fmt=lrc&charset=utf8';
+                final dlResp = await _dio.get<List<int>>(
+                  dlUri,
+                  cancelToken: cancelToken,
+                  options: Options(responseType: ResponseType.bytes, receiveTimeout: const Duration(seconds: 4)),
                 );
-                final dlResp = await http.get(dlUri, headers: {
-                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                }).timeout(const Duration(seconds: 4));
 
-                if (dlResp.statusCode == 200) {
-                  final dlData = jsonDecode(utf8.decode(dlResp.bodyBytes));
+                if (dlResp.statusCode == 200 && dlResp.data != null) {
+                  final dlData = jsonDecode(utf8.decode(dlResp.data!));
                   final base64Content = dlData['content']?.toString() ?? '';
                   if (base64Content.isNotEmpty) {
                     final lrcText = utf8.decode(base64Decode(base64Content));
@@ -1176,23 +1490,44 @@ class OnlineMusicService {
       } catch (_) {}
     }
 
-    // 5. 兜底尝试通过标题+歌手检索 Kuwo 歌词
-    for (final queryStr in [if (cleanTitle.isNotEmpty && firstArtist.isNotEmpty) '$cleanTitle $firstArtist', if (cleanTitle.isNotEmpty) cleanTitle]) {
+    // 5. 兜底尝试通过标题+歌手检索 Kuwo 歌词 (带归一化匹配校验)
+    for (final queryStr in [
+      if (simplifiedTitle.isNotEmpty && firstArtist.isNotEmpty) '$simplifiedTitle $firstArtist',
+      if (simplifiedTitle.isNotEmpty) simplifiedTitle,
+    ]) {
+      if (cancelToken?.isCancelled ?? false) return const [];
       try {
-        final kwUri = Uri.parse(
-          'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(queryStr)}&pn=0&rn=1&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1',
+        final kwUri =
+            'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(queryStr)}&pn=0&rn=3&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1';
+        final kwResp = await _dio.get<List<int>>(
+          kwUri,
+          cancelToken: cancelToken,
+          options: Options(responseType: ResponseType.bytes, receiveTimeout: _timeout),
         );
-        final kwResp = await http.get(kwUri, headers: {
-          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-        }).timeout(_timeout);
-        if (kwResp.statusCode == 200) {
-          final data = jsonDecode(utf8.decode(kwResp.bodyBytes));
+        if (kwResp.statusCode == 200 && kwResp.data != null) {
+          final data = jsonDecode(utf8.decode(kwResp.data!));
           final songs = data['abslist'] as List?;
           if (songs != null && songs.isNotEmpty) {
-            final rawMid = (songs.first['DC_TARGETID'] ?? songs.first['MUSICRID'] ?? '').toString().replaceAll('MUSIC_', '');
-            if (rawMid.isNotEmpty) {
-              final kwLyrics = await fetchTrackLyric('kw_$rawMid');
-              if (isValidLyrics(kwLyrics)) return kwLyrics;
+            for (final item in songs) {
+              if (item is! Map) continue;
+              final sName = item['SONGNAME']?.toString() ?? '';
+              final sArtist = item['ARTIST']?.toString() ?? '';
+              final sDurSec = int.tryParse(item['DURATION']?.toString() ?? '0') ?? 0;
+              if (!_isCandidateMatch(
+                targetTitle: cleanTitle,
+                targetArtist: cleanArtist,
+                candTitle: sName,
+                candArtist: sArtist,
+                targetDuration: expectedDuration,
+                candDuration: sDurSec > 0 ? Duration(seconds: sDurSec) : null,
+              )) {
+                continue;
+              }
+              final rawMid = (item['DC_TARGETID'] ?? item['MUSICRID'] ?? '').toString().replaceAll('MUSIC_', '');
+              if (rawMid.isNotEmpty) {
+                final kwLyrics = await _fetchKuwoLyricByMid(rawMid, cancelToken: cancelToken);
+                if (isValidLyrics(kwLyrics)) return kwLyrics;
+              }
             }
           }
         }
@@ -1228,7 +1563,6 @@ class OnlineMusicService {
     final playlist = await importNeteasePlaylist(pid);
     if (playlist != null) {
       var allTracks = List<Track>.from(playlist.tracks);
-      // 若未指定限制或要求更多，自动分批拉取后续 trackIds
       if ((limit == null || limit <= 0 || limit > allTracks.length) && playlist.allTrackIds.length > allTracks.length) {
         final remainingIds = playlist.allTrackIds.skip(allTracks.length);
         final toFetch = (limit != null && limit > 0)
@@ -1323,50 +1657,45 @@ class OnlineMusicService {
   /// 10. 抓取全网真实热门精选歌单实时流 (支持多分类、分页懒加载、真实播放量与高清封面)
   static Future<List<SquarePlaylist>> Function({String cat, int offset, int limit})? mockTopPlaylistsFetcher;
 
+  static const Map<String, String> _playlistCategoryMap = {
+    '精选推荐': '全部',
+    '华语流行': '华语',
+    '沉静治愈': '治愈',
+    '古风雅乐': '古风',
+    '经典粤语': '粤语',
+    '深夜爵士': '爵士',
+    '纯音乐': '轻音乐',
+    '轻音乐': '轻音乐',
+    '摇滚': '摇滚',
+    'ACG 动漫': 'ACG',
+    'ACG': 'ACG',
+    '民谣': '民谣',
+  };
+
   static Future<List<SquarePlaylist>> fetchTopPlaylists({
     String cat = '全部',
     int offset = 0,
     int limit = 30,
+    CancelToken? cancelToken,
   }) async {
     if (mockTopPlaylistsFetcher != null) {
       return mockTopPlaylistsFetcher!(cat: cat, offset: offset, limit: limit);
     }
-    // 映射 UI 标签到网易云开放接口分类体系
-    String neteaseCat = cat;
-    if (cat == '精选推荐') {
-      neteaseCat = '全部';
-    } else if (cat == '华语流行') {
-      neteaseCat = '华语';
-    } else if (cat == '沉静治愈') {
-      neteaseCat = '治愈';
-    } else if (cat == '古风雅乐') {
-      neteaseCat = '古风';
-    } else if (cat == '经典粤语') {
-      neteaseCat = '粤语';
-    } else if (cat == '深夜爵士') {
-      neteaseCat = '爵士';
-    } else if (cat == '纯音乐' || cat == '轻音乐') {
-      neteaseCat = '轻音乐';
-    } else if (cat == '摇滚') {
-      neteaseCat = '摇滚';
-    } else if (cat == 'ACG 动漫' || cat == 'ACG') {
-      neteaseCat = 'ACG';
-    } else if (cat == '民谣') {
-      neteaseCat = '民谣';
-    }
-
-    final uri = Uri.parse(
-      'https://music.163.com/api/playlist/list?cat=${Uri.encodeComponent(neteaseCat)}&order=hot&offset=$offset&limit=$limit',
-    );
+    final neteaseCat = _playlistCategoryMap[cat] ?? cat;
 
     try {
-      final res = await http.get(uri, headers: {
-        'User-Agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
-        'Referer': 'https://music.163.com/',
-      }).timeout(_timeout);
+      final res = await _dio.get<List<int>>(
+        'https://music.163.com/api/playlist/list?cat=${Uri.encodeComponent(neteaseCat)}&order=hot&offset=$offset&limit=$limit',
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.bytes,
+          receiveTimeout: _timeout,
+          headers: const {'Referer': 'https://music.163.com/'},
+        ),
+      );
 
-      if (res.statusCode == 200) {
-        final data = json.decode(utf8.decode(res.bodyBytes));
+      if (res.statusCode == 200 && res.data != null) {
+        final data = json.decode(utf8.decode(res.data!));
         final list = data['playlists'] as List?;
         if (list != null && list.isNotEmpty) {
           final results = <SquarePlaylist>[];
@@ -1397,7 +1726,7 @@ class OnlineMusicService {
                 tag: cat,
                 coverUrl: rawCover,
                 playCount: countStr,
-                tracks: const [], // 歌曲由通用详情页按需提取全量 trackIds 并懒加载
+                tracks: const [],
                 trackCount: trackCount,
               ),
             );
@@ -1405,9 +1734,7 @@ class OnlineMusicService {
           return results;
         }
       }
-    } catch (e) {
-      // 弱网异常安全容错
-    }
+    } catch (_) {}
 
     // 弱网断网与测试沙箱环境下的高可用离线容错保底
     final fallbackSquarePlaylists = [
@@ -1416,7 +1743,7 @@ class OnlineMusicService {
         title: '华语经典流行金曲堂',
         desc: '从千禧年代到黄金世代，听懂已非少年',
         tag: '华语流行',
-        coverUrl: 'https://p1.music.126.net/6y-UleORITEDbvrOLAL-vQ==/109951164803975765.jpg',
+        coverUrl: NeteaseMusicService.fallbackCovers[3],
         playCount: '184.2万',
         trackCount: 15,
         tracks: mockJayChouTracks,
@@ -1426,7 +1753,7 @@ class OnlineMusicService {
         title: '温润声线 · 晚风与少年',
         desc: '治愈系都市抒情曲，温暖每一个孤单夜晚',
         tag: '沉静治愈',
-        coverUrl: 'https://p2.music.126.net/L3cE6x8y2g6n7Q0o4w0z_g==/109951165123987114.jpg',
+        coverUrl: NeteaseMusicService.fallbackCovers[1],
         playCount: '78.5万',
         trackCount: 15,
         tracks: mockBoYuanTracks,
@@ -1436,7 +1763,7 @@ class OnlineMusicService {
         title: '空山新雨 · 禅意清音集',
         desc: '古筝与古琴清越合鸣，洗涤世间纷扰',
         tag: '古风雅乐',
-        coverUrl: 'https://p1.music.126.net/2z6yB1nJd5b0yP8T4XfRrw==/109951163969562818.jpg',
+        coverUrl: NeteaseMusicService.fallbackCovers[0],
         playCount: '63.8万',
         trackCount: 12,
         tracks: mockWuNaTracks,
@@ -1446,7 +1773,7 @@ class OnlineMusicService {
         title: '不朽摇滚 · 岁月沉思录',
         desc: '超越时光的呐喊与感动，致敬不朽传奇',
         tag: '摇滚',
-        coverUrl: 'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
+        coverUrl: NeteaseMusicService.fallbackCovers[2],
         playCount: '92.6万',
         trackCount: 15,
         tracks: mockBeyondTracks,

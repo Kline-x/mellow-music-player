@@ -10,19 +10,38 @@ class LyricLine {
     this.translation,
   });
 
-  /// 解析宽容模式 LRC 歌词行，支持单双位分钟、点号/冒号毫秒，以及单行多时间戳展开
-  static List<LyricLine> parseMultiple(String line) {
+  static final RegExp _metaTagPattern = RegExp(
+    r'^\[(ti|ar|al|by|offset|hash|sign|qq|total|length):',
+    caseSensitive: false,
+  );
+  static final RegExp _offsetTagPattern = RegExp(
+    r'\[offset:\s*([+-]?\d+)\]',
+    caseSensitive: false,
+  );
+  // 支持 [mm:ss], [mm:ss.xx], [mm:ss:xxx], 以及 [hh:mm:ss], [hh:mm:ss.xxx]
+  static final RegExp _timeTagPattern = RegExp(
+    r'\[(?:(\d{1,2}):)?(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]',
+  );
+
+  /// 提取 LRC 文本中的 [offset:±ms] 整体偏移量（正值表示歌词整体提前出现）
+  static Duration extractLrcOffset(String lrcContent) {
+    final m = _offsetTagPattern.firstMatch(lrcContent);
+    if (m == null) return Duration.zero;
+    final ms = int.tryParse(m.group(1) ?? '0') ?? 0;
+    return Duration(milliseconds: ms);
+  }
+
+  /// 解析宽容模式 LRC 歌词行，支持 [hh:mm:ss]、单双位分钟、点号/冒号毫秒、单行多时间戳展开及偏移补偿
+  static List<LyricLine> parseMultiple(String line, {Duration offset = Duration.zero}) {
     final trimmed = line.trim();
     if (trimmed.isEmpty) return const [];
 
     // 过滤元信息标签：[ti:xxx] [ar:xxx] [al:xxx] [by:xxx] [offset:xxx] [hash:xxx] 等
-    if (RegExp(r'^\[(ti|ar|al|by|offset|hash|sign|qq|total|length):', caseSensitive: false).hasMatch(trimmed)) {
+    if (_metaTagPattern.hasMatch(trimmed)) {
       return const [];
     }
 
-    // 正则匹配所有时间戳：[01:23.45]、[1:23:45]、[01:23.456]、[01:23]
-    final timeTagPattern = RegExp(r'\[(\d{1,3}):(\d{2})(?:[\.:](\d{1,3}))?\]');
-    final matches = timeTagPattern.allMatches(trimmed).toList();
+    final matches = _timeTagPattern.allMatches(trimmed).toList();
     if (matches.isEmpty) return const [];
 
     // 提取时间戳之后剩下的真实歌词文本内容
@@ -32,13 +51,18 @@ class LyricLine {
 
     final result = <LyricLine>[];
     for (final m in matches) {
-      final min = int.tryParse(m.group(1) ?? '0') ?? 0;
-      final sec = int.tryParse(m.group(2) ?? '0') ?? 0;
-      final milliRaw = m.group(3) ?? '0';
+      final hasHours = m.group(1) != null;
+      final hours = hasHours ? (int.tryParse(m.group(1)!) ?? 0) : 0;
+      final min = int.tryParse(m.group(2) ?? '0') ?? 0;
+      final sec = int.tryParse(m.group(3) ?? '0') ?? 0;
+      final milliRaw = m.group(4) ?? '0';
       // 归一化毫秒：如果是 2 位数 "45" -> 450ms，如果是 3 位数 "456" -> 456ms
       final milli = int.tryParse(milliRaw.padRight(3, '0').substring(0, 3)) ?? 0;
+      final rawTime = Duration(hours: hours, minutes: min, seconds: sec, milliseconds: milli);
+      // LRC 规范：正 offset 使歌词提前显示（等价于时间戳减去 offset，最低钳制为 0）
+      final adjusted = rawTime - offset;
       result.add(LyricLine(
-        time: Duration(minutes: min, seconds: sec, milliseconds: milli),
+        time: adjusted.isNegative ? Duration.zero : adjusted,
         text: text,
       ));
     }
@@ -46,18 +70,19 @@ class LyricLine {
   }
 
   /// 单行解析向后兼容接口
-  static LyricLine? parse(String line) {
-    final list = parseMultiple(line);
+  static LyricLine? parse(String line, {Duration offset = Duration.zero}) {
+    final list = parseMultiple(line, offset: offset);
     return list.isNotEmpty ? list.first : null;
   }
 
-  /// 批量解析完整 LRC 歌词文本 (支持排序去重与宽容容错)
+  /// 批量解析完整 LRC 歌词文本 (支持 [offset:] 偏移补偿、[hh:mm:ss] 与排序容错)
   static List<LyricLine> parseLrc(String lrcContent) {
     if (lrcContent.trim().isEmpty) return const [];
+    final offset = extractLrcOffset(lrcContent);
     final lines = lrcContent.split(RegExp(r'\r?\n'));
     final result = <LyricLine>[];
     for (final line in lines) {
-      final parsedList = parseMultiple(line);
+      final parsedList = parseMultiple(line, offset: offset);
       for (final p in parsedList) {
         if (p.text.isNotEmpty) {
           result.add(p);
@@ -66,6 +91,45 @@ class LyricLine {
     }
     result.sort((a, b) => a.time.compareTo(b.time));
     return result;
+  }
+
+  /// 批量解析原文 LRC 并与 tlyric 双语翻译歌词按时间戳就近合并（允许 ±250ms 容差）
+  static List<LyricLine> parseLrcWithTranslation(
+    String lrcContent, [
+    String? tlyricContent,
+  ]) {
+    final primary = parseLrc(lrcContent);
+    if (primary.isEmpty || tlyricContent == null || tlyricContent.trim().isEmpty) {
+      return primary;
+    }
+
+    final translations = parseLrc(tlyricContent)
+        .where((t) => t.text.isNotEmpty && t.text != '//')
+        .toList();
+    if (translations.isEmpty) return primary;
+
+    final merged = <LyricLine>[];
+    var tIdx = 0;
+    for (final line in primary) {
+      final lineMs = line.time.inMilliseconds;
+      while (tIdx < translations.length - 1 &&
+          translations[tIdx + 1].time.inMilliseconds <= lineMs + 250 &&
+          (translations[tIdx + 1].time.inMilliseconds - lineMs).abs() <=
+              (translations[tIdx].time.inMilliseconds - lineMs).abs()) {
+        tIdx++;
+      }
+      String? matchedTrans;
+      if (tIdx < translations.length &&
+          (translations[tIdx].time.inMilliseconds - lineMs).abs() <= 250) {
+        matchedTrans = translations[tIdx].text;
+      }
+      merged.add(LyricLine(
+        time: line.time,
+        text: line.text,
+        translation: matchedTrans,
+      ));
+    }
+    return merged;
   }
 }
 
@@ -82,6 +146,7 @@ class Track {
   final String? localPath;
   final List<LyricLine> lyrics;
   final bool isFavorite;
+  final bool isPreview;
 
   const Track({
     required this.id,
@@ -95,6 +160,7 @@ class Track {
     this.localPath,
     this.lyrics = const [],
     this.isFavorite = false,
+    this.isPreview = false,
   });
 
   Track copyWith({
@@ -109,6 +175,7 @@ class Track {
     String? localPath,
     List<LyricLine>? lyrics,
     bool? isFavorite,
+    bool? isPreview,
   }) {
     return Track(
       id: id ?? this.id,
@@ -122,6 +189,7 @@ class Track {
       localPath: localPath ?? this.localPath,
       lyrics: lyrics ?? this.lyrics,
       isFavorite: isFavorite ?? this.isFavorite,
+      isPreview: isPreview ?? this.isPreview,
     );
   }
 
@@ -141,7 +209,7 @@ class Track {
   int get hashCode => id.hashCode;
 }
 
-/// 预置高保真曲目池 (与原型 83 项 E2E 验证曲目 100% 对齐)
+/// 预置高保真曲目池 (清理失效代理直链，播放时按歌名+歌手+ID精准惰性解析)
 final List<Track> mockPresetTracks = [
   Track(
     id: 'netease_160488',
@@ -151,7 +219,7 @@ final List<Track> mockPresetTracks = [
     coverUrl: 'https://p2.music.126.net/g2k7rBYrW6wSmeYgrTNEcw==/109951164910334130.jpg',
     duration: const Duration(minutes: 4, seconds: 28),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=383023&level=standard&type=mp3',
+    audioUrl: null,
     isFavorite: false,
     lyrics: [
       LyricLine(time: Duration.zero, text: '云水禅心 - 巫娜'),
@@ -173,7 +241,7 @@ final List<Track> mockPresetTracks = [
     coverUrl: 'https://p1.music.126.net/ZCImSXenfmG1Fn-PhZ24KQ==/109951173104440659.jpg',
     duration: const Duration(minutes: 3, seconds: 45),
     source: 'preset-320k',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=233481230&level=standard&type=mp3',
+    audioUrl: null,
     isFavorite: false,
     lyrics: [
       LyricLine(time: Duration.zero, text: '晚风告白 - 伯远'),
@@ -193,7 +261,7 @@ final List<Track> mockPresetTracks = [
     coverUrl: 'https://p1.music.126.net/q6cm6Pk70YArijk1_QDoEg==/109951163984013003.jpg',
     duration: const Duration(minutes: 5, seconds: 24),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=5886682&level=standard&type=mp3',
+    audioUrl: null,
     isFavorite: false,
     lyrics: [
       LyricLine(time: Duration.zero, text: '海阔天空 - Beyond'),
@@ -215,7 +283,7 @@ final List<Track> mockPresetTracks = [
     coverUrl: 'https://p1.music.126.net/STWQpRLgUBOcXQIDPoEL_A==/109951163533011733.jpg',
     duration: const Duration(minutes: 4, seconds: 36),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=228907&level=standard&type=mp3',
+    audioUrl: null,
     isFavorite: false,
     lyrics: [
       LyricLine(time: Duration.zero, text: '夜的第七章 - 周杰伦'),
@@ -235,7 +303,7 @@ final List<Track> mockPresetTracks = [
     coverUrl: 'https://p2.music.126.net/Wv1q45_9uH1mJtLg7f8ZtA==/18685100781702484.jpg',
     duration: const Duration(minutes: 2, seconds: 58),
     source: 'preset-320k',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=14187063&level=standard&type=mp3',
+    audioUrl: null,
     isFavorite: false,
     lyrics: [
       LyricLine(time: Duration.zero, text: 'City of Stars - La La Land'),
@@ -253,7 +321,7 @@ final List<Track> mockPresetTracks = [
     coverUrl: 'https://p2.music.126.net/diGAyEmpymX8G7JcnElncQ==/109951163699673355.jpg?param=300y300',
     duration: const Duration(minutes: 5, seconds: 12),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=7149583&level=standard&type=mp3',
+    audioUrl: null,
     isFavorite: false,
     lyrics: [
       LyricLine(time: Duration.zero, text: '起风了 - 买辣椒也用券'),
@@ -324,10 +392,10 @@ final List<Track> mockJayChouTracks = [
     title: '晴天',
     artist: '周杰伦',
     album: '叶惠美',
-    coverUrl: 'https://p1.music.126.net/6y-UleORITEDbvrOLAL-vQ==/109951164803975765.jpg',
+    coverUrl: 'https://p1.music.126.net/STWQpRLgUBOcXQIDPoEL_A==/109951163533011733.jpg',
     duration: const Duration(minutes: 4, seconds: 29),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=228908&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '晴天 - 周杰伦'),
       LyricLine(time: const Duration(seconds: 15), text: '故事的小黄花 从出生那年就飘着'),
@@ -342,10 +410,10 @@ final List<Track> mockJayChouTracks = [
     title: '花海',
     artist: '周杰伦',
     album: '魔杰座',
-    coverUrl: 'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
+    coverUrl: 'https://p4.music.126.net/_ECPuM0s0qtWhkpQOSTZUg==/109951169164936940.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 24),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=260908&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '花海 - 周杰伦'),
       LyricLine(time: const Duration(seconds: 16), text: '静止了 所有的花开'),
@@ -359,10 +427,10 @@ final List<Track> mockJayChouTracks = [
     title: '爱在西元前',
     artist: '周杰伦',
     album: '范特西',
-    coverUrl: 'https://p1.music.126.net/2z6yB1nJd5b0yP8T4XfRrw==/109951163969562818.jpg',
+    coverUrl: 'https://p1.music.126.net/STWQpRLgUBOcXQIDPoEL_A==/109951163533011733.jpg',
     duration: const Duration(minutes: 3, seconds: 54),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=125208&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '爱在西元前 - 周杰伦'),
       LyricLine(time: const Duration(seconds: 12), text: '古巴比伦王颁布了汉谟拉比法典'),
@@ -381,10 +449,10 @@ final List<Track> mockBeyondTracks = [
     title: '光辉岁月',
     artist: 'Beyond',
     album: '命运派对',
-    coverUrl: 'https://p2.music.126.net/L3cE6x8y2g6n7Q0o4w0z_g==/109951165123987114.jpg',
+    coverUrl: 'https://p1.music.126.net/q6cm6Pk70YArijk1_QDoEg==/109951163984013003.jpg',
     duration: const Duration(minutes: 5, seconds: 3),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=5886675&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '光辉岁月 - Beyond'),
       LyricLine(time: const Duration(seconds: 15), text: '钟声响起归家的讯号 在他生命里'),
@@ -399,10 +467,10 @@ final List<Track> mockBeyondTracks = [
     title: '真的爱你',
     artist: 'Beyond',
     album: 'Beyond IV',
-    coverUrl: 'https://p1.music.126.net/DrrCqd6YsAC3IVq7o_1XmA==/109951163785461942.jpg',
+    coverUrl: 'https://p3.music.126.net/9aCJYVD0JZ0NckqAn3a_3w==/109951165566993818.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 36),
     source: 'preset-320k',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=5886681&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '真的爱你 - Beyond'),
       LyricLine(time: const Duration(seconds: 12), text: '无法可修饰的一对手 带出温暖永远在背后'),
@@ -416,10 +484,10 @@ final List<Track> mockBeyondTracks = [
     title: '喜欢你',
     artist: 'Beyond',
     album: '秘密警察',
-    coverUrl: 'https://p2.music.126.net/416G4gJ_x_eYpA4x7Y2Huw==/109951163456789123.jpg',
+    coverUrl: 'https://p1.music.126.net/q6cm6Pk70YArijk1_QDoEg==/109951163984013003.jpg',
     duration: const Duration(minutes: 4, seconds: 34),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=5886676&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '喜欢你 - Beyond'),
       LyricLine(time: const Duration(seconds: 18), text: '细雨带风湿透黄昏的街道 抹去雨水双眼无故地仰望'),
@@ -438,10 +506,10 @@ final List<Track> mockWuNaTracks = [
     title: '七弦清音',
     artist: '巫娜',
     album: '琴意禅心',
-    coverUrl: 'https://p1.music.126.net/Z5N7uTf4pE4G_0t2_1h2rw==/109951163254987654.jpg',
+    coverUrl: 'https://p2.music.126.net/g2k7rBYrW6wSmeYgrTNEcw==/109951164910334130.jpg',
     duration: const Duration(minutes: 5, seconds: 8),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=383024&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '七弦清音 - 巫娜'),
       LyricLine(time: const Duration(seconds: 16), text: '古琴七弦，空灵超尘'),
@@ -454,10 +522,10 @@ final List<Track> mockWuNaTracks = [
     title: '流水行云',
     artist: '巫娜',
     album: '静水深流',
-    coverUrl: 'https://p2.music.126.net/4F6Z_923J-x_9tQeQ-3w1g==/109951166123456789.jpg',
+    coverUrl: 'https://p3.music.126.net/OIWgfWdEaYcE4otKUnFQiw==/109951168978186672.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 45),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=383025&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '流水行云 - 巫娜'),
       LyricLine(time: const Duration(seconds: 14), text: '山泉汩汩，云卷云舒'),
@@ -470,10 +538,10 @@ final List<Track> mockWuNaTracks = [
     title: '秋江夜泊',
     artist: '巫娜',
     album: '秋水长天',
-    coverUrl: 'https://p1.music.126.net/6y-UleORITEDbvrOLAL-vQ==/109951164803975765.jpg',
+    coverUrl: 'https://p2.music.126.net/g2k7rBYrW6wSmeYgrTNEcw==/109951164910334130.jpg',
     duration: const Duration(minutes: 5, seconds: 32),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=383026&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '秋江夜泊 - 巫娜'),
       LyricLine(time: const Duration(seconds: 20), text: '月落乌啼霜满天，江枫渔火对愁眠'),
@@ -490,10 +558,10 @@ final List<Track> mockBoYuanTracks = [
     title: '起跑线',
     artist: '伯远',
     album: '青春巡光',
-    coverUrl: 'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
+    coverUrl: 'https://p1.music.126.net/ZCImSXenfmG1Fn-PhZ24KQ==/109951173104440659.jpg',
     duration: const Duration(minutes: 3, seconds: 38),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=233481231&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '起跑线 - 伯远'),
       LyricLine(time: const Duration(seconds: 12), text: '站在晨光里的起跑线'),
@@ -506,10 +574,10 @@ final List<Track> mockBoYuanTracks = [
     title: '冬日之光',
     artist: '伯远',
     album: '初光如昨',
-    coverUrl: 'https://p1.music.126.net/2z6yB1nJd5b0yP8T4XfRrw==/109951163969562818.jpg',
+    coverUrl: 'https://p3.music.126.net/4BKx-aKdF5nP5y6usQoN8w==/109951167739264488.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 15),
     source: 'preset-320k',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=233481232&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '冬日之光 - 伯远'),
       LyricLine(time: const Duration(seconds: 15), text: '白雪落下的时候，想起你的微笑'),
@@ -521,10 +589,10 @@ final List<Track> mockBoYuanTracks = [
     title: '巡光之旅',
     artist: '伯远',
     album: '巡光之旅',
-    coverUrl: 'https://p2.music.126.net/L3cE6x8y2g6n7Q0o4w0z_g==/109951165123987114.jpg',
+    coverUrl: 'https://p1.music.126.net/ZCImSXenfmG1Fn-PhZ24KQ==/109951173104440659.jpg',
     duration: const Duration(minutes: 3, seconds: 50),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=233481233&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '巡光之旅 - 伯远'),
       LyricLine(time: const Duration(seconds: 14), text: '跟随心中的光芒不断前行'),
@@ -696,10 +764,10 @@ final List<Track> toplistSurgeTracks = [
     title: '乌梅子酱',
     artist: '李荣浩',
     album: '纵横四海',
-    coverUrl: 'https://p1.music.126.net/DrrCqd6YsAC3IVq7o_1XmA==/109951163785461942.jpg',
+    coverUrl: 'https://p3.music.126.net/YSeeLcOZcHKaL42XcpLyPg==/109951170316912578.jpg?param=300y300',
     duration: const Duration(minutes: 3, seconds: 35),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=247291122&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '乌梅子酱 - 李荣浩'),
       LyricLine(time: const Duration(seconds: 14), text: '背对背默默许下心愿'),
@@ -713,10 +781,10 @@ final List<Track> toplistSurgeTracks = [
     title: '如果呢',
     artist: '郑润泽',
     album: '绚烂 枯萎 以后',
-    coverUrl: 'https://p2.music.126.net/416G4gJ_x_eYpA4x7Y2Huw==/109951163456789123.jpg',
+    coverUrl: 'https://p2.music.126.net/diGAyEmpymX8G7JcnElncQ==/109951163699673355.jpg?param=300y300',
     duration: const Duration(minutes: 3, seconds: 48),
     source: 'preset-320k',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=208399583&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '如果呢 - 郑润泽'),
       LyricLine(time: const Duration(seconds: 12), text: '如果那天的风没有吹向你'),
@@ -729,10 +797,10 @@ final List<Track> toplistSurgeTracks = [
     title: '想去海边',
     artist: '夏日入侵企画',
     album: '想去海边',
-    coverUrl: 'https://p1.music.126.net/Z5N7uTf4pE4G_0t2_1h2rw==/109951163254987654.jpg',
+    coverUrl: 'https://p3.music.126.net/FeO4YANsByG6S1j6nRMFyw==/109951162805384808.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 12),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=7149583&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '想去海边 - 夏日入侵企画'),
       LyricLine(time: const Duration(seconds: 16), text: '穿过长长隧道 奔向无垠蓝天'),
@@ -752,10 +820,10 @@ final List<Track> toplistHotTracks = [
     title: '十年',
     artist: '陈奕迅',
     album: '黑·白·灰',
-    coverUrl: 'https://p2.music.126.net/4F6Z_923J-x_9tQeQ-3w1g==/109951166123456789.jpg',
+    coverUrl: 'https://p4.music.126.net/jj0EasWfUZpf1LW2SFeN-A==/109951173289562420.jpg?param=300y300',
     duration: const Duration(minutes: 3, seconds: 25),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=63216&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '十年 - 陈奕迅'),
       LyricLine(time: const Duration(seconds: 12), text: '如果那两个字没有颤抖 我不会发现 我难受'),
@@ -773,10 +841,10 @@ final List<Track> toplistNewTracks = [
     title: '瞬',
     artist: '郑润泽',
     album: '瞬',
-    coverUrl: 'https://p1.music.126.net/6y-UleORITEDbvrOLAL-vQ==/109951164803975765.jpg',
+    coverUrl: 'https://p2.music.126.net/Wv1q45_9uH1mJtLg7f8ZtA==/18685100781702484.jpg',
     duration: const Duration(minutes: 3, seconds: 58),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=208399583&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '瞬 - 郑润泽'),
       LyricLine(time: const Duration(seconds: 15), text: '当光线穿过这片迷雾'),
@@ -788,10 +856,10 @@ final List<Track> toplistNewTracks = [
     title: '漠河舞厅',
     artist: '柳爽',
     album: '1st . 漠河舞厅',
-    coverUrl: 'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
+    coverUrl: 'https://p4.music.126.net/svHK8nEPa8J42tJ1by7jrw==/109951169875194361.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 28),
     source: 'preset-320k',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=208399583&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '漠河舞厅 - 柳爽'),
       LyricLine(time: const Duration(seconds: 16), text: '我从没有见过极光出现的村落'),
@@ -806,10 +874,10 @@ final List<Track> toplistNewTracks = [
     title: '海底',
     artist: '一支榴莲',
     album: '独白',
-    coverUrl: 'https://p1.music.126.net/2z6yB1nJd5b0yP8T4XfRrw==/109951163969562818.jpg',
+    coverUrl: 'https://p4.music.126.net/4egsgJXURoPcBNjj00YQHQ==/109951170045684137.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 16),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=7149583&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '海底 - 一支榴莲'),
       LyricLine(time: const Duration(seconds: 15), text: '散落的月光穿过了云'),
@@ -827,10 +895,10 @@ final List<Track> toplistOriginTracks = [
     title: '米店',
     artist: '张玮玮',
     album: '白银饭店',
-    coverUrl: 'https://p2.music.126.net/L3cE6x8y2g6n7Q0o4w0z_g==/109951165123987114.jpg',
+    coverUrl: 'https://p3.music.126.net/PLrMsE0bTG2p1lL6QfKC9g==/109951172414278510.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 35),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=383023&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '米店 - 张玮玮'),
       LyricLine(time: const Duration(seconds: 18), text: '三月的烟雨 飘摇的南方'),
@@ -844,10 +912,10 @@ final List<Track> toplistOriginTracks = [
     title: '安和桥',
     artist: '宋冬野',
     album: '安和桥北',
-    coverUrl: 'https://p1.music.126.net/DrrCqd6YsAC3IVq7o_1XmA==/109951163785461942.jpg',
+    coverUrl: 'https://p4.music.126.net/36HG9EBu-LKlKl3BvqdeSg==/109951170514231799.jpg?param=300y300',
     duration: const Duration(minutes: 4, seconds: 12),
     source: 'preset-320k',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=383023&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '安和桥 - 宋冬野'),
       LyricLine(time: const Duration(seconds: 20), text: '让我再看你一眼 从南到北'),
@@ -861,10 +929,10 @@ final List<Track> toplistOriginTracks = [
     title: '理想三旬',
     artist: '陈鸿宇',
     album: '浓烟下的诗歌电台',
-    coverUrl: 'https://p2.music.126.net/416G4gJ_x_eYpA4x7Y2Huw==/109951163456789123.jpg',
+    coverUrl: 'https://p4.music.126.net/r6W-zCnV-aduVn_PLZYuYg==/109951168529049969.jpg?param=300y300',
     duration: const Duration(minutes: 3, seconds: 46),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=7149583&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '理想三旬 - 陈鸿宇'),
       LyricLine(time: const Duration(seconds: 15), text: '雨后有车驶来 驶过暮色苍白'),
@@ -877,10 +945,10 @@ final List<Track> toplistOriginTracks = [
     title: '南山南',
     artist: '马頔',
     album: '孤岛',
-    coverUrl: 'https://p1.music.126.net/Z5N7uTf4pE4G_0t2_1h2rw==/109951163254987654.jpg',
+    coverUrl: 'https://p2.music.126.net/g2k7rBYrW6wSmeYgrTNEcw==/109951164910334130.jpg',
     duration: const Duration(minutes: 5, seconds: 24),
     source: 'preset-flac',
-    audioUrl: 'http://music.nxinxz.com/kw.php?id=5886682&level=standard&type=mp3',
+    audioUrl: null,
     lyrics: [
       LyricLine(time: Duration.zero, text: '南山南 - 马頔'),
       LyricLine(time: const Duration(seconds: 22), text: '你在南方的艳阳里 大雪纷飞'),
@@ -933,24 +1001,24 @@ class RadioStation {
   });
 }
 
-/// 声音电台 16 大精选专属节目曲库 (涵盖白噪音、人文夜读、潮流音乐与智识播客)
+/// 声音电台 16 大精选专属节目曲库 (涵盖白噪音、人文夜读、潮流音乐与智识播客；均使用真实可访问封面与惰性解析音源)
 final List<RadioStation> presetRadioStations = [
   RadioStation(
     id: 'radio-1',
     title: '深夜治愈故事馆',
     sub: '伴你入眠的温暖声音',
     category: '人文夜话',
-    coverUrl: 'https://p2.music.126.net/4F6Z_923J-x_9tQeQ-3w1g==/109951166123456789.jpg',
+    coverUrl: 'https://p2.music.126.net/g2k7rBYrW6wSmeYgrTNEcw==/109951164910334130.jpg',
     listeners: '24.8万在听',
     track: Track(
       id: 'radio-track-1',
       title: '伴月入眠 · 晚安夜读',
       artist: '深夜治愈故事馆',
       album: '月光下的人文陪伴',
-      coverUrl: 'https://p1.music.126.net/6y-UleORITEDbvrOLAL-vQ==/109951164803975765.jpg',
+      coverUrl: 'https://p2.music.126.net/g2k7rBYrW6wSmeYgrTNEcw==/109951164910334130.jpg',
       duration: const Duration(minutes: 6, seconds: 12),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=383023&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '伴月入眠 · 晚安夜读 - 深夜治愈故事馆'),
         LyricLine(time: const Duration(seconds: 10), text: '今晚无论你经历过什么，都请在这一刻卸下行囊'),
@@ -965,7 +1033,7 @@ final List<RadioStation> presetRadioStations = [
     title: '助眠白噪音与雨声',
     sub: '大自然沉浸式深度放松',
     category: '助眠白噪音',
-    coverUrl: 'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/df/5a/0a/df5a0aca-4dbe-ecb4-dec2-eafce5588e15/4711502630195.jpg/600x600bb.jpg',
     listeners: '68.2万在听',
     track: Track(
       id: 'radio-track-2',
@@ -975,7 +1043,7 @@ final List<RadioStation> presetRadioStations = [
       coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/df/5a/0a/df5a0aca-4dbe-ecb4-dec2-eafce5588e15/4711502630195.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 8, seconds: 20),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=383024&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '松针夜雨 · 深林空溪 - 自然声学实验室'),
         LyricLine(time: const Duration(seconds: 15), text: '【环境声学】细雨穿过针叶林，微风拂动树影'),
@@ -999,7 +1067,7 @@ final List<RadioStation> presetRadioStations = [
       coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/69/49/61/694961f3-1414-355e-66e4-9649ba13ec55/23UM1IM57770.rgb.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 7, seconds: 15),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=5886682&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '时代的回响 · 殿堂级摇滚溯源 - 乐话人文专栏'),
         LyricLine(time: const Duration(seconds: 14), text: '上世纪八十年代末，香港的霓虹灯火与地下录音棚'),
@@ -1023,7 +1091,7 @@ final List<RadioStation> presetRadioStations = [
       coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/8d/1a/7b/8d1a7b44-316f-7c7f-4380-935673fb697a/5056167175650.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 6, seconds: 45),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=228913&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '先锋访谈 · 声学算法与智能重塑 - 未来声音播客'),
         LyricLine(time: const Duration(seconds: 12), text: '当神经渲染与物理声卡发生碰撞'),
@@ -1037,17 +1105,17 @@ final List<RadioStation> presetRadioStations = [
     title: '潮汐与海浪清风',
     sub: '拂过海岸线的宁静白噪音',
     category: '助眠白噪音',
-    coverUrl: 'https://p1.music.126.net/14-m1Q6gL8k472fWjD2Vgw==/109951165039281729.jpg',
+    coverUrl: 'https://p1.music.126.net/ZCImSXenfmG1Fn-PhZ24KQ==/109951173104440659.jpg',
     listeners: '51.3万在听',
     track: Track(
       id: 'radio-track-5',
       title: '微光潮汐 · 蔚蓝夜浪',
       artist: '大自然声学录音组',
       album: '海岸白噪音漫游',
-      coverUrl: 'https://p1.music.126.net/14-m1Q6gL8k472fWjD2Vgw==/109951165039281729.jpg',
+      coverUrl: 'https://p1.music.126.net/ZCImSXenfmG1Fn-PhZ24KQ==/109951173104440659.jpg',
       duration: const Duration(minutes: 7, seconds: 40),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=383025&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '微光潮汐 · 蔚蓝夜浪 - 大自然声学录音组'),
         LyricLine(time: const Duration(seconds: 16), text: '浪花一次次漫上细软的沙滩，退去时留下轻缓的泡沫声'),
@@ -1060,17 +1128,17 @@ final List<RadioStation> presetRadioStations = [
     title: '篝火营地与壁炉微火',
     sub: '冬夜暖炉木柴噼啪轻响',
     category: '助眠白噪音',
-    coverUrl: 'https://p2.music.126.net/k9F2pD74M10Y3g-2g6n7Qg==/109951165123987114.jpg',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/58/8d/6d/588d6d61-fbac-148a-86bd-0030ce076ac1/23UM1IM57281.rgb.jpg/600x600bb.jpg',
     listeners: '38.6万在听',
     track: Track(
       id: 'radio-track-6',
       title: '山间木屋 · 暖意壁炉',
       artist: '声境声学实验室',
       album: '冬夜温热白噪音',
-      coverUrl: 'https://p2.music.126.net/k9F2pD74M10Y3g-2g6n7Qg==/109951165123987114.jpg',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/58/8d/6d/588d6d61-fbac-148a-86bd-0030ce076ac1/23UM1IM57281.rgb.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 8, seconds: 10),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=383026&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '山间木屋 · 暖意壁炉 - 声境声学实验室'),
         LyricLine(time: const Duration(seconds: 15), text: '木柴在火炉中轻脆爆裂，带来融融暖意'),
@@ -1082,17 +1150,17 @@ final List<RadioStation> presetRadioStations = [
     title: '漫步云端 · 爵士咖啡馆',
     sub: '午后随性摇摆与萨克斯',
     category: '潮流音乐',
-    coverUrl: 'https://p1.music.126.net/0iJc7kE0J8a1Q2w3E4r5tA==/109951165234567890.jpg',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/bf/f0/11/bff01142-f4f0-f9c4-f497-007f43e42783/BD0018-_-_Fall_In_Love_Songs.jpg/600x600bb.jpg',
     listeners: '47.2万在听',
     track: Track(
       id: 'radio-track-7',
       title: '蓝调微醺 · 慵懒午后',
       artist: '爵士三重奏乐队',
       album: '街角咖啡香调',
-      coverUrl: 'https://p1.music.126.net/0iJc7kE0J8a1Q2w3E4r5tA==/109951165234567890.jpg',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music115/v4/bf/f0/11/bff01142-f4f0-f9c4-f497-007f43e42783/BD0018-_-_Fall_In_Love_Songs.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 5, seconds: 50),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=141885&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '蓝调微醺 · 慵懒午后 - 爵士三重奏乐队'),
         LyricLine(time: const Duration(seconds: 12), text: '低音提琴随性行走，萨克斯缓缓流淌'),
@@ -1104,17 +1172,17 @@ final List<RadioStation> presetRadioStations = [
     title: '古典大师交响漫步',
     sub: '跨越世纪的巴赫与肖邦',
     category: '潮流音乐',
-    coverUrl: 'https://p2.music.126.net/aBcDeFgHiJkLmNoPqRsTuV==/109951165345678901.jpg',
+    coverUrl: 'https://p1.music.126.net/STWQpRLgUBOcXQIDPoEL_A==/109951163533011733.jpg',
     listeners: '32.1万在听',
     track: Track(
       id: 'radio-track-8',
       title: '月光奏鸣曲 · 纯净琴音',
       artist: '爱乐乐团室内独奏组',
       album: '古典慢调殿堂',
-      coverUrl: 'https://p2.music.126.net/aBcDeFgHiJkLmNoPqRsTuV==/109951165345678901.jpg',
+      coverUrl: 'https://p1.music.126.net/STWQpRLgUBOcXQIDPoEL_A==/109951163533011733.jpg',
       duration: const Duration(minutes: 6, seconds: 30),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=2884035&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '月光奏鸣曲 · 纯净琴音 - 爱乐乐团室内独奏组'),
         LyricLine(time: const Duration(seconds: 15), text: '黑白琴键在指尖跳跃，映照出皎洁的清辉'),
@@ -1126,17 +1194,17 @@ final List<RadioStation> presetRadioStations = [
     title: '赛博朋克深空电音',
     sub: '合成器浪潮与未来律动',
     category: '潮流音乐',
-    coverUrl: 'https://p1.music.126.net/SyBeRpUnK_10995116480397.jpg',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/cb/7b/a9/cb7ba903-b5f1-cc21-90db-7a81b7aa0997/724596951057.jpg/600x600bb.jpg',
     listeners: '28.9万在听',
     track: Track(
       id: 'radio-track-9',
       title: '霓虹夜驰 · 合成器波形',
       artist: '未来合成器工坊',
       album: '赛博浪潮 2077',
-      coverUrl: 'https://p1.music.126.net/SyBeRpUnK_10995116480397.jpg',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/cb/7b/a9/cb7ba903-b5f1-cc21-90db-7a81b7aa0997/724596951057.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 5, seconds: 15),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=1978921795&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '霓虹夜驰 · 合成器波形 - 未来合成器工坊'),
         LyricLine(time: const Duration(seconds: 14), text: '复古模拟滤波展开，节奏穿透雨夜的霓虹光影'),
@@ -1148,17 +1216,17 @@ final List<RadioStation> presetRadioStations = [
     title: 'ACG 动漫星空治愈',
     sub: '二次元纯音与物语物候',
     category: '潮流音乐',
-    coverUrl: 'https://p2.music.126.net/AcG_sTar_2026_mellow.jpg',
+    coverUrl: 'https://p2.music.126.net/diGAyEmpymX8G7JcnElncQ==/109951163699673355.jpg?param=300y300',
     listeners: '45.8万在听',
     track: Track(
       id: 'radio-track-10',
       title: '风之甬道 · 纯琴幻想',
       artist: '星空交响工作室',
       album: '吉卜力幻想交响曲',
-      coverUrl: 'https://p2.music.126.net/AcG_sTar_2026_mellow.jpg',
+      coverUrl: 'https://p2.music.126.net/diGAyEmpymX8G7JcnElncQ==/109951163699673355.jpg?param=300y300',
       duration: const Duration(minutes: 4, seconds: 55),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=71385702&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '风之甬道 · 纯琴幻想 - 星空交响工作室'),
         LyricLine(time: const Duration(seconds: 10), text: '清风拂过草甸，带来久违的纯净与感动'),
@@ -1170,17 +1238,17 @@ final List<RadioStation> presetRadioStations = [
     title: '华语金曲岁月留声机',
     sub: '时光倒流与黄金旋律',
     category: '人文夜话',
-    coverUrl: 'https://p1.music.126.net/GoLd_YeArs_8090_mellow.jpg',
+    coverUrl: 'https://p1.music.126.net/q6cm6Pk70YArijk1_QDoEg==/109951163984013003.jpg',
     listeners: '56.4万在听',
     track: Track(
       id: 'radio-track-11',
       title: '旧日足迹 · 岁月留声',
       artist: '怀旧黑胶电台',
       album: '光辉岁月四十年',
-      coverUrl: 'https://p1.music.126.net/GoLd_YeArs_8090_mellow.jpg',
+      coverUrl: 'https://p1.music.126.net/q6cm6Pk70YArijk1_QDoEg==/109951163984013003.jpg',
       duration: const Duration(minutes: 5, seconds: 40),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=4395559&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '旧日足迹 · 岁月留声 - 怀旧黑胶电台'),
         LyricLine(time: const Duration(seconds: 12), text: '熟悉的旋律响起，唤醒尘封多年的温热回忆'),
@@ -1192,17 +1260,17 @@ final List<RadioStation> presetRadioStations = [
     title: '极简主义冥想脑波',
     sub: 'Alpha 节律与深度内省',
     category: '助眠白噪音',
-    coverUrl: 'https://p2.music.126.net/mEdI_tAtIon_bRaIn_mellow.jpg',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/8c/47/86/8c47862d-e254-8b49-30cf-d1f05ebba05b/23UM1IM56855.rgb.jpg/600x600bb.jpg',
     listeners: '37.9万在听',
     track: Track(
       id: 'radio-track-12',
       title: '深空空灵 · 脑波调谐',
       artist: '脑科学声学实验室',
       album: '禅意空灵冥想',
-      coverUrl: 'https://p2.music.126.net/mEdI_tAtIon_bRaIn_mellow.jpg',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/8c/47/86/8c47862d-e254-8b49-30cf-d1f05ebba05b/23UM1IM56855.rgb.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 9, seconds: 00),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=383027&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '深空空灵 · 脑波调谐 - 脑科学声学实验室'),
         LyricLine(time: const Duration(seconds: 20), text: '深长呼吸，感知当下每一刻的平静与定力'),
@@ -1214,17 +1282,17 @@ final List<RadioStation> presetRadioStations = [
     title: '城市漫步 · 独立民谣',
     sub: '木吉他与行走的故事',
     category: '潮流音乐',
-    coverUrl: 'https://p1.music.126.net/FoLk_CiTy_WaLk_mellow.jpg',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/10/ba/77/10ba77f4-47ae-8cb6-2913-cf49b78452b5/1..jpg/600x600bb.jpg',
     listeners: '33.2万在听',
     track: Track(
       id: 'radio-track-13',
       title: '远方的信笺 · 木吉他吟唱',
       artist: '行者民谣集',
       album: '远方的信',
-      coverUrl: 'https://p1.music.126.net/FoLk_CiTy_WaLk_mellow.jpg',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/10/ba/77/10ba77f4-47ae-8cb6-2913-cf49b78452b5/1..jpg/600x600bb.jpg',
       duration: const Duration(minutes: 4, seconds: 48),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=2884036&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '远方的信笺 · 木吉他吟唱 - 行者民谣集'),
         LyricLine(time: const Duration(seconds: 14), text: '一把木吉他，装满了说不尽的远方故事'),
@@ -1236,17 +1304,17 @@ final List<RadioStation> presetRadioStations = [
     title: '商业与创投深度播客',
     sub: '洞察商业本质与思维模型',
     category: '智识播客',
-    coverUrl: 'https://p2.music.126.net/vC_bUsIneSs_2026.jpg',
+    coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Video126/v4/01/f8/46/01f846cb-cac8-c363-a8c2-30f212204357/23UM1IM68172.crop.jpg/600x600bb.jpg',
     listeners: '21.5万在听',
     track: Track(
       id: 'radio-track-14',
       title: '深度对谈 · 科技商业化的破局之道',
       artist: '创智时代播客',
       album: '商业底层逻辑',
-      coverUrl: 'https://p2.music.126.net/vC_bUsIneSs_2026.jpg',
+      coverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Video126/v4/01/f8/46/01f846cb-cac8-c363-a8c2-30f212204357/23UM1IM68172.crop.jpg/600x600bb.jpg',
       duration: const Duration(minutes: 7, seconds: 10),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=228914&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '深度对谈 · 科技商业化的破局之道 - 创智时代播客'),
         LyricLine(time: const Duration(seconds: 15), text: '在不确定的浪潮中，探寻企业长期价值的核心支点'),
@@ -1258,17 +1326,17 @@ final List<RadioStation> presetRadioStations = [
     title: '心理学与内省独白',
     sub: '给心灵一个温柔的拥抱',
     category: '人文夜话',
-    coverUrl: 'https://p1.music.126.net/PsYcHoLogY_hEaLinG.jpg',
+    coverUrl: 'https://p3.music.126.net/OIWgfWdEaYcE4otKUnFQiw==/109951168978186672.jpg?param=300y300',
     listeners: '41.0万在听',
     track: Track(
       id: 'radio-track-15',
       title: '接纳不完美 · 自我疗愈之声',
       artist: '心语心声专栏',
       album: '温和的自省',
-      coverUrl: 'https://p1.music.126.net/PsYcHoLogY_hEaLinG.jpg',
+      coverUrl: 'https://p3.music.126.net/OIWgfWdEaYcE4otKUnFQiw==/109951168978186672.jpg?param=300y300',
       duration: const Duration(minutes: 6, seconds: 25),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=383028&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '接纳不完美 · 自我疗愈之声 - 心语心声专栏'),
         LyricLine(time: const Duration(seconds: 12), text: '允许自己偶尔疲惫，世界一直都在温柔等待你的释怀'),
@@ -1280,17 +1348,17 @@ final List<RadioStation> presetRadioStations = [
     title: '宇宙回响 · 深空脉冲',
     sub: '来自银河深处的射电声学',
     category: '助眠白噪音',
-    coverUrl: 'https://p2.music.126.net/CosMic_PuLsE_2026.jpg',
+    coverUrl: 'https://p4.music.126.net/r6W-zCnV-aduVn_PLZYuYg==/109951168529049969.jpg?param=300y300',
     listeners: '26.7万在听',
     track: Track(
       id: 'radio-track-16',
       title: '星云漂流 · 脉冲星回响',
       artist: '深空声学探索组',
       album: '银河射电声场',
-      coverUrl: 'https://p2.music.126.net/CosMic_PuLsE_2026.jpg',
+      coverUrl: 'https://p4.music.126.net/r6W-zCnV-aduVn_PLZYuYg==/109951168529049969.jpg?param=300y300',
       duration: const Duration(minutes: 8, seconds: 45),
       source: 'podcast-station',
-      audioUrl: 'http://music.nxinxz.com/kw.php?id=383029&level=standard&type=mp3',
+      audioUrl: null,
       lyrics: [
         LyricLine(time: Duration.zero, text: '星云漂流 · 脉冲星回响 - 深空声学探索组'),
         LyricLine(time: const Duration(seconds: 18), text: '射电望远镜捕捉到的遥远脉冲，在静谧深空中永恒回荡'),

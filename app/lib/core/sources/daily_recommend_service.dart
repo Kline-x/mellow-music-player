@@ -169,22 +169,21 @@ class DailyRecommendService extends ChangeNotifier {
     return _cachedTracks;
   }
 
-  /// 同步获取（若缓存有效则立即返回，若为空则静默触发异步加载）
+  /// 同步获取（若缓存有效则立即返回；若缓存为空或跨天则在非测试环境自动调度异步补齐并返回兜底）
   List<Track> getDailyRecommendTracks({int limit = 28}) {
     final dateKey = getEffectiveDateKey();
     if (_cachedTracks.isNotEmpty && _cachedDateKey == dateKey) {
       return _cachedTracks.take(limit).toList();
     }
-    // 离线无网或缓存为空时由已知优质曲库兜底，保证任何模式秒开
-    if (_cachedTracks.isEmpty) {
-      final pool = getAllKnownTracks();
-      if (pool.isNotEmpty) {
-        return pool.take(limit).toList();
-      }
+    // 若当日尚无有效缓存，优先触发后台非阻塞异步抓取（避免在 build() 期间同步 notifyListeners）
+    if (!Platform.environment.containsKey('FLUTTER_TEST') && !_isLoading) {
+      Future.microtask(() => getDailyRecommendTracksAsync(limit: limit));
     }
-    // 触发异步补齐
-    getDailyRecommendTracksAsync(limit: limit);
-    return _cachedTracks.take(limit).toList();
+    if (_cachedTracks.isNotEmpty) {
+      return _cachedTracks.take(limit).toList();
+    }
+    final pool = getAllKnownTracks();
+    return pool.take(limit).toList();
   }
 
   @override
