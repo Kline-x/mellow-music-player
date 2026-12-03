@@ -1,6 +1,8 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../core/audio/audio_player_service.dart';
+import '../../core/audio/track_model.dart';
 import '../../core/sources/online_music_service.dart';
 import '../../core/sources/scenario_playlist_service.dart';
 import '../../design_system/mellow_image.dart';
@@ -44,6 +46,7 @@ class PlaylistDetailDialog extends StatefulWidget {
 }
 
 class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
+  final ScrollController _scrollController = ScrollController();
   late ImportedPlaylist _currentPlaylist;
   bool _isLoading = false;
   String? _errorMessage;
@@ -55,6 +58,12 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
     if (_currentPlaylist.tracks.isEmpty) {
       _loadTracks();
     }
+  }
+
+  @override
+  void dispose() {
+    _scrollController.dispose();
+    super.dispose();
   }
 
   Future<void> _loadTracks() async {
@@ -91,8 +100,10 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
-    final player = context.watch<AudioPlayerService>();
+    final player = context.read<AudioPlayerService>();
     final isDark = theme.isDarkMode;
+    final size = MediaQuery.sizeOf(context);
+    final safePadding = MediaQuery.paddingOf(context);
 
     final content = Container(
       decoration: BoxDecoration(
@@ -140,12 +151,12 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
                   borderRadius: MellowRadii.borderR16,
                   child: MellowImage(
                     url: _currentPlaylist.coverUrl,
-                    width: 90,
-                    height: 90,
+                    width: size.width < 380 ? 74 : 90,
+                    height: size.width < 380 ? 74 : 90,
                     fit: BoxFit.cover,
                   ),
                 ),
-                const SizedBox(width: 16),
+                const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
@@ -232,7 +243,7 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
 
           const Divider(height: 1, thickness: 0.6),
 
-          // 歌曲明细列表区
+          // 歌曲明细列表区（固定行高 SliverFixedExtentList 惰性虚拟化）
           Expanded(
             child: _isLoading
                 ? const Center(
@@ -257,87 +268,32 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
                           ),
                         ),
                       )
-                    : ListView.separated(
-                        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                        itemCount: _currentPlaylist.tracks.length,
-                        separatorBuilder: (_, __) => const SizedBox(height: 4),
-                        itemBuilder: (context, index) {
-                          final track = _currentPlaylist.tracks[index];
-                          final isPlayingThis = player.currentTrack?.id == track.id;
-
-                          return SoftCard(
-                            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-                            borderRadius: MellowRadii.borderR12,
-                            onTap: () {
-                              player.playPlaylist(_currentPlaylist.tracks, startIndex: index);
-                            },
-                            child: Row(
-                              children: [
-                                SizedBox(
-                                  width: 28,
-                                  child: isPlayingThis
-                                      ? Icon(Icons.volume_up_rounded, color: theme.accentColor, size: 18)
-                                      : Text(
-                                          '${index + 1}'.padLeft(2, '0'),
-                                          style: TextStyle(
-                                            fontSize: 12,
-                                            fontWeight: FontWeight.bold,
-                                            color: theme.textMuted,
-                                          ),
-                                        ),
-                                ),
-                                ClipRRect(
-                                  borderRadius: BorderRadius.circular(6),
-                                  child: MellowImage(
-                                    url: track.coverUrl,
-                                    width: 38,
-                                    height: 38,
-                                    fit: BoxFit.cover,
-                                  ),
-                                ),
-                                const SizedBox(width: 12),
-                                Expanded(
-                                  child: Column(
-                                    crossAxisAlignment: CrossAxisAlignment.start,
-                                    children: [
-                                      Text(
-                                        track.title,
-                                        style: TextStyle(
-                                          fontSize: 13.5,
-                                          fontWeight: isPlayingThis ? FontWeight.bold : FontWeight.w600,
-                                          color: isPlayingThis ? theme.accentColor : theme.textPrimary,
-                                        ),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                      const SizedBox(height: 2),
-                                      Text(
-                                        '${track.artist} · ${track.album.isNotEmpty ? track.album : "精选专辑"}',
-                                        style: TextStyle(fontSize: 11.5, color: theme.textSecondary),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ],
-                                  ),
-                                ),
-                                Text(
-                                  track.formattedDuration,
-                                  style: TextStyle(fontSize: 11.5, color: theme.textMuted),
-                                ),
-                                const SizedBox(width: 6),
-                                IconButton(
-                                  icon: Icon(
-                                    player.isFavorite(track.id) ? Icons.favorite_rounded : Icons.favorite_border_rounded,
-                                    size: 18,
-                                    color: player.isFavorite(track.id) ? const Color(0xFFFF3366) : theme.textMuted,
-                                  ),
-                                  onPressed: () => player.toggleFavorite(track.id, track),
-                                  visualDensity: VisualDensity.compact,
-                                ),
-                              ],
+                    : CustomScrollView(
+                        controller: _scrollController,
+                        physics: const BouncingScrollPhysics(),
+                        slivers: [
+                          SliverPadding(
+                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            sliver: SliverFixedExtentList(
+                              itemExtent: 64.0,
+                              delegate: SliverChildBuilderDelegate(
+                                (context, index) {
+                                  final track = _currentPlaylist.tracks[index];
+                                  return Padding(
+                                    padding: const EdgeInsets.only(bottom: 4),
+                                    child: _PlaylistDetailTrackRow(
+                                      index: index,
+                                      track: track,
+                                      theme: theme,
+                                      onTap: () => player.playPlaylist(_currentPlaylist.tracks, startIndex: index),
+                                    ),
+                                  );
+                                },
+                                childCount: _currentPlaylist.tracks.length,
+                              ),
                             ),
-                          );
-                        },
+                          ),
+                        ],
                       ),
           ),
         ],
@@ -345,20 +301,130 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
     );
 
     if (widget.isBottomSheet) {
-      return SizedBox(
-        height: MediaQuery.of(context).size.height * 0.85,
-        child: content,
+      return SafeArea(
+        child: SizedBox(
+          height: size.height * 0.85,
+          child: content,
+        ),
       );
     }
 
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      elevation: 0,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 680, maxHeight: 620),
-        child: content,
+    return SafeArea(
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 680,
+            maxHeight: math.min(620, math.max(280, size.height - safePadding.vertical - 48)),
+          ),
+          child: content,
+        ),
       ),
+    );
+  }
+}
+
+class _PlaylistDetailTrackRow extends StatelessWidget {
+  final int index;
+  final Track track;
+  final ThemeProvider theme;
+  final VoidCallback onTap;
+
+  const _PlaylistDetailTrackRow({
+    required this.index,
+    required this.track,
+    required this.theme,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final player = context.read<AudioPlayerService>();
+
+    return Selector<AudioPlayerService, ({bool isPlayingThis, bool isFavorite})>(
+      selector: (_, p) => (
+        isPlayingThis: p.currentTrack?.id == track.id,
+        isFavorite: p.isFavorite(track.id),
+      ),
+      builder: (context, state, _) {
+        final isPlayingThis = state.isPlayingThis;
+        final isFavorite = state.isFavorite;
+
+        return SoftCard(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+          borderRadius: MellowRadii.borderR12,
+          onTap: onTap,
+          child: Row(
+            children: [
+              SizedBox(
+                width: 28,
+                child: isPlayingThis
+                    ? Icon(Icons.volume_up_rounded, color: theme.accentColor, size: 18)
+                    : Text(
+                        '${index + 1}'.padLeft(2, '0'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          color: theme.textMuted,
+                        ),
+                      ),
+              ),
+              ClipRRect(
+                borderRadius: BorderRadius.circular(6),
+                child: MellowImage(
+                  url: track.coverUrl,
+                  width: 38,
+                  height: 38,
+                  fit: BoxFit.cover,
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Text(
+                      track.title,
+                      style: TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: isPlayingThis ? FontWeight.bold : FontWeight.w600,
+                        color: isPlayingThis ? theme.accentColor : theme.textPrimary,
+                      ),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      '${track.artist} · ${track.album.isNotEmpty ? track.album : "精选专辑"}',
+                      style: TextStyle(fontSize: 11.5, color: theme.textSecondary),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 6),
+              Text(
+                track.formattedDuration,
+                style: TextStyle(fontSize: 11.5, color: theme.textMuted),
+              ),
+              const SizedBox(width: 4),
+              IconButton(
+                icon: Icon(
+                  isFavorite ? Icons.favorite_rounded : Icons.favorite_border_rounded,
+                  size: 18,
+                  color: isFavorite ? const Color(0xFFFF3366) : theme.textMuted,
+                ),
+                onPressed: () => player.toggleFavorite(track.id, track),
+                visualDensity: VisualDensity.compact,
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 }
