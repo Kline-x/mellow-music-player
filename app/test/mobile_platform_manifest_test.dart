@@ -3,7 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 
 void main() {
   group('移动端平台合规与发布配置测试 (Mobile Platform Manifest & Configuration)', () {
-    test('Android AndroidManifest.xml 包含后台音频、通知、明文局域网与 P2P 发现权限', () {
+    test('Android AndroidManifest.xml 与 network_security_config.xml 采用最小化受控明文白名单策略', () {
       final manifestFile = File('android/app/src/main/AndroidManifest.xml');
       expect(manifestFile.existsSync(), isTrue, reason: 'AndroidManifest.xml 必须存在');
 
@@ -26,8 +26,22 @@ void main() {
       expect(content.contains('android.permission.POST_NOTIFICATIONS'), isTrue);
       expect(content.contains('android.permission.MODIFY_AUDIO_SETTINGS'), isTrue);
 
-      // 支持局域网明文传输与音源加载
-      expect(content.contains('android:usesCleartextTraffic="true"'), isTrue);
+      // 安全策略收紧：禁用全局明文开关，改为受控的 network_security_config 最小白名单
+      expect(content.contains('android:usesCleartextTraffic="true"'), isFalse);
+      expect(
+        content.contains('android:networkSecurityConfig="@xml/network_security_config"'),
+        isTrue,
+      );
+
+      final netSecFile = File('android/app/src/main/res/xml/network_security_config.xml');
+      expect(netSecFile.existsSync(), isTrue, reason: 'network_security_config.xml 必须存在');
+      final netSecContent = netSecFile.readAsStringSync();
+      expect(netSecContent.contains('<base-config cleartextTrafficPermitted="false">'), isTrue);
+      expect(netSecContent.contains('<domain-config cleartextTrafficPermitted="true">'), isTrue);
+      expect(netSecContent.contains('localhost'), isTrue);
+      expect(netSecContent.contains('127.0.0.1'), isTrue);
+      expect(netSecContent.contains('kuwo.cn'), isTrue);
+      expect(netSecContent.contains('music.163.com'), isTrue);
     });
 
     test('Android build.gradle.kts 配置包含正确的 namespace 与 application ID', () {

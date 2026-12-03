@@ -8,6 +8,7 @@ import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/design_system/tokens.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
+import 'package:mellow_music/core/audio/player_backend.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
 import 'package:mellow_music/core/sources/online_music_service.dart';
 
@@ -234,6 +235,122 @@ void main() {
         StorageService.instance.getBlockedTrackIds(),
         contains('fm-fakeasync-1'),
       );
+    });
+
+    test('AudioPlayerService 队列与黑名单接入统一分片引擎及冷启恢复/清空验证', () async {
+      final shardDir = Directory.systemTemp.createTempSync('mellow_player_shard_');
+      addTearDown(() async {
+        await StorageService.instance.flushShards();
+        if (shardDir.existsSync()) {
+          shardDir.deleteSync(recursive: true);
+        }
+      });
+
+      SharedPreferences.setMockInitialValues({});
+      await StorageService.instance.init(null, shardDir.path);
+
+      final player1 = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      const q1 = Track(
+        id: 'queue-shard-1',
+        title: '分片队列曲目 1',
+        artist: '歌手 1',
+        album: '专辑 1',
+        coverUrl: '',
+        duration: Duration(minutes: 3),
+        audioUrl: 'https://example.com/q1.mp3',
+        lyrics: [LyricLine(time: Duration(seconds: 1), text: '队列写盘应剥离歌词文本')],
+      );
+      const q2 = Track(
+        id: 'queue-shard-2',
+        title: '分片队列曲目 2',
+        artist: '歌手 2',
+        album: '专辑 2',
+        coverUrl: '',
+        duration: Duration(minutes: 4),
+        audioUrl: 'https://example.com/q2.mp3',
+      );
+
+      player1.playPlaylist([q1, q2], startIndex: 1);
+      player1.blockTrack('blocked-shard-track-1');
+      await Future<void>.delayed(Duration.zero);
+      await StorageService.instance.flushShards();
+
+      expect(StorageService.instance.getBlockedTrackIds(), contains('blocked-shard-track-1'));
+      expect(StorageService.instance.getPlaybackQueue().length, 2);
+      expect(StorageService.instance.getPlaybackQueueIndex(), 1);
+      final queueShardFile =
+          File(p.join(shardDir.path, ShardedFileStore.shardPlaybackQueue));
+      expect(queueShardFile.existsSync(), isTrue);
+      expect(queueShardFile.readAsStringSync(), isNot(contains('队列写盘应剥离歌词文本')));
+      player1.dispose();
+
+      // 冷启动恢复
+      final existingPrefs = await SharedPreferences.getInstance();
+      await StorageService.instance.init(existingPrefs, shardDir.path);
+      final player2 = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      expect(player2.blockedTrackIds, contains('blocked-shard-track-1'));
+      expect(player2.playlist.length, 2);
+      expect(player2.currentTrack?.id, 'queue-shard-2');
+
+      // 清空队列清理分片
+      player2.clearQueue();
+      await Future<void>.delayed(Duration.zero);
+      await StorageService.instance.flushShards();
+      expect(StorageService.instance.getPlaybackQueue(), isEmpty);
+      expect(queueShardFile.existsSync(), isFalse);
+      player2.dispose();
+    });
+
+    test('AudioPlayerService 兼容迁移旧版黑名单与队列快照键值并清理旧键', () async {
+      final legacyQueuePayload = jsonEncode({
+        'version': 1,
+        'currentIndex': 1,
+        'tracks': [
+          {
+            'id': 'legacy-q-1',
+            'title': '旧队列曲目 1',
+            'artist': '歌手 A',
+            'album': '专辑 A',
+            'coverUrl': '',
+            'durationMs': 180000,
+            'source': 'netease-online',
+            'audioUrl': 'https://www.soundhelix.com/examples/mp3/SoundHelix-Song-1.mp3',
+          },
+          {
+            'id': 'legacy-q-2',
+            'title': '旧队列曲目 2',
+            'artist': '歌手 B',
+            'album': '专辑 B',
+            'coverUrl': '',
+            'durationMs': 210000,
+            'source': 'netease-online',
+            'audioUrl': 'https://music.126.net/mock/ok.mp3',
+          },
+        ],
+      });
+
+      SharedPreferences.setMockInitialValues({
+        'mellow_blocked_track_ids_v1': ['legacy-blocked-1', '  '],
+        'mellow_last_queue_snapshot_v1': legacyQueuePayload,
+      });
+      await StorageService.instance.init();
+
+      final player = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      await Future<void>.delayed(Duration.zero);
+
+      expect(player.blockedTrackIds, equals({'legacy-blocked-1'}));
+      expect(StorageService.instance.getBlockedTrackIds(), equals({'legacy-blocked-1'}));
+      expect(StorageService.instance.prefs.containsKey('mellow_blocked_track_ids_v1'), isFalse);
+
+      expect(player.playlist.length, 2);
+      expect(player.currentTrack?.id, 'legacy-q-2');
+      // 毒化音频外链应被清洗置空，正常外链保留
+      expect(player.playlist[0].audioUrl, isNull);
+      expect(player.playlist[1].audioUrl, 'https://music.126.net/mock/ok.mp3');
+      expect(StorageService.instance.getPlaybackQueue().length, 2);
+      expect(StorageService.instance.getPlaybackQueueIndex(), 1);
+      expect(StorageService.instance.prefs.containsKey('mellow_last_queue_snapshot_v1'), isFalse);
+      player.dispose();
     });
   });
 }

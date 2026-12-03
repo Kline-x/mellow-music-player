@@ -973,6 +973,9 @@ class SyncSnapshot {
         eqManager.setBandGain(i, snapshot.equalizer.bandGains[i]);
       }
     }
+    // 同步内存态重低音与 3D 空间声场并实时下发原生 DSP，随后写回远端真实 updatedAt 防止被本地覆盖
+    eqManager.setBassBoostStrength(snapshot.equalizer.bassBoostStrength);
+    eqManager.setSpatializerStrength(snapshot.equalizer.spatializerStrength);
     await storage.saveEqualizerBassBoost(snapshot.equalizer.bassBoostStrength);
     await storage
         .saveEqualizerSpatializer(snapshot.equalizer.spatializerStrength);

@@ -1,8 +1,12 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
+import 'package:mellow_music/core/audio/player_backend.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
 import 'package:mellow_music/core/sources/online_music_service.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
@@ -20,27 +24,126 @@ import 'package:mellow_music/core/audio/equalizer_manager.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
+  late NeteaseMusicService prevNetease;
+  late ItunesMusicService prevItunes;
+  late bool prevKuwo;
+
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
     await StorageService.instance.init();
+
+    prevNetease = OnlineMusicService.neteaseService;
+    prevItunes = OnlineMusicService.itunesService;
+    prevKuwo = OnlineMusicService.enableKuwoSearch;
+
+    OnlineMusicService.enableKuwoSearch = false;
+    OnlineMusicService.clearUrlCache();
+    OnlineMusicService.neteaseService = NeteaseMusicService(
+      client: MockClient((request) async {
+        final path = request.url.path;
+        if (path.contains('/search/')) {
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'result': {
+                  'songs': List.generate(
+                    12,
+                    (i) => {
+                      'id': 185811 + i,
+                      'name': '周杰伦测试单曲 ${i + 1}',
+                      'duration': 240000,
+                      'artists': [
+                        {'name': '周杰伦'},
+                      ],
+                      'album': {'name': '离线专辑'},
+                    },
+                  ),
+                },
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        if (path.contains('/lyric')) {
+          return http.Response.bytes(
+            utf8.encode(jsonEncode({'lrc': {'lyric': '[00:00.00]离线歌词'}})),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode({
+              'code': 200,
+              'data': [
+                {
+                  'id': 160488,
+                  'url': 'https://music.126.net/mock/160488.mp3',
+                  'br': 320000,
+                  'code': 200,
+                  'type': 'mp3',
+                },
+              ],
+            }),
+          ),
+          200,
+          headers: {'content-type': 'application/json; charset=utf-8'},
+        );
+      }),
+    );
+    OnlineMusicService.itunesService = ItunesMusicService(
+      client: MockClient((_) async => http.Response(jsonEncode({'results': []}), 200)),
+    );
+  });
+
+  tearDown(() {
+    OnlineMusicService.neteaseService = prevNetease;
+    OnlineMusicService.itunesService = prevItunes;
+    OnlineMusicService.enableKuwoSearch = prevKuwo;
+    OnlineMusicService.clearUrlCache();
   });
 
   group('用户视角 E2E 验收 - 14 项体验缺陷全面回归', () {
-    test('ISSUE-13: 内置 33 首曲库全量注入真实可用高清音频流且全局索引寻轨可用', () {
+    test('ISSUE-13: 内置曲库彻底清除失效外链、合法 ID 隔离且注入直链后正常切歌播放', () async {
       final allTracks = getAllKnownTracks();
       expect(allTracks.length >= 33, isTrue);
       for (final track in allTracks) {
-        expect(track.audioUrl, isNotNull, reason: 'Track ${track.title} audioUrl should not be null');
-        expect(track.audioUrl!.startsWith('http'), isTrue);
+        expect(
+          track.audioUrl,
+          isNull,
+          reason: 'Track ${track.title} 预设模型不得携带失效死链 audioUrl',
+        );
+        expect(track.id.isNotEmpty, isTrue);
       }
 
+      // 合法 ID 隔离与索引映射校验
       final track1 = findKnownTrackById('track-1');
       expect(track1, isNotNull);
-      expect(track1!.title, '云水禅心');
+      expect(track1!.id, 'netease_160488');
+      expect(track1.title, '云水禅心');
 
       final trackNew = findKnownTrackById('chart-new-1');
       expect(trackNew, isNotNull);
       expect(trackNew!.artist, '郑润泽');
+      expect(trackNew.id, isNot(equals(track1.id)));
+
+      // 注入真实直链夹具后验证 InMemoryAudioPlayerBackend 正常切歌播放
+      final backend = InMemoryAudioPlayerBackend();
+      final player = AudioPlayerService(backend: backend);
+      addTearDown(player.dispose);
+
+      final playable1 = track1.copyWith(audioUrl: 'https://music.126.net/mock/160488.mp3');
+      final playable2 = trackNew.copyWith(audioUrl: 'https://music.126.net/mock/chart-new-1.mp3');
+      player.playPlaylist([playable1, playable2]);
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(player.isPlaying, isTrue);
+      expect(player.currentTrack?.id, playable1.id);
+
+      player.next();
+      await Future<void>.delayed(const Duration(milliseconds: 50));
+      expect(player.currentTrack?.id, playable2.id);
+      expect(backend.isPlaying, isTrue);
     });
 
     test('ISSUE-11: 收藏曲目跨曲库实体持久化，清空当前播放队列后收藏完好无损', () async {

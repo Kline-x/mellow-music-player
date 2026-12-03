@@ -1600,31 +1600,59 @@ class AudioPlayerService extends ChangeNotifier {
 
   void _loadBlockedTrackIds() {
     try {
-      final list = StorageService.instance.prefs.getStringList(_prefsBlockedTrackIdsKey);
-      if (list != null) {
+      final storage = StorageService.instance;
+      final prefs = storage.prefs;
+      final standardIds = storage.getBlockedTrackIds();
+      if (standardIds.isNotEmpty) {
         _blockedTrackIds
           ..clear()
-          ..addAll(list.where((e) => e.trim().isNotEmpty));
+          ..addAll(standardIds.map((e) => e.trim()).where((e) => e.isNotEmpty));
+        if (prefs.containsKey(_prefsBlockedTrackIdsKey)) {
+          unawaited(prefs.remove(_prefsBlockedTrackIdsKey));
+        }
+        return;
+      }
+
+      // 兼容迁移旧键：若标准键为空但旧键仍有残留数据时，迁入统一存储并清理旧键
+      final legacyList = prefs.getStringList(_prefsBlockedTrackIdsKey);
+      if (legacyList != null) {
+        final migrated = legacyList
+            .map((e) => e.trim())
+            .where((e) => e.isNotEmpty)
+            .toSet();
+        _blockedTrackIds
+          ..clear()
+          ..addAll(migrated);
+        if (migrated.isNotEmpty) {
+          unawaited(storage.saveBlockedTrackIds(Set<String>.from(migrated)));
+        }
+        unawaited(prefs.remove(_prefsBlockedTrackIdsKey));
+      } else {
+        _blockedTrackIds.clear();
       }
     } catch (_) {}
   }
 
   void _persistBlockedTrackIds() {
     try {
-      unawaited(
-        StorageService.instance.prefs.setStringList(
-          _prefsBlockedTrackIdsKey,
-          _blockedTrackIds.toList(),
-        ),
-      );
+      final storage = StorageService.instance;
+      final prefs = storage.prefs;
+      unawaited(storage.saveBlockedTrackIds(Set<String>.from(_blockedTrackIds)));
+      if (prefs.containsKey(_prefsBlockedTrackIdsKey)) {
+        unawaited(prefs.remove(_prefsBlockedTrackIdsKey));
+      }
     } catch (_) {}
   }
 
   void _persistQueueSnapshot() {
     try {
-      final prefs = StorageService.instance.prefs;
+      final storage = StorageService.instance;
+      final prefs = storage.prefs;
       if (_playlist.isEmpty) {
-        unawaited(prefs.remove(_prefsQueueSnapshotKey));
+        unawaited(storage.clearPlaybackQueue());
+        if (prefs.containsKey(_prefsQueueSnapshotKey)) {
+          unawaited(prefs.remove(_prefsQueueSnapshotKey));
+        }
         return;
       }
       var startOffset = 0;
@@ -1635,56 +1663,92 @@ class AudioPlayerService extends ChangeNotifier {
         }
       }
       final window = _playlist.skip(startOffset).take(_maxPersistedQueueTracks).toList();
-      final mappedIndex = (_currentIndex - startOffset).clamp(0, max(0, window.length - 1));
-      final payload = jsonEncode({
-        'version': 1,
-        'currentIndex': mappedIndex,
-        'tracks': window.map(_serializeTrackForQueue).toList(),
-      });
-      unawaited(prefs.setString(_prefsQueueSnapshotKey, payload));
+      final mappedIndex = (_currentIndex - startOffset).clamp(0, max(0, window.length - 1)).toInt();
+      unawaited(storage.savePlaybackQueue(window, currentIndex: mappedIndex));
+      if (prefs.containsKey(_prefsQueueSnapshotKey)) {
+        unawaited(prefs.remove(_prefsQueueSnapshotKey));
+      }
     } catch (_) {}
   }
 
   void _restoreQueueSnapshot() {
     try {
-      final raw = StorageService.instance.prefs.getString(_prefsQueueSnapshotKey);
-      if (raw == null || raw.isEmpty) return;
-      final decoded = jsonDecode(raw);
-      if (decoded is! Map<String, dynamic>) return;
-      final rawTracks = decoded['tracks'];
-      if (rawTracks is! List || rawTracks.isEmpty) return;
-      final restored = <Track>[];
-      for (final item in rawTracks) {
-        if (item is Map) {
-          final track = _deserializeTrackFromQueue(Map<String, dynamic>.from(item));
-          if (track != null) restored.add(track);
+      final storage = StorageService.instance;
+      final prefs = storage.prefs;
+      var restored = storage.getPlaybackQueue();
+      var savedIndex = storage.getPlaybackQueueIndex();
+
+      // 兼容迁移旧键：若分片/标准键为空但旧键仍有残留数据时，迁移至分片引擎并清理旧键
+      if (restored.isEmpty) {
+        final raw = prefs.getString(_prefsQueueSnapshotKey);
+        if (raw != null && raw.isNotEmpty) {
+          final decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            final rawTracks = decoded['tracks'];
+            if (rawTracks is List && rawTracks.isNotEmpty) {
+              final migrated = <Track>[];
+              for (final item in rawTracks) {
+                if (item is Map) {
+                  final track = _deserializeTrackFromQueue(Map<String, dynamic>.from(item));
+                  if (track != null) migrated.add(track);
+                }
+              }
+              if (migrated.isNotEmpty) {
+                restored = migrated;
+                savedIndex = (decoded['currentIndex'] as num?)?.toInt() ?? 0;
+                unawaited(
+                  storage.savePlaybackQueue(
+                    restored,
+                    currentIndex: savedIndex.clamp(0, restored.length - 1).toInt(),
+                  ),
+                );
+              }
+            }
+          }
+          unawaited(prefs.remove(_prefsQueueSnapshotKey));
+        }
+      } else if (prefs.containsKey(_prefsQueueSnapshotKey)) {
+        unawaited(prefs.remove(_prefsQueueSnapshotKey));
+      }
+
+      if (restored.isEmpty) return;
+
+      final sanitized = <Track>[];
+      for (final t in restored) {
+        if (t.id.isEmpty || t.title.isEmpty) continue;
+        final rawUrl = t.audioUrl;
+        if (rawUrl != null &&
+            (rawUrl.isEmpty || OnlineMusicService.isPoisonedAudioUrl(rawUrl))) {
+          sanitized.add(
+            Track(
+              id: t.id,
+              title: t.title,
+              artist: t.artist,
+              album: t.album,
+              coverUrl: t.coverUrl,
+              duration: t.duration,
+              source: t.source,
+              audioUrl: null,
+              localPath: t.localPath,
+              lyrics: t.lyrics,
+              isFavorite: t.isFavorite,
+              isPreview: t.isPreview,
+            ),
+          );
+        } else {
+          sanitized.add(t);
         }
       }
-      if (restored.isEmpty) return;
+      if (sanitized.isEmpty) return;
+
       _playlist
         ..clear()
-        ..addAll(restored);
-      final savedIndex = (decoded['currentIndex'] as num?)?.toInt() ?? 0;
-      _currentIndex = savedIndex.clamp(0, _playlist.length - 1);
+        ..addAll(sanitized);
+      _currentIndex = savedIndex.clamp(0, _playlist.length - 1).toInt();
       _isPlaying = false;
       _currentLoadedTrackId = null;
       _syncActiveLyricLine(Duration.zero, force: true);
     } catch (_) {}
-  }
-
-  static Map<String, dynamic> _serializeTrackForQueue(Track t) {
-    return {
-      'id': t.id,
-      'title': t.title,
-      'artist': t.artist,
-      'album': t.album,
-      'coverUrl': t.coverUrl,
-      'durationMs': t.duration.inMilliseconds,
-      'source': t.source,
-      'audioUrl': t.audioUrl,
-      'localPath': t.localPath,
-      'isPreview': t.isPreview,
-    };
   }
 
   static Track? _deserializeTrackFromQueue(Map<String, dynamic> json) {

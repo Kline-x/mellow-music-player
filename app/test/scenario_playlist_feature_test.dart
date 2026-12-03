@@ -8,6 +8,7 @@ import 'package:mellow_music/core/audio/track_model.dart';
 import 'package:mellow_music/core/sources/online_music_service.dart';
 import 'package:mellow_music/core/sources/scenario_playlist_service.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
+import 'package:mellow_music/design_system/mellow_image.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/navigation/desktop_scaffold.dart';
 import 'package:mellow_music/views/common/playlist_detail_dialog.dart';
@@ -16,6 +17,10 @@ import 'package:mellow_music/views/mobile/mobile_scenario_page.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() {
+    MellowImage.isInTest = true;
+  });
 
   group('场景歌单推荐与自由搜索全套测试 (Scenario Playlist Feature Tests)', () {
     late ThemeProvider themeProvider;
@@ -29,6 +34,13 @@ void main() {
       audioPlayerService = AudioPlayerService();
       equalizerManager = EqualizerManager();
       ScenarioPlaylistService.instance.clearCache();
+    });
+
+    tearDown(() {
+      audioPlayerService.pause();
+      audioPlayerService.dispose();
+      themeProvider.dispose();
+      equalizerManager.dispose();
     });
 
     Widget buildTestApp(Widget child) {

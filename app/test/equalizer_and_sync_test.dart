@@ -161,6 +161,66 @@ void main() {
       expect(eq.bandGains[9], 4.0);
     });
 
+    test('SYNC-2b: applyToAppState 实时联动低音/3D环绕 DSP 下发并严格保留远端 updatedAt', () async {
+      final player = AudioPlayerService();
+      final eq = EqualizerManager.instance;
+      final prevApplier = EqualizerManager.globalEffectsApplier;
+      final dispatched = <({bool enabled, double bassBoost, double spatializer})>[];
+      EqualizerManager.globalEffectsApplier = ({
+        required bool enabled,
+        required List<double> bandGainsDb,
+        required double bassBoost,
+        required double spatializer,
+      }) async {
+        dispatched.add((
+          enabled: enabled,
+          bassBoost: bassBoost,
+          spatializer: spatializer,
+        ));
+      };
+      addTearDown(() {
+        EqualizerManager.globalEffectsApplier = prevApplier;
+        player.dispose();
+      });
+
+      final remoteUpdatedAt = DateTime(2025, 11, 11, 8, 30, 0);
+      final externalSnapshot = SyncSnapshot(
+        version: '1.0.0',
+        deviceId: 'remote-node',
+        deviceName: 'Remote Node',
+        timestamp: remoteUpdatedAt,
+        equalizer: SyncEqualizerConfig(
+          isEnabled: true,
+          presetName: 'rock',
+          bandGains: const [4.5, 4.0, 3.0, 1.5, -0.5, 0.5, 2.5, 4.0, 4.5, 3.5],
+          bassBoostStrength: 0.72,
+          spatializerStrength: 0.85,
+          updatedAt: remoteUpdatedAt,
+        ),
+        playbackState: SyncPlaybackState.initial(),
+      );
+
+      await SyncSnapshot.applyToAppState(
+        externalSnapshot,
+        player: player,
+        eqManager: eq,
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      expect(eq.currentPreset, EqualizerPreset.rock);
+      expect(eq.bassBoostStrength, closeTo(0.72, 1e-6));
+      expect(eq.spatializerStrength, closeTo(0.85, 1e-6));
+      expect(StorageService.instance.getEqualizerBassBoost(), closeTo(0.72, 1e-6));
+      expect(StorageService.instance.getEqualizerSpatializer(), closeTo(0.85, 1e-6));
+      expect(
+        StorageService.instance.getEqualizerUpdatedAt(),
+        equals(remoteUpdatedAt.millisecondsSinceEpoch),
+      );
+      expect(dispatched, isNotEmpty);
+      expect(dispatched.last.bassBoost, closeTo(0.72, 1e-6));
+      expect(dispatched.last.spatializer, closeTo(0.85, 1e-6));
+    });
+
     test('SYNC-3: LWW (Last-Write-Wins) 智能合并算法', () {
       final baseTime = DateTime(2026, 3, 1, 10, 0);
       final earlierTime = baseTime.subtract(const Duration(hours: 2));
