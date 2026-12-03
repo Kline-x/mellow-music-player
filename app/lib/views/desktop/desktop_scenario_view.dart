@@ -100,7 +100,7 @@ class _DesktopScenarioPlaylistViewState extends State<DesktopScenarioPlaylistVie
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
-    final player = context.watch<AudioPlayerService>();
+    final player = context.read<AudioPlayerService>();
     final isDark = theme.isDarkMode;
 
     return ListView(
@@ -184,6 +184,7 @@ class _DesktopScenarioPlaylistViewState extends State<DesktopScenarioPlaylistVie
                           border: InputBorder.none,
                           isDense: true,
                         ),
+                        onChanged: (_) => setState(() {}),
                         onSubmitted: _onExecuteSearch,
                       ),
                     ),
@@ -369,14 +370,21 @@ class _DesktopScenarioPlaylistViewState extends State<DesktopScenarioPlaylistVie
         const SizedBox(height: 26),
 
         // 4. 场景歌单标题与统计指示
-        Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 12,
+          runSpacing: 8,
           children: [
             Row(
+              mainAxisSize: MainAxisSize.min,
               children: [
-                Text(
-                  '「$_activeKeyword」精选公开歌单',
-                  style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.textPrimary),
+                Flexible(
+                  child: Text(
+                    '「$_activeKeyword」精选公开歌单',
+                    style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.textPrimary),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
                 const SizedBox(width: 8),
                 Container(

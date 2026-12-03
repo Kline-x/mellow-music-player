@@ -202,6 +202,20 @@ Win32Window::MessageHandler(HWND hwnd,
       }
       return 0;
 
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+      UINT dpi = 96;
+      if (hwnd) {
+        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        dpi = FlutterDesktopGetDpiForMonitor(monitor);
+      }
+      const double scale_factor = dpi / 96.0;
+      // 强制桌面主窗口最小逻辑尺寸 880x600，防止窄视口布局挤压溢出
+      mmi->ptMinTrackSize.x = Scale(880, scale_factor);
+      mmi->ptMinTrackSize.y = Scale(600, scale_factor);
+      return 0;
+    }
+
     case WM_DPICHANGED: {
       auto newRectSize = reinterpret_cast<RECT*>(lparam);
       LONG newWidth = newRectSize->right - newRectSize->left;
