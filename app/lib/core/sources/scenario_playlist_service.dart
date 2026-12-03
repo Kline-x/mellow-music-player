@@ -152,24 +152,33 @@ class ScenarioPlaylistService extends ChangeNotifier {
   final Map<String, List<ImportedPlaylist>> _cache = {};
 
   /// 自由搜索或按场景关键词抓取公开歌单
+  /// [recordHistory] 用于区分场景标签点击与用户自由输入搜索（标签点击时可传 false，避免污染搜索历史）
   Future<List<ImportedPlaylist>> searchScenarioPlaylists(
     String keyword, {
     int limit = 30,
     int page = 1,
     bool forceRefresh = false,
+    bool recordHistory = true,
   }) async {
     final clean = keyword.trim();
     if (clean.isEmpty) return const [];
 
     final cacheKey = '$clean-$limit-$page';
     if (!forceRefresh && _cache.containsKey(cacheKey)) {
+      if (recordHistory) {
+        try {
+          await StorageService.instance.addScenarioSearchHistory(clean);
+        } catch (_) {}
+      }
       return _cache[cacheKey]!;
     }
 
-    // 记录场景搜索历史
-    try {
-      await StorageService.instance.addScenarioSearchHistory(clean);
-    } catch (_) {}
+    // 仅记录到独立场景搜索历史，绝不污染全局用户个人音乐搜索历史 (addSearchHistory)
+    if (recordHistory) {
+      try {
+        await StorageService.instance.addScenarioSearchHistory(clean);
+      } catch (_) {}
+    }
 
     // 单测环境离线隔离夹具：保证 0 网络依赖并满足特定场景断言
     if (Platform.environment.containsKey('FLUTTER_TEST')) {

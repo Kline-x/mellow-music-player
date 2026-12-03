@@ -1,3 +1,4 @@
+import 'dart:convert';
 import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -9,10 +10,10 @@ import 'online_music_service.dart';
 /// 落雪官方内置聚合音源驱动器 (LX Official Builtin Source Driver)
 ///
 /// 参考落雪音乐 (LX-Music) 与 AlgerMusicPlayer 的官方聚合架构设计：
-/// 1. 开箱即用：内置多平台真实直连网络驱动 (网易云、酷我、iTunes 等)；
-/// 2. 真实物理发声：彻底杜绝虚构 CDN 直链，直连官方公开接口拉取 128k / 320k / 无损物理音频流；
-/// 3. 智能阶梯降级：遵循 flac24bit -> flac -> 320k -> 128k 降级链路；
-/// 4. 动态歌词与排行榜：直连百万官方真实歌词库与四大官方巅峰榜单。
+/// 1. 开箱即用：内置多平台真实直连网络驱动 (网易云、酷我)；
+/// 2. 真实物理发声：彻底杜绝虚构 CDN 直链，直连官方公开接口拉取真实物理音频流；
+/// 3. 单向独立调度：严禁反向回调 OnlineMusicService.resolvePlayableAudioUrl 形成递归环；
+/// 4. 动态歌词与排行榜：直连官方真实歌词库与四大官方巅峰榜单。
 class LxOfficialSourceDriver implements LxSourceDriver {
   @override
   final LxSourceMetadata metadata;
@@ -26,7 +27,7 @@ class LxOfficialSourceDriver implements LxSourceDriver {
         metadata = const LxSourceMetadata(
           id: 'lx_official_builtin',
           name: '落雪官方内置音源 (多平台聚合)',
-          description: '开箱即用 · 内置落雪标准多平台真实直连引擎 (网易云/酷我/iTunes)，支持音质动态阶梯降级',
+          description: '开箱即用 · 内置落雪标准多平台真实直连引擎 (网易云/酷我)，支持音质动态阶梯降级',
           version: '2.5.0',
           author: 'LX Music & Mellow Community',
           homepage: 'https://github.com/lyswhut/lx-music-desktop',
@@ -84,10 +85,8 @@ class LxOfficialSourceDriver implements LxSourceDriver {
 
   @override
   Future<String?> getMusicUrl(LxSongInfo song, AudioQuality quality) async {
-    final cleanId = song.id.replaceAll('netease_', '').replaceAll('kuwo_', '');
-
-    // 1. 若为网易云曲目或通用曲目，优先请求真实网易云高品质直链
-    final neId = NeteaseMusicService.pureSongId(song.songMid.isNotEmpty ? song.songMid : cleanId);
+    // 1. 若为网易云曲目或具备纯数字 ID，直接请求网易云增强取流接口
+    final neId = NeteaseMusicService.pureSongId(song.songMid.isNotEmpty ? song.songMid : song.id);
     if (neId != null) {
       try {
         final res = await _neteaseService.resolveStreamUrl(
@@ -95,53 +94,94 @@ class LxOfficialSourceDriver implements LxSourceDriver {
           quality: NeteaseMusicService.neteaseQualityFor(quality),
         );
         if (res.isPlayable && res.url != null && res.url!.isNotEmpty) {
-          return res.url!;
+          return OnlineMusicService.upgradeToSecureUrl(res.url!);
         }
       } catch (e) {
-        debugPrint('[LxOfficialSourceDriver] 网易云取流重试: $e');
+        debugPrint('[LxOfficialSourceDriver] 网易云直连取流异常: $e');
       }
     }
 
-    // 2. 尝试通过聚合引擎跨平台 Fallback 真实音频流
+    // 2. 直接通过持有的 _client 请求酷我公开直链接口（严禁反向调用 OnlineMusicService.resolvePlayableAudioUrl 成环）
+    if (song.id.startsWith('kw_') || song.source == 'kw') {
+      final kwMid = song.id.startsWith('kw_')
+          ? song.id.substring(3).trim()
+          : song.songMid.replaceAll('kw_', '').trim();
+      final direct = await _fetchKuwoDirectUrl(kwMid);
+      if (direct != null && direct.isNotEmpty) {
+        return direct;
+      }
+    }
+
+    final keyword = '${song.title} ${song.artist}'.trim();
+    if (keyword.isNotEmpty) {
+      // 2.1 按标题+歌手直接检索酷我并取直链
+      try {
+        final searchUri = Uri.parse(
+          'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(keyword)}&pn=0&rn=3&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1',
+        );
+        final searchResp = await _client.get(
+          searchUri,
+          headers: const {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
+        ).timeout(const Duration(seconds: 3));
+        if (searchResp.statusCode == 200) {
+          final data = jsonDecode(utf8.decode(searchResp.bodyBytes));
+          final songs = data['abslist'] as List?;
+          if (songs != null && songs.isNotEmpty && songs.first is Map) {
+            final rawMid = (songs.first['DC_TARGETID'] ?? songs.first['MUSICRID'] ?? '').toString();
+            final mid = rawMid.replaceAll('MUSIC_', '').trim();
+            final direct = await _fetchKuwoDirectUrl(mid);
+            if (direct != null && direct.isNotEmpty) {
+              return direct;
+            }
+          }
+        }
+      } catch (_) {}
+    }
+
+    return null;
+  }
+
+  Future<String?> _fetchKuwoDirectUrl(String mid) async {
+    if (mid.isEmpty) return null;
     try {
-      final fallbackUrl = await OnlineMusicService.resolvePlayableAudioUrl(
-        song.title,
-        song.artist,
-        trackId: song.id,
-        forceRefresh: true,
+      final antiUri = Uri.parse(
+        'http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=$mid&format=mp3&response=url',
       );
-      if (fallbackUrl != null && fallbackUrl.isNotEmpty) {
-        return fallbackUrl;
+      final resp = await _client.get(
+        antiUri,
+        headers: const {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
+      ).timeout(const Duration(seconds: 3));
+      if (resp.statusCode == 200) {
+        final url = resp.body.trim();
+        if ((url.startsWith('http://') || url.startsWith('https://')) &&
+            !OnlineMusicService.isPoisonedAudioUrl(url)) {
+          return OnlineMusicService.upgradeToSecureUrl(url);
+        }
       }
-    } catch (e) {
-      debugPrint('[LxOfficialSourceDriver] 跨源聚合取流异常: $e');
-    }
-
+    } catch (_) {}
     return null;
   }
 
   @override
   Future<LxLyricResult?> getLyric(LxSongInfo song) async {
     try {
-      final cleanId = song.id.replaceAll('netease_', '');
-      final lyricLines = await OnlineMusicService.fetchTrackLyric(
-        cleanId,
-        title: song.title,
-        artist: song.artist,
-      );
-      if (lyricLines.isNotEmpty) {
-        final lyricStr = lyricLines.map((l) {
-          final m = l.time.inMinutes.toString().padLeft(2, '0');
-          final s = (l.time.inSeconds % 60).toString().padLeft(2, '0');
-          final ms = ((l.time.inMilliseconds % 1000) ~/ 10).toString().padLeft(2, '0');
-          return '[$m:$s.$ms]${l.text}';
-        }).join('\n');
-        return LxLyricResult(songId: song.id, lyric: lyricStr);
+      final neId = NeteaseMusicService.pureSongId(song.id);
+      if (neId != null) {
+        final lyricLines = await _neteaseService.fetchLyric(neId);
+        if (lyricLines.isNotEmpty) {
+          final lyricStr = lyricLines.map((l) {
+            final m = l.time.inMinutes.toString().padLeft(2, '0');
+            final s = (l.time.inSeconds % 60).toString().padLeft(2, '0');
+            final ms = ((l.time.inMilliseconds % 1000) ~/ 10).toString().padLeft(2, '0');
+            return '[$m:$s.$ms]${l.text}';
+          }).join('\n');
+          return LxLyricResult(songId: song.id, lyric: lyricStr);
+        }
       }
     } catch (e) {
       debugPrint('[LxOfficialSourceDriver] 获取歌词异常: $e');
     }
-    return LxLyricResult(songId: song.id, lyric: '[00:00.00]${song.title} - ${song.artist}\n[00:02.00]暂无滚动歌词');
+    return null;
   }
 
   @override
@@ -150,7 +190,7 @@ class LxOfficialSourceDriver implements LxSourceDriver {
     if (cover != null && cover.isNotEmpty && cover.startsWith('http')) {
       return cover;
     }
-    return 'https://p1.music.126.net/Z5N7uTf4pE4G_0t2_1h2rw==/109951163254987654.jpg';
+    return NeteaseMusicService.fallbackCovers.first;
   }
 
   @override

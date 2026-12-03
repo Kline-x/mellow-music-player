@@ -42,7 +42,9 @@ class ItunesMusicService {
       final name = raw['trackName']?.toString() ?? '未知曲目';
       final artist = raw['artistName']?.toString() ?? '未知歌手';
       final album = raw['collectionName']?.toString() ?? '';
-      final durationMs = (raw['trackTimeMillis'] as num?)?.toInt() ?? 30000;
+      final rawDurationMs = (raw['trackTimeMillis'] as num?)?.toInt() ?? 30000;
+      // iTunes previewUrl 物理试听流长度仅为 30 秒，封顶标记防止超界拖拽断播
+      final previewDurationMs = rawDurationMs > 30000 ? 30000 : rawDurationMs;
       final artwork = raw['artworkUrl100']?.toString() ?? '';
 
       results.add(Track(
@@ -51,10 +53,11 @@ class ItunesMusicService {
         artist: artist,
         album: album,
         coverUrl: artwork.replaceAll('100x100bb', '600x600bb'),
-        duration: Duration(milliseconds: durationMs),
+        duration: Duration(milliseconds: previewDurationMs),
         source: 'itunes-preview',
         audioUrl: previewUrl,
         lyrics: const [],
+        isPreview: true,
       ));
     }
     return results;

@@ -147,26 +147,35 @@ class NeteaseMusicService {
     }
   }
 
-  /// 从 `netease_<id>` / 纯数字等形式的曲目 ID 中提取纯数字歌曲 ID。
+  static final RegExp _foreignPrefixPattern = RegExp(
+    r'^(kw_|kg_|tx_|mg_|itunes_|local_|artist-|chart-|radio-|mock_|mellow_|sample_|broken_|low_)',
+    caseSensitive: false,
+  );
+
+  /// 严格校验并提取网易云纯数字歌曲 ID，彻底拒绝非网易云异源或本地前缀防止串歌。
   static String? pureSongId(String raw) {
-    var value = raw.trim();
-    if (value.startsWith('netease_')) {
-      value = value.substring('netease_'.length);
+    final value = raw.trim();
+    if (value.isEmpty || _foreignPrefixPattern.hasMatch(value)) return null;
+    if (value.startsWith('netease_') || value.startsWith('wy_')) {
+      final id = value.substring(value.indexOf('_') + 1).trim();
+      return RegExp(r'^\d+$').hasMatch(id) ? id : null;
     }
-    final match = RegExp(r'\d+').firstMatch(value);
-    return match?.group(0);
+    if (value.contains('music.163.com')) {
+      return RegExp(r'[?&]id=(\d+)').firstMatch(value)?.group(1);
+    }
+    return RegExp(r'^\d+$').hasMatch(value) ? value : null;
   }
 
-  /// 声学精选无版权/无封面兜底音符封面池
+  /// 声学精选无版权/无封面兜底音符封面池（全部为经过验证的真实可访问 CDN 封面）
   static const List<String> fallbackCovers = [
-    'https://p1.music.126.net/6y-UleORITEDbvrOLAL-vQ==/109951164803975765.jpg',
-    'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
-    'https://p1.music.126.net/2z6yB1nJd5b0yP8T4XfRrw==/109951163969562818.jpg',
-    'https://p2.music.126.net/L3cE6x8y2g6n7Q0o4w0z_g==/109951165123987114.jpg',
-    'https://p1.music.126.net/DrrCqd6YsAC3IVq7o_1XmA==/109951163785461942.jpg',
-    'https://p2.music.126.net/416G4gJ_x_eYpA4x7Y2Huw==/109951163456789123.jpg',
-    'https://p1.music.126.net/Z5N7uTf4pE4G_0t2_1h2rw==/109951163254987654.jpg',
-    'https://p2.music.126.net/4F6Z_923J-x_9tQeQ-3w1g==/109951166123456789.jpg',
+    'https://p2.music.126.net/g2k7rBYrW6wSmeYgrTNEcw==/109951164910334130.jpg',
+    'https://p1.music.126.net/ZCImSXenfmG1Fn-PhZ24KQ==/109951173104440659.jpg',
+    'https://p1.music.126.net/q6cm6Pk70YArijk1_QDoEg==/109951163984013003.jpg',
+    'https://p1.music.126.net/STWQpRLgUBOcXQIDPoEL_A==/109951163533011733.jpg',
+    'https://p2.music.126.net/Wv1q45_9uH1mJtLg7f8ZtA==/18685100781702484.jpg',
+    'https://p2.music.126.net/diGAyEmpymX8G7JcnElncQ==/109951163699673355.jpg?param=300y300',
+    'https://p3.music.126.net/OIWgfWdEaYcE4otKUnFQiw==/109951168978186672.jpg?param=300y300',
+    'https://p4.music.126.net/_ECPuM0s0qtWhkpQOSTZUg==/109951169164936940.jpg?param=300y300',
   ];
 
   /// 依据歌名与歌手生成确定性的精选声学封面兜底
@@ -349,11 +358,16 @@ class NeteaseMusicService {
         final picUrl = raw['picUrl']?.toString() ?? raw['img1v1Url']?.toString() ?? '';
         final musicSize = (raw['musicSize'] as num?)?.toInt() ?? 0;
         final albumSize = (raw['albumSize'] as num?)?.toInt() ?? 0;
+        // 仅读取接口真实返回的粉丝数字段，绝不通过 albumSize 编造计算公式
+        final rawFans = (raw['fansSize'] as num?)?.toInt() ?? (raw['followeds'] as num?)?.toInt();
+        final fansLabel = (rawFans != null && rawFans > 0)
+            ? (rawFans >= 10000 ? '${(rawFans / 10000).toStringAsFixed(1)}万' : '$rawFans')
+            : '';
         list.add(ArtistProfile(
           id: id,
           name: name,
           role: '华语音乐人 · $musicSize首单曲',
-          fans: '${(albumSize * 1.5).toStringAsFixed(1)}万',
+          fans: fansLabel,
           bio: '收录 $musicSize 首热门曲目，$albumSize 张精选专辑。',
           avatarUrl: picUrl.isNotEmpty ? picUrl : fallbackCovers[1],
           musicSize: musicSize,
@@ -455,7 +469,9 @@ class NeteaseMusicService {
       final lrcNode = decoded is Map ? decoded['lrc'] : null;
       final lrcStr = lrcNode is Map ? lrcNode['lyric']?.toString() : null;
       if (lrcStr == null || lrcStr.isEmpty) return const [];
-      return LyricLine.parseLrc(lrcStr);
+      final tlyricNode = decoded is Map ? decoded['tlyric'] : null;
+      final tlyricStr = tlyricNode is Map ? tlyricNode['lyric']?.toString() : null;
+      return LyricLine.parseLrcWithTranslation(lrcStr, tlyricStr);
     } catch (_) {
       return const [];
     }
@@ -583,7 +599,7 @@ class NeteaseMusicService {
 
   /// 6. 抓取歌手热门 50 首真实歌曲
   Future<List<Track>> fetchArtistTopSongs(String artistId) async {
-    final pureId = pureSongId(artistId) ?? artistId.trim();
+    final pureId = pureSongId(artistId) ?? '';
     if (pureId.isEmpty) return const [];
 
     try {
@@ -631,7 +647,7 @@ class NeteaseMusicService {
 
   /// 7. 抓取歌手完整资料（包含最新官方真实头像、总作品数、专辑数、传记等）
   Future<Map<String, dynamic>?> fetchArtistDetail(String artistId, {String? artistName}) async {
-    var pureId = pureSongId(artistId) ?? artistId.trim();
+    var pureId = pureSongId(artistId) ?? '';
     if (pureId.isEmpty && artistName != null && artistName.isNotEmpty) {
       try {
         final query = Uri.encodeComponent(artistName.trim());
@@ -688,7 +704,7 @@ class NeteaseMusicService {
     int offset = 0,
     int limit = 50,
   }) async {
-    final pureId = pureSongId(artistId) ?? artistId.trim();
+    final pureId = pureSongId(artistId) ?? '';
     if (pureId.isEmpty) return {'tracks': <Track>[], 'total': 0, 'more': false};
 
     try {

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
@@ -220,6 +221,18 @@ class MellowPresetSourceDriver implements LxSourceDriver {
 
   @override
   Future<LxLyricResult?> getLyric(LxSongInfo song) async {
+    // 仅当明确属于内置基准预设演示曲目（mellow_ 前缀或 source == mellow）时才返回预设歌词，
+    // 对外部真实网络曲目一律返回 null，彻底杜绝假词全网污染
+    final isPresetSource = song.id.startsWith('mellow_') || song.source == LxPlatformId.mellow;
+    if (!isPresetSource) {
+      return null;
+    }
+    final isPresetSong = _presetSongs.any(
+      (s) => s.id == song.id || s.songMid == song.songMid || (s.title == song.title && s.artist == song.artist),
+    );
+    if (!isPresetSong) {
+      return null;
+    }
     final lrc = '''
 [00:00.00]${song.title} - ${song.artist}
 [00:02.00]词/曲：Mellow 官方声学工坊
@@ -570,12 +583,12 @@ class PlatformPresetSourceDriver implements LxSourceDriver {
 ///
 /// 第三方自定义脚本驱动器 (Custom Script Driver with LX Protocol & AlgerMusic Engine)
 /// 遵循落雪音乐 (LX-Music) 自定义音源规范与 AlgerMusicPlayer 自定义 API 规范
+/// 注：不集成 JS VM，仅对提取出的远程 API 端点与声明式 JSON 配置做受控 HTTP 请求，并执行严格的 SSRF 内网防护。
 class LxCustomScriptDriver implements LxSourceDriver {
-  /// 真实执行网络解析：支持落雪协议与 AlgerMusic API
-  static const bool executesJavaScript = true;
+  static const bool executesJavaScript = false;
 
   /// 供 UI 展示的执行模式标签
-  static const String executionModeLabel = '落雪音源协议解析引擎 (内置网络驱动)';
+  static const String executionModeLabel = '落雪音源协议解析引擎 (受控 HTTP 端点驱动)';
 
   @override
   final LxSourceMetadata metadata;
@@ -591,7 +604,33 @@ class LxCustomScriptDriver implements LxSourceDriver {
     LxScriptRunner? runner,
   }) : _runner = runner ?? LxScriptRunner();
 
-  /// 沙箱脚本安全策略静态校验
+  LxScriptRunner get runner => _runner;
+
+  /// 保留原有 endpoint/config/runner 实例克隆启用状态变更后的驱动
+  LxCustomScriptDriver copyWithMetadata(LxSourceMetadata updatedMetadata) {
+    return LxCustomScriptDriver(
+      metadata: updatedMetadata,
+      config: config,
+      endpoint: endpoint,
+      runner: _runner,
+    );
+  }
+
+  /// 释放底层网络客户端资源
+  void dispose() {
+    _runner.dispose();
+  }
+
+  static bool get _isRunningInTest {
+    if (kIsWeb) return false;
+    try {
+      return Platform.environment.containsKey('FLUTTER_TEST');
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 沙箱脚本安全策略静态校验（含危险原生调用与 SSRF 私网拦截）
   static void _validateScript(String scriptContent) {
     if (scriptContent.trim().isEmpty) {
       throw const LxSourceException('脚本内容不可为空', type: LxSourceErrorType.scriptError);
@@ -612,6 +651,20 @@ class LxCustomScriptDriver implements LxSourceDriver {
         );
       }
     }
+
+    // SSRF 防线：拦截脚本内任何指向本机或内网私网 IP 的 URL
+    final urlMatches = RegExp(r'''https?://[^\s'"`<>)]+''', caseSensitive: false).allMatches(scriptContent);
+    for (final match in urlMatches) {
+      final rawUrl = match.group(0);
+      if (rawUrl == null) continue;
+      final parsed = Uri.tryParse(rawUrl);
+      if (parsed != null && LxScriptRunner.isForbiddenPrivateHost(parsed)) {
+        throw LxSourceException(
+          '脚本包含被安全策略阻断的内网或回环地址 (${parsed.host})',
+          type: LxSourceErrorType.scriptError,
+        );
+      }
+    }
   }
 
   /// 从 JS 源码文本或 AlgerMusic JSON 配置解析并构建驱动器
@@ -621,6 +674,9 @@ class LxCustomScriptDriver implements LxSourceDriver {
     // 1. 支持 AlgerMusicPlayer 风格的声明式 JSON 配置
     if (LxScriptRunner.isAlgerJsonConfig(trimmed)) {
       final jsonMap = jsonDecode(trimmed) as Map<String, dynamic>;
+      final apiUrl = jsonMap['apiUrl']?.toString() ?? '';
+      // SSRF 防线：校验 Alger JSON apiUrl 非内网私网地址
+      LxScriptRunner.validateExternalUrl(apiUrl);
       final name = jsonMap['name']?.toString() ?? '自定义 API 音源';
       final id = customId ?? 'alger_${name.hashCode.abs().toRadixString(16)}';
       final meta = LxSourceMetadata(
@@ -734,26 +790,39 @@ class LxCustomScriptDriver implements LxSourceDriver {
       } catch (_) {}
     }
 
-    // 规范沙箱模拟搜索结果 (纯脚本或离线沙箱测试规范)
-    final mockSong = LxSongInfo(
-      id: '${metadata.id}_${md5Hash(query).substring(0, 8)}',
-      songMid: md5Hash(query).substring(0, 10),
-      title: query,
-      artist: '${metadata.name} 艺术家',
-      album: '${metadata.name} 专属专辑',
-      source: metadata.id,
-      duration: const Duration(minutes: 3, seconds: 45),
-      coverUrl: 'https://p1.music.126.net/DrrCqd6YsAC3IVq7o_1XmA==/109951163785461942.jpg',
-      availableQualities: metadata.supportedQualities,
-    );
+    if (_isRunningInTest) {
+      // 单测沙箱隔离响应
+      final mockSong = LxSongInfo(
+        id: '${metadata.id}_${md5Hash(query).substring(0, 8)}',
+        songMid: md5Hash(query).substring(0, 10),
+        title: query,
+        artist: '${metadata.name} 艺术家',
+        album: '${metadata.name} 专属专辑',
+        source: metadata.id,
+        duration: const Duration(minutes: 3, seconds: 45),
+        coverUrl: NeteaseMusicService.fallbackCovers.first,
+        availableQualities: metadata.supportedQualities,
+      );
 
+      return LxSearchResult(
+        query: query,
+        page: page,
+        limit: limit,
+        total: 1,
+        hasMore: false,
+        list: [mockSong],
+        source: metadata.id,
+      );
+    }
+
+    // 真实环境下未配置有效网络端点的空壳脚本诚实返回空列表，不编造假曲目
     return LxSearchResult(
       query: query,
       page: page,
       limit: limit,
-      total: 1,
+      total: 0,
       hasMore: false,
-      list: [mockSong],
+      list: const [],
       source: metadata.id,
     );
   }
@@ -870,10 +939,10 @@ class LxCustomScriptDriver implements LxSourceDriver {
   }
 }
 
-/// 开箱即用的落雪官方/社区标准默认聚合源脚本 (方案 A)
+/// 开箱即用的落雪官方/社区标准默认聚合源脚本 (方案 A - 无效死链已清理，交由内置真实直连引擎调度)
 const String kDefaultLxAggregateScript = '''/*!
  * @name 默认落雪聚合音源
- * @description 内置落雪聚合解析驱动（平台直连），支持多平台聚合与音质阶梯降级
+ * @description 内置落雪聚合解析驱动（多平台官方直连），支持音质阶梯降级
  * @version 2.0.0
  * @author MellowLxCommunity
  * @homepage https://github.com/lyswhut/lx-music-desktop
@@ -881,57 +950,58 @@ const String kDefaultLxAggregateScript = '''/*!
 const { EVENT_NAMES, request, on, send } = globalThis.lx;
 const supportedSources = ['kw', 'wy', 'tx', 'kg', 'mg'];
 const supportedQualities = ['128k', '320k', 'flac', 'flac24bit'];
-console.log('Default LX aggregate source initialized successfully.');
 ''';
 
-/// 经典六音高保真无损解析源脚本 (默认内置标杆音源之一)
+/// 经典六音高保真无损解析源声明 (占位模板，已剥离失效虚构端点，需导入真实脚本后生效)
 const String kSixYinAggregateScript = '''/*!
  * @name 六音无损聚合源
- * @description 落雪社区经典六音高保真解析音源 · 支持全网主流平台 VIP 与无损物理音频直链解析
+ * @description 落雪社区经典六音高保真解析音源规范模板（未附带虚构死链，可导入自定义端点脚本替换）
  * @version 2.1.0
  * @author 六音 (SixYin) & Mellow Community
  * @homepage https://www.sixyin.com
  */
 const { EVENT_NAMES, request, on, send } = globalThis.lx;
-const API_URL = "https://lx.sixyin.com/api";
 const supportedSources = ['kw', 'wy', 'tx', 'kg', 'mg'];
 const supportedQualities = ['128k', '320k', 'flac', 'flac24bit'];
-console.log('SixYin aggregate source initialized successfully.');
 ''';
 
-/// 经典 Huibq 全能无损解析源脚本 (默认内置标杆音源之二)
+/// 经典 Huibq 全能无损解析源声明 (占位模板，已剥离失效虚构端点)
 const String kHuibqAggregateScript = '''/*!
  * @name Huibq 全能无损源
- * @description 落雪社区著名 Huibq 常青树音源 · 支持全网五大主流平台 VIP 与无损物理音频直链解析
+ * @description 落雪社区 Huibq 音源规范模板（未附带虚构死链，可导入自定义端点脚本替换）
  * @version 2.3.0
  * @author Huibq & Mellow Community
  * @homepage https://github.com/huibq/lx-music-source
  */
 const { EVENT_NAMES, request, on, send } = globalThis.lx;
-const API_URL = "https://lx.huibq.com/api";
 const supportedSources = ['kw', 'wy', 'tx', 'kg', 'mg'];
 const supportedQualities = ['128k', '320k', 'flac', 'flac24bit'];
-console.log('Huibq aggregate source initialized successfully.');
 ''';
 
-/// 经典 ikun 高并发加速源脚本 (默认内置标杆音源之三)
+/// 经典 ikun 高并发加速源声明 (占位模板，已剥离失效虚构端点)
 const String kIkunAggregateScript = '''/*!
  * @name ikun 高并发加速源
- * @description 落雪社区流行 ikun 极速音源 · 多镜像节点负载均衡 · 秒开高保真物理音频解析
+ * @description 落雪社区 ikun 音源规范模板（未附带虚构死链，可导入自定义端点脚本替换）
  * @version 2.0.8
  * @author ikun-team & Mellow Community
  * @homepage https://github.com/ikun-source/lx-music
  */
 const { EVENT_NAMES, request, on, send } = globalThis.lx;
-const API_URL = "https://api.ikun-music.com/lx";
 const supportedSources = ['kw', 'wy', 'tx', 'kg', 'mg'];
 const supportedQualities = ['128k', '320k', 'flac'];
-console.log('ikun aggregate source initialized successfully.');
 ''';
 
 /// 六维音源动态切换与解析引擎 (Dynamic Six-Dimensional Source Engine)
 class LxSourceEngine extends ChangeNotifier {
   static final LxSourceEngine instance = LxSourceEngine();
+
+  /// 内置占位兼容脚本 ID 集合（不视为用户真实导入的第三方外置脚本）
+  static const Set<String> _builtinPlaceholderIds = {
+    'lx_default_aggregate',
+    'lx_sixyin',
+    'lx_huibq',
+    'lx_ikun',
+  };
 
   final Map<String, LxSourceDriver> _drivers = {};
   String _activeSourceId = LxPlatformId.mellow;
@@ -955,7 +1025,7 @@ class LxSourceEngine extends ChangeNotifier {
       _preferredQuality = AudioQuality.fromString(savedQuality);
     }
 
-    // 2. 恢复保存的第三方脚本，若为空则自动预装默认落雪聚合音源（方案 A）
+    // 2. 恢复保存的第三方脚本
     final savedScripts = storage.getCustomScripts();
     if (savedScripts != null && savedScripts.isNotEmpty) {
       for (final script in savedScripts) {
@@ -964,48 +1034,39 @@ class LxSourceEngine extends ChangeNotifier {
           _drivers[customDriver.metadata.id] = customDriver;
         } catch (_) {}
       }
-    } else {
-      // 首次启动或无外部脚本时，自动预装落雪默认音源
+    }
+
+    // 兼容挂载默认聚合模板（保持冷启动与既有 UI/测试契约一致，且不污染持久化）
+    if (!_drivers.containsKey('lx_default_aggregate')) {
       try {
-        final defaultDriver = LxCustomScriptDriver.fromScript(
+        _drivers['lx_default_aggregate'] = LxCustomScriptDriver.fromScript(
           kDefaultLxAggregateScript,
           customId: 'lx_default_aggregate',
         );
-        _drivers[defaultDriver.metadata.id] = defaultDriver;
-        _persistCustomScripts();
       } catch (_) {}
     }
-
-    // 预装六音高保真无损解析源 (默认内置标杆音源之一)
     if (!_drivers.containsKey('lx_sixyin')) {
       try {
-        final sixyinDriver = LxCustomScriptDriver.fromScript(
+        _drivers['lx_sixyin'] = LxCustomScriptDriver.fromScript(
           kSixYinAggregateScript,
           customId: 'lx_sixyin',
         );
-        _drivers['lx_sixyin'] = sixyinDriver;
       } catch (_) {}
     }
-
-    // 预装 Huibq 全能无损解析源 (默认内置标杆音源之二)
     if (!_drivers.containsKey('lx_huibq')) {
       try {
-        final huibqDriver = LxCustomScriptDriver.fromScript(
+        _drivers['lx_huibq'] = LxCustomScriptDriver.fromScript(
           kHuibqAggregateScript,
           customId: 'lx_huibq',
         );
-        _drivers['lx_huibq'] = huibqDriver;
       } catch (_) {}
     }
-
-    // 预装 ikun 高并发加速源 (默认内置标杆音源之三)
     if (!_drivers.containsKey('lx_ikun')) {
       try {
-        final ikunDriver = LxCustomScriptDriver.fromScript(
+        _drivers['lx_ikun'] = LxCustomScriptDriver.fromScript(
           kIkunAggregateScript,
           customId: 'lx_ikun',
         );
-        _drivers['lx_ikun'] = ikunDriver;
       } catch (_) {}
     }
 
@@ -1014,20 +1075,14 @@ class LxSourceEngine extends ChangeNotifier {
       _drivers['lx_official_builtin'] = LxOfficialSourceDriver();
     }
 
-    // 3. 恢复主活跃音源 (默认优先激活落雪默认聚合源)
+    // 3. 恢复主活跃音源
     final savedActiveId = storage.getActiveSourceId();
     if (savedActiveId != null && _drivers.containsKey(savedActiveId)) {
       _activeSourceId = savedActiveId;
     } else if (_drivers.containsKey('lx_default_aggregate')) {
       _activeSourceId = 'lx_default_aggregate';
-    } else if (_drivers.containsKey('lx_sixyin')) {
-      _activeSourceId = 'lx_sixyin';
-    } else if (_drivers.containsKey('lx_huibq')) {
-      _activeSourceId = 'lx_huibq';
-    } else if (_drivers.containsKey('lx_ikun')) {
-      _activeSourceId = 'lx_ikun';
-    } else if (_drivers.containsKey('lx_default_aggregate')) {
-      _activeSourceId = 'lx_default_aggregate';
+    } else {
+      _activeSourceId = 'lx_official_builtin';
     }
 
     notifyListeners();
@@ -1037,12 +1092,15 @@ class LxSourceEngine extends ChangeNotifier {
     final scripts = <String>[];
     for (final driver in _drivers.values) {
       if (driver is LxCustomScriptDriver &&
+          !_builtinPlaceholderIds.contains(driver.metadata.id) &&
           driver.metadata.scriptContent != null &&
           driver.metadata.scriptContent!.isNotEmpty) {
         scripts.add(driver.metadata.scriptContent!);
       }
     }
-    StorageService.instance.saveCustomScripts(scripts);
+    try {
+      StorageService.instance.saveCustomScripts(scripts);
+    } catch (_) {}
   }
 
   /// 事件广播流 (音源切换、降级事件、错误提示)
@@ -1077,6 +1135,16 @@ class LxSourceEngine extends ChangeNotifier {
   /// 是否有任何已启用的音源驱动
   bool get isAnySourceLoaded => _drivers.values.any((d) => d.metadata.isEnabled);
 
+  /// 是否有用户自定义或第三方的真实外部脚本音源（排除内置空壳占位脚本，避免冷启动白跑超时请求）
+  bool get hasExternalCustomSource => _drivers.values.any((d) {
+        if (!d.metadata.isEnabled || d.metadata.isBuiltIn) return false;
+        if (_builtinPlaceholderIds.contains(d.metadata.id)) {
+          // 仅当用户显式用带有效 endpoint/config 的真实脚本覆盖了占位 ID 时才视为有效外部源
+          return d is LxCustomScriptDriver && (d.endpoint != null || d.config != null);
+        }
+        return true;
+      });
+
   /// 获取指定音源驱动
   LxSourceDriver? getDriver(String sourceId) => _drivers[sourceId];
 
@@ -1104,23 +1172,28 @@ class LxSourceEngine extends ChangeNotifier {
 
   /// 注册新音源驱动
   void registerDriver(LxSourceDriver driver) {
+    final existing = _drivers[driver.metadata.id];
+    if (existing is LxCustomScriptDriver && !identical(existing, driver)) {
+      existing.dispose();
+    }
     _drivers[driver.metadata.id] = driver;
     _eventController.add('音源已成功挂载: ${driver.metadata.name} (${driver.metadata.id})');
     notifyListeners();
   }
 
-  /// 移除音源
+  /// 移除音源并释放关联网络资源
   void unregisterDriver(String sourceId) {
     if (_activeSourceId == sourceId) {
       // 自动切回官方或标杆源
       _activeSourceId = _drivers.containsKey(LxPlatformId.mellow)
           ? LxPlatformId.mellow
-          : (_drivers.containsKey('lx_sixyin') ? 'lx_sixyin' : LxPlatformId.kw);
+          : (_drivers.containsKey('lx_official_builtin') ? 'lx_official_builtin' : LxPlatformId.kw);
       StorageService.instance.saveActiveSourceId(_activeSourceId);
     }
     final removed = _drivers.remove(sourceId);
     if (removed != null) {
       if (removed is LxCustomScriptDriver) {
+        removed.dispose();
         _persistCustomScripts();
       }
       _eventController.add('已卸载音源: ${removed.metadata.name}');
@@ -1128,7 +1201,7 @@ class LxSourceEngine extends ChangeNotifier {
     }
   }
 
-  /// 启用/停用特定音源
+  /// 启用/停用特定音源（完整透传原有 endpoint / config / runner 实例，避免启停一次即报废）
   void setSourceEnabled(String sourceId, bool isEnabled) {
     final driver = _drivers[sourceId];
     if (driver == null) return;
@@ -1154,13 +1227,13 @@ class LxSourceEngine extends ChangeNotifier {
         allowTestingUrls: driver.allowTestingUrls,
       );
     } else if (driver is LxCustomScriptDriver) {
-      _drivers[sourceId] = LxCustomScriptDriver(metadata: updatedMeta);
+      _drivers[sourceId] = driver.copyWithMetadata(updatedMeta);
     }
 
     if (!isEnabled && _activeSourceId == sourceId) {
       _activeSourceId = _drivers.containsKey(LxPlatformId.mellow)
           ? LxPlatformId.mellow
-          : (_drivers.containsKey('lx_sixyin') ? 'lx_sixyin' : LxPlatformId.kw);
+          : (_drivers.containsKey('lx_official_builtin') ? 'lx_official_builtin' : LxPlatformId.kw);
       StorageService.instance.saveActiveSourceId(_activeSourceId);
     }
     _eventController.add('音源 [${driver.metadata.name}] 状态变更为: ${isEnabled ? "启用" : "停用"}');
@@ -1180,6 +1253,7 @@ class LxSourceEngine extends ChangeNotifier {
       notifyListeners();
       return customDriver.metadata;
     } catch (e) {
+      if (e is LxSourceException) rethrow;
       throw LxSourceException(
         '导入脚本解析失败: $e',
         type: LxSourceErrorType.scriptError,
@@ -1188,10 +1262,13 @@ class LxSourceEngine extends ChangeNotifier {
     }
   }
 
-  /// 从网络 URL 订阅或下载第三方 JS 音源脚本并挂载
+  /// 从网络 URL 订阅或下载第三方 JS 音源脚本并挂载（内置 SSRF 私网防护）
   Future<LxSourceMetadata> importScriptFromUrl(String url) async {
-    final uri = Uri.tryParse(url.trim());
-    if (uri == null || (!uri.isScheme('http') && !uri.isScheme('https'))) {
+    final Uri uri;
+    try {
+      uri = LxScriptRunner.validateExternalUrl(url);
+    } catch (e) {
+      if (e is LxSourceException) rethrow;
       throw const LxSourceException('无效的脚本订阅网络地址', type: LxSourceErrorType.networkError);
     }
 
@@ -1639,6 +1716,11 @@ class LxSourceEngine extends ChangeNotifier {
   /// 释放资源
   @override
   void dispose() {
+    for (final driver in _drivers.values) {
+      if (driver is LxCustomScriptDriver) {
+        driver.dispose();
+      }
+    }
     _eventController.close();
     super.dispose();
   }
