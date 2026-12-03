@@ -42,12 +42,8 @@ class _MobileScaffoldState extends State<MobileScaffold> {
     MellowDynamicIslandController.syncFromStorage();
     MellowDynamicIslandController.resetExpandedQuietly();
 
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      try {
-        await LanSyncService.instance.ensureServerRunning();
-      } catch (_) {}
-    });
-
+    // 冷启动禁止自动监听 0.0.0.0:23332，仅保留被动接收订阅；
+    // LAN 服务端在用户主动打开局域网同步面板时按需启动。
     _snapshotSub =
         LanSyncService.instance.onSnapshotReceived.listen((incoming) async {
       if (!mounted) return;
@@ -316,17 +312,48 @@ class _MobileScaffoldState extends State<MobileScaffold> {
 
                             // 3. 壳内强类型子页导航栈（各层历史状态保活，顶部灵动岛与底部 MiniPlayer 常驻）
                             if (hasSubPage)
-                              for (int i = 0; i < _subPageStack.length; i++)
-                                Offstage(
-                                  key: ValueKey('subpage_stack_$i'),
-                                  offstage: i != _subPageStack.length - 1,
-                                  child: TickerMode(
-                                    enabled: i == _subPageStack.length - 1,
-                                    child: _buildSubPageWidget(
-                                      _subPageStack[i],
-                                    ),
-                                  ),
+                              Positioned.fill(
+                                child: Builder(
+                                  builder: (context) {
+                                    final mq = MediaQuery.of(context);
+                                    // 当悬浮灵动岛可见时，为壳内全部二级页统一下移顶部安全区 52dp，
+                                    // 使 AppBar 整行清晰落于灵动岛胶囊之下，同时背景色贯通状态栏。
+                                    final subPageMq = hasFloatingDynamicIsland
+                                        ? mq.copyWith(
+                                            padding: mq.padding.copyWith(
+                                              top: mq.padding.top + 52.0,
+                                            ),
+                                            viewPadding: mq.viewPadding.copyWith(
+                                              top: mq.viewPadding.top + 52.0,
+                                            ),
+                                          )
+                                        : mq;
+                                    return MediaQuery(
+                                      data: subPageMq,
+                                      child: Stack(
+                                        fit: StackFit.expand,
+                                        children: [
+                                          for (int i = 0;
+                                              i < _subPageStack.length;
+                                              i++)
+                                            Offstage(
+                                              key: ValueKey('subpage_stack_$i'),
+                                              offstage:
+                                                  i != _subPageStack.length - 1,
+                                              child: TickerMode(
+                                                enabled:
+                                                    i == _subPageStack.length - 1,
+                                                child: _buildSubPageWidget(
+                                                  _subPageStack[i],
+                                                ),
+                                              ),
+                                            ),
+                                        ],
+                                      ),
+                                    );
+                                  },
                                 ),
+                              ),
 
                             // 4. 底部悬浮毛玻璃迷你播放条（私人 FM 页面自动隐藏防重复）
                             _MobileFloatingMiniPlayer(
@@ -351,6 +378,7 @@ class _MobileScaffoldState extends State<MobileScaffold> {
                             _MobilePlaybackNoticeBanner(
                               hasFloatingDynamicIsland:
                                   hasFloatingDynamicIsland,
+                              hasSubPage: hasSubPage,
                             ),
                           ],
                         ),
@@ -675,9 +703,11 @@ class _MobileFloatingMiniPlayer extends StatelessWidget {
 /// 独立局部订阅的全局悬浮播放通知胶囊
 class _MobilePlaybackNoticeBanner extends StatelessWidget {
   final bool hasFloatingDynamicIsland;
+  final bool hasSubPage;
 
   const _MobilePlaybackNoticeBanner({
     required this.hasFloatingDynamicIsland,
+    required this.hasSubPage,
   });
 
   @override
@@ -692,7 +722,19 @@ class _MobilePlaybackNoticeBanner extends StatelessWidget {
         }
 
         final topInset = MediaQuery.viewPaddingOf(context).top;
-        final bannerTop = topInset + (hasFloatingDynamicIsland ? 48.0 : 10.0);
+        final double bannerTop;
+        if (hasSubPage) {
+          // 二级子页内将提示胶囊置于 AppBar (56dp) 下方，避免遮挡返回图标与标题
+          bannerTop = topInset +
+              (hasFloatingDynamicIsland ? 52.0 : 0.0) +
+              kToolbarHeight +
+              6.0;
+        } else {
+          final islandBottom = hasFloatingDynamicIsland
+              ? (topInset > 0 ? topInset + 38.0 : 42.0)
+              : topInset;
+          bannerTop = islandBottom + 10.0;
+        }
 
         return Positioned(
           top: bannerTop,

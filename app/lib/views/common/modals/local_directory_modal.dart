@@ -104,107 +104,110 @@ class _LocalScanDirectoryModalState extends State<LocalScanDirectoryModal> {
 
     return MellowResponsiveDialogShell(
       maxWidth: 460,
+      scrollable: false,
       contentPadding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          MellowDialogHeader(
-            icon: Icons.folder_open_rounded,
-            title: '扫描本地音频目录',
-            subtitle: '支持扫描 FLAC、WAV、MP3、OGG、M4A、AAC 等常见音频与同名 .lrc 歌词',
-            theme: theme,
-            onClose: () => Navigator.of(context).pop(),
-          ),
-          const SizedBox(height: 18),
-          RecessedWell(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-            borderRadius: MellowRadii.borderR12,
-            child: Row(
-              children: [
-                Icon(Icons.folder_rounded, size: 18, color: theme.accentColor),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _textController,
-                    focusNode: _focusNode,
-                    enabled: !_isScanning,
-                    scrollPadding: const EdgeInsets.only(bottom: 100),
-                    style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
-                    decoration: InputDecoration(
-                      hintText: isWin
-                          ? '输入文件夹绝对路径，如 C:\\Users\\Music'
-                          : '输入文件夹绝对路径，如 /Users/xxx/Music',
-                      hintStyle: TextStyle(color: theme.textMuted, fontSize: 12.5),
-                      border: InputBorder.none,
-                      isDense: true,
+      child: MellowStickyDialogLayout(
+        spacing: 18,
+        compactSpacing: 10,
+        header: MellowDialogHeader(
+          icon: Icons.folder_open_rounded,
+          title: '扫描本地音频目录',
+          subtitle: '支持扫描 FLAC、WAV、MP3、OGG、M4A、AAC 等常见音频与同名 .lrc 歌词',
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(),
+        ),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            RecessedWell(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              borderRadius: MellowRadii.borderR12,
+              child: Row(
+                children: [
+                  Icon(Icons.folder_rounded, size: 18, color: theme.accentColor),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      controller: _textController,
+                      focusNode: _focusNode,
+                      enabled: !_isScanning,
+                      scrollPadding: const EdgeInsets.only(bottom: 100),
+                      style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
+                      decoration: InputDecoration(
+                        hintText: isWin
+                            ? '输入文件夹绝对路径，如 C:\\Users\\Music'
+                            : '输入文件夹绝对路径，如 /Users/xxx/Music',
+                        hintStyle: TextStyle(color: theme.textMuted, fontSize: 12.5),
+                        border: InputBorder.none,
+                        isDense: true,
+                      ),
+                      onSubmitted: (_) => _isScanning ? null : _submitScan(),
                     ),
-                    onSubmitted: (_) => _isScanning ? null : _submitScan(),
                   ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                ActionChip(
+                  label: const Text('默认音乐库', style: TextStyle(fontSize: 11.5)),
+                  onPressed: _isScanning
+                      ? null
+                      : () {
+                          _textController.text = _defaultMusicDir;
+                          setState(() => _errorMsg = null);
+                        },
                 ),
+                ActionChip(
+                  label: Text(isWin ? '示例演示目录' : '下载目录', style: const TextStyle(fontSize: 11.5)),
+                  onPressed: _isScanning
+                      ? null
+                      : () {
+                          _textController.text = _secondaryDir;
+                          setState(() => _errorMsg = null);
+                        },
+                ),
+                if (widget.onPickNativeDirectory != null)
+                  ActionChip(
+                    avatar: Icon(Icons.drive_folder_upload_rounded, size: 15, color: theme.accentColor),
+                    label: const Text('系统目录选择器', style: TextStyle(fontSize: 11.5)),
+                    onPressed: _isScanning ? null : _pickFromSystem,
+                  ),
               ],
             ),
-          ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
+            if (_errorMsg != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorMsg!,
+                style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+        footer: Align(
+          alignment: Alignment.centerRight,
+          child: Wrap(
+            spacing: 10,
             runSpacing: 8,
+            alignment: WrapAlignment.end,
             children: [
-              ActionChip(
-                label: const Text('默认音乐库', style: TextStyle(fontSize: 11.5)),
-                onPressed: _isScanning
-                    ? null
-                    : () {
-                        _textController.text = _defaultMusicDir;
-                        setState(() => _errorMsg = null);
-                      },
+              SoftButton(
+                label: '取消',
+                onTap: _isScanning ? null : () => Navigator.of(context).pop(),
               ),
-              ActionChip(
-                label: Text(isWin ? '示例演示目录' : '下载目录', style: const TextStyle(fontSize: 11.5)),
-                onPressed: _isScanning
-                    ? null
-                    : () {
-                        _textController.text = _secondaryDir;
-                        setState(() => _errorMsg = null);
-                      },
+              SoftButton(
+                label: _isScanning ? '正在扫描...' : '开始扫描',
+                icon: _isScanning ? Icons.hourglass_top_rounded : Icons.search_rounded,
+                isActive: true,
+                onTap: _isScanning ? null : _submitScan,
               ),
-              if (widget.onPickNativeDirectory != null)
-                ActionChip(
-                  avatar: Icon(Icons.drive_folder_upload_rounded, size: 15, color: theme.accentColor),
-                  label: const Text('系统目录选择器', style: TextStyle(fontSize: 11.5)),
-                  onPressed: _isScanning ? null : _pickFromSystem,
-                ),
             ],
           ),
-          if (_errorMsg != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              _errorMsg!,
-              style: const TextStyle(color: Colors.redAccent, fontSize: 12),
-            ),
-          ],
-          const SizedBox(height: 20),
-          Align(
-            alignment: Alignment.centerRight,
-            child: Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              alignment: WrapAlignment.end,
-              children: [
-                SoftButton(
-                  label: '取消',
-                  onTap: _isScanning ? null : () => Navigator.of(context).pop(),
-                ),
-                SoftButton(
-                  label: _isScanning ? '正在扫描...' : '开始扫描',
-                  icon: _isScanning ? Icons.hourglass_top_rounded : Icons.search_rounded,
-                  isActive: true,
-                  onTap: _isScanning ? null : _submitScan,
-                ),
-              ],
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

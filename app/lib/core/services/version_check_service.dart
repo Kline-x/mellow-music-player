@@ -147,6 +147,7 @@ class ActiveDownload {
 /// 远程版本检测与安全校验应用内升级服务 (VersionCheckService)
 class VersionCheckService {
   static final VersionCheckService _instance = VersionCheckService._internal();
+  static VersionCheckService get instance => _instance;
   factory VersionCheckService() => _instance;
   VersionCheckService._internal();
 
@@ -217,8 +218,8 @@ class VersionCheckService {
       isWindowsOverride || (!kIsWeb && Platform.isWindows);
 
   /// 当前客户端基准版本号 (启动/检查时动态从原生通道同步，兜底对齐 pubspec.yaml)
-  int currentVersionCode = 6;
-  String currentVersionName = '1.1.4';
+  int currentVersionCode = 7;
+  String currentVersionName = '1.1.5';
 
   /// 全端动态从宿主平台同步最新当前版本号
   Future<void> syncCurrentVersionFromPlatform() async {
@@ -742,25 +743,25 @@ class VersionCheckService {
     platforms: {
       'android': PlatformUpdateInfo(
         downloadUrl:
-            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.4/Mellow-Music-Android-arm64.apk',
+            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk',
         backupUrl:
-            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.4/Mellow-Music-Android-arm64.apk',
+            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk',
         fileSize: 20938241,
         installMode: 'in_app_download',
       ),
       'windows': PlatformUpdateInfo(
         downloadUrl:
-            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.4/Mellow-Music-Windows-x64-Setup.exe',
+            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
         backupUrl:
-            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.4/Mellow-Music-Windows-x64-Setup.exe',
+            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
         fileSize: 42100000,
         installMode: 'in_app_download',
       ),
       'macos': PlatformUpdateInfo(
         downloadUrl:
-            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.4/Mellow-Music-macOS.dmg',
+            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-macOS.dmg',
         backupUrl:
-            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.4/Mellow-Music-macOS.dmg',
+            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-macOS.dmg',
         fileSize: 38200000,
         installMode: 'in_app_download',
       ),

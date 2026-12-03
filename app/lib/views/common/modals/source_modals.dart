@@ -174,6 +174,8 @@ on(EVENT_NAMES.request, async ({ source, action, info }) => {
     final theme = context.watch<ThemeProvider>();
     final isDark = theme.isDarkMode;
     final screenH = MediaQuery.sizeOf(context).height;
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final gap = isKeyboardOpen ? 8.0 : 12.0;
 
     return MellowResponsiveDialogShell(
       maxWidth: 620,
@@ -190,7 +192,7 @@ on(EVENT_NAMES.request, async ({ source, action, info }) => {
             theme: theme,
             onClose: () => Navigator.of(context).pop(),
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: gap),
 
           TabBar(
             controller: _tabController,
@@ -203,7 +205,7 @@ on(EVENT_NAMES.request, async ({ source, action, info }) => {
               Tab(text: '直接粘贴/编辑脚本 (JS)'),
             ],
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: gap),
 
           Expanded(
             child: TabBarView(
@@ -337,12 +339,12 @@ on(EVENT_NAMES.request, async ({ source, action, info }) => {
             ),
           ),
 
-          const SizedBox(height: 12),
+          SizedBox(height: gap),
 
           if (_parsedMeta != null)
             Container(
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
-              margin: const EdgeInsets.only(bottom: 12),
+              padding: EdgeInsets.symmetric(horizontal: 12, vertical: isKeyboardOpen ? 6 : 10),
+              margin: EdgeInsets.only(bottom: gap),
               decoration: BoxDecoration(
                 color: theme.accentColor.withValues(alpha: 0.08),
                 borderRadius: MellowRadii.borderR12,
@@ -350,7 +352,7 @@ on(EVENT_NAMES.request, async ({ source, action, info }) => {
               ),
               child: Row(
                 children: [
-                  Icon(Icons.verified_rounded, size: 18, color: theme.accentColor),
+                  Icon(Icons.verified_rounded, size: 16, color: theme.accentColor),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -365,9 +367,11 @@ on(EVENT_NAMES.request, async ({ source, action, info }) => {
 
           if (_errorMessage != null)
             Padding(
-              padding: const EdgeInsets.only(bottom: 12),
+              padding: EdgeInsets.only(bottom: gap),
               child: Text(
                 _errorMessage!,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12, color: Colors.redAccent, fontWeight: FontWeight.w600),
               ),
             ),
