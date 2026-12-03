@@ -89,6 +89,13 @@ void main() {
     });
 
     testWidgets('E2E-02: 全网聚合检索、六维音源切换与音质平滑降级用户链路', (tester) async {
+      // 卸载依赖真实外网的自定义脚本与在线官方驱动（LxOfficialSourceDriver 不受 setSourceEnabled 影响）
+      for (final extId in ['lx_sixyin', 'lx_huibq', 'lx_ikun', 'lx_official_builtin']) {
+        if (sourceEngine.getDriver(extId) != null) {
+          sourceEngine.unregisterDriver(extId);
+        }
+      }
+
       // 1. 用户执行全网多平台聚合搜索
       final aggResults = await sourceEngine.searchAggregated('雨');
       expect(aggResults.list.isNotEmpty, isTrue);

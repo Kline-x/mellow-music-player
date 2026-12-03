@@ -10,6 +10,10 @@ import 'package:mellow_music/navigation/desktop_scaffold.dart';
 import 'package:mellow_music/views/common/modals.dart';
 
 void main() {
+  setUpAll(() {
+    MellowImage.isInTest = true;
+  });
+
   group('批次 2 业务数据真实化与无死区交互专项验收套件', () {
     late ThemeProvider themeProvider;
     late AudioPlayerService audioPlayerService;
@@ -19,6 +23,13 @@ void main() {
       themeProvider = ThemeProvider();
       audioPlayerService = AudioPlayerService();
       equalizerManager = EqualizerManager();
+    });
+
+    tearDown(() {
+      audioPlayerService.pause();
+      audioPlayerService.dispose();
+      themeProvider.dispose();
+      equalizerManager.dispose();
     });
 
     Widget buildDesktopApp() {

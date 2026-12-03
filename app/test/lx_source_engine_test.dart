@@ -137,6 +137,11 @@ console.log('Script loaded');
 
     setUp(() {
       engine = LxSourceEngine(enableTestingUrls: true);
+      for (final extId in ['lx_sixyin', 'lx_huibq', 'lx_ikun', 'lx_official_builtin']) {
+        if (engine.getDriver(extId) != null) {
+          engine.unregisterDriver(extId);
+        }
+      }
     });
 
     tearDown(() {
@@ -221,6 +226,11 @@ console.log('Script loaded');
 
     setUp(() {
       engine = LxSourceEngine(enableTestingUrls: true);
+      for (final extId in ['lx_sixyin', 'lx_huibq', 'lx_ikun', 'lx_official_builtin']) {
+        if (engine.getDriver(extId) != null) {
+          engine.unregisterDriver(extId);
+        }
+      }
     });
 
     tearDown(() {
@@ -277,6 +287,11 @@ console.log('Custom script initialized');
 
     setUp(() {
       engine = LxSourceEngine(enableTestingUrls: true);
+      for (final extId in ['lx_sixyin', 'lx_huibq', 'lx_ikun', 'lx_official_builtin']) {
+        if (engine.getDriver(extId) != null) {
+          engine.unregisterDriver(extId);
+        }
+      }
     });
 
     tearDown(() {
@@ -316,6 +331,11 @@ console.log('Custom script initialized');
 
     setUp(() {
       engine = LxSourceEngine(enableTestingUrls: true);
+      for (final extId in ['lx_sixyin', 'lx_huibq', 'lx_ikun', 'lx_official_builtin']) {
+        if (engine.getDriver(extId) != null) {
+          engine.unregisterDriver(extId);
+        }
+      }
     });
 
     tearDown(() {
@@ -484,6 +504,11 @@ console.log('Custom script initialized');
 
     setUp(() {
       engine = LxSourceEngine(enableTestingUrls: true);
+      for (final extId in ['lx_sixyin', 'lx_huibq', 'lx_ikun', 'lx_official_builtin']) {
+        if (engine.getDriver(extId) != null) {
+          engine.unregisterDriver(extId);
+        }
+      }
     });
 
     tearDown(() {

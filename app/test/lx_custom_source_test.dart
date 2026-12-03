@@ -163,6 +163,11 @@ proc.exec('calc.exe');
 
     test('智能音质阶梯降级链解析 resolveMusicUrlWithFallback', () async {
       final engine = LxSourceEngine(enableTestingUrls: true);
+      for (final extId in ['lx_sixyin', 'lx_huibq', 'lx_ikun', 'lx_official_builtin']) {
+        if (engine.getDriver(extId) != null) {
+          engine.unregisterDriver(extId);
+        }
+      }
 
       // 寻找官方曲目
       final searchResult = await engine.searchAggregated('云水禅心');

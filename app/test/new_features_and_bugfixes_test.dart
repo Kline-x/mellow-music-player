@@ -1,11 +1,17 @@
+import 'dart:convert';
+import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
+import 'package:mellow_music/core/audio/player_backend.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
+import 'package:mellow_music/core/sources/online_music_service.dart';
 import 'package:mellow_music/core/sync/lan_sync_service.dart';
 import 'package:mellow_music/core/services/version_check_service.dart';
 import 'package:mellow_music/views/desktop/desktop_views.dart';
@@ -19,7 +25,7 @@ void main() {
       await StorageService.instance.init();
     });
 
-    test('1. 局域网协同：LanDevice 模型与近场直连免密互信机制验证', () {
+    test('1. 局域网协同：LanDevice 模型、默认安全鉴权与强随机配对码校验', () async {
       // 1.1 校验 LanDevice 携带 authKey 的序列化与反序列化
       final dev = LanDevice(
         id: 'device-win-01',
@@ -37,11 +43,63 @@ void main() {
       expect(fromJson.authKey, 'SECRET99');
       expect(fromJson.name, 'Windows 4K PC');
 
-      // 1.2 校验 LanSyncServer 的近场免密直投模式属性
+      // 1.2 校验 LanSyncServer 默认关闭免密直投、自动生成 Random.secure() 8 位强配对码并强制校验
+      final prevOverrides = HttpOverrides.current;
+      HttpOverrides.global = null;
       final server = LanSyncServer();
-      expect(server.allowLanDirectPush, true);
+      final client = http.Client();
+      addTearDown(() async {
+        client.close();
+        await server.stop();
+        HttpOverrides.global = prevOverrides;
+      });
+
+      expect(server.allowLanDirectPush, isFalse);
+      final port = await server.start(
+        address: InternetAddress.loopbackIPv4,
+        port: 0,
+      );
+      expect(server.allowLanDirectPush, isFalse);
+      expect(server.authKey.length, 8);
+      expect(RegExp(r'^[A-HJ-NP-Z2-9]{8}$').hasMatch(server.authKey), isTrue);
+
+      // 错误配对码拒绝，正确配对码放行
+      final badPairRes = await client.post(
+        Uri.parse('http://127.0.0.1:$port/sync/pair'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'key': 'WRONG999', 'deviceId': 'peer-1'}),
+      );
+      expect(badPairRes.statusCode, 401);
+
+      final okPairRes = await client.post(
+        Uri.parse('http://127.0.0.1:$port/sync/pair'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({'key': server.authKey, 'deviceId': 'peer-1'}),
+      );
+      expect(okPairRes.statusCode, 200);
+      expect(jsonDecode(okPairRes.body)['status'], 'paired');
+
+      // 默认关闭直推时，未带密钥的 /sync/push 返回 401
+      final unauthPushRes = await client.post(
+        Uri.parse('http://127.0.0.1:$port/sync/push'),
+        headers: {'Content-Type': 'application/json'},
+        body: jsonEncode({
+          'deviceId': 'peer-1',
+          'deviceName': 'Peer',
+          'timestamp': DateTime.now().toIso8601String(),
+        }),
+      );
+      expect(unauthPushRes.statusCode, 401);
+
+      // 手动开启近场互信后允许无密钥推送，且可切换关闭
+      await server.start(
+        address: InternetAddress.loopbackIPv4,
+        port: 0,
+        allowLanDirectPush: true,
+      );
+      expect(server.allowLanDirectPush, isTrue);
       server.allowLanDirectPush = false;
-      expect(server.allowLanDirectPush, false);
+      expect(server.allowLanDirectPush, isFalse);
     });
 
     test('2. 在线更新：多镜像候选节点生成与版本清单解析验证', () {
@@ -132,7 +190,57 @@ void main() {
     });
 
     test('4. 音频服务：音源切换互斥防重锁验证', () async {
-      final player = AudioPlayerService();
+      final prevNetease = OnlineMusicService.neteaseService;
+      final prevItunes = OnlineMusicService.itunesService;
+      final prevKuwo = OnlineMusicService.enableKuwoSearch;
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((request) async {
+          await Future<void>.delayed(const Duration(milliseconds: 50));
+          return http.Response(
+            jsonEncode({
+              'result': {
+                'songs': [
+                  {
+                    'id': 186016,
+                    'name': '晴天',
+                    'duration': 269000,
+                    'artists': [
+                      {'name': '周杰伦'},
+                    ],
+                    'album': {'name': '叶惠美'},
+                  },
+                ],
+              },
+              'code': 200,
+              'data': [
+                {
+                  'id': 186016,
+                  'url': 'https://music.163.com/mock/186016.mp3',
+                  'br': 320000,
+                  'code': 200,
+                  'type': 'mp3',
+                },
+              ],
+            }),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => http.Response(jsonEncode({'results': []}), 200)),
+      );
+
+      final player = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      addTearDown(() {
+        player.dispose();
+        OnlineMusicService.neteaseService = prevNetease;
+        OnlineMusicService.itunesService = prevItunes;
+        OnlineMusicService.enableKuwoSearch = prevKuwo;
+        OnlineMusicService.clearUrlCache();
+      });
+
       const track = Track(
         id: 'switch-test',
         title: '晴天',
@@ -146,7 +254,7 @@ void main() {
       final f1 = player.switchSource(track, 'netease-online');
       final f2 = player.switchSource(track, 'qq-online');
 
-      // 由于第一路正在请求，第二路会被互斥锁直接拦截或排队
+      // 由于第一路正在请求，第二路会被互斥锁直接拦截
       final r2 = await f2;
       expect(r2, isFalse);
 

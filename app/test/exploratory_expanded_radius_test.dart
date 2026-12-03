@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:mellow_music/design_system/mellow_image.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
@@ -12,6 +13,10 @@ import 'package:mellow_music/navigation/desktop_scaffold.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() {
+    MellowImage.isInTest = true;
+  });
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -27,12 +32,16 @@ void main() {
         const Size(1920, 1080), // 全高清大屏
       ];
 
+      final themeProvider = ThemeProvider();
+      final audioService = AudioPlayerService();
+      addTearDown(() {
+        audioService.dispose();
+        themeProvider.dispose();
+      });
+
       for (final size in viewports) {
         tester.view.physicalSize = size;
         tester.view.devicePixelRatio = 1.0;
-
-        final themeProvider = ThemeProvider();
-        final audioService = AudioPlayerService();
 
         // 验证榜单详情页
         await tester.pumpWidget(
@@ -129,12 +138,16 @@ void main() {
         const Size(430, 932), // iPhone 14/15 Pro Max
       ];
 
+      final themeProvider = ThemeProvider();
+      final audioService = AudioPlayerService();
+      addTearDown(() {
+        audioService.dispose();
+        themeProvider.dispose();
+      });
+
       for (final size in mobileViewports) {
         tester.view.physicalSize = size;
         tester.view.devicePixelRatio = 1.0;
-
-        final themeProvider = ThemeProvider();
-        final audioService = AudioPlayerService();
 
         // 移动端每日推荐
         await tester.pumpWidget(
@@ -176,6 +189,10 @@ void main() {
 
       final themeProvider = ThemeProvider();
       final audioService = AudioPlayerService();
+      addTearDown(() {
+        audioService.dispose();
+        themeProvider.dispose();
+      });
 
       // 先浅色
       if (themeProvider.isDarkMode) {
@@ -214,6 +231,12 @@ void main() {
       final themeProvider = ThemeProvider();
       final audioService = AudioPlayerService();
       final equalizerManager = EqualizerManager();
+      addTearDown(() {
+        audioService.pause();
+        audioService.dispose();
+        equalizerManager.dispose();
+        themeProvider.dispose();
+      });
 
       await tester.pumpWidget(
         MultiProvider(

@@ -1,12 +1,17 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:mellow_music/design_system/mellow_image.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
 import 'package:mellow_music/core/audio/equalizer_manager.dart';
 import 'package:mellow_music/navigation/desktop_scaffold.dart';
 
 void main() {
+  setUpAll(() {
+    MellowImage.isInTest = true;
+  });
+
   group('PC 桌面端排行榜消灭死白与多端协同中心专项验收套件', () {
     late ThemeProvider themeProvider;
     late AudioPlayerService audioPlayerService;
@@ -16,6 +21,13 @@ void main() {
       themeProvider = ThemeProvider();
       audioPlayerService = AudioPlayerService();
       equalizerManager = EqualizerManager();
+    });
+
+    tearDown(() {
+      audioPlayerService.pause();
+      audioPlayerService.dispose();
+      themeProvider.dispose();
+      equalizerManager.dispose();
     });
 
     Widget buildDesktopApp() {
