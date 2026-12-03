@@ -90,23 +90,25 @@ class _SoftCardState extends State<SoftCard> {
     );
 
     if (widget.onTap != null) {
-      content = MouseRegion(
-        onEnter: (_) => setState(() => _isHovered = true),
-        onExit: (_) => setState(() {
-          _isHovered = false;
-          _isPressed = false;
-        }),
-        cursor: SystemMouseCursors.click,
-        child: GestureDetector(
-          onTapDown: (_) => setState(() => _isPressed = true),
-          onTapUp: (_) => setState(() => _isPressed = false),
-          onTapCancel: () => setState(() => _isPressed = false),
-          onTap: widget.onTap,
-          child: AnimatedScale(
-            scale: _isPressed ? 0.97 : (_isHovered ? 1.01 : 1.0),
-            duration: MellowDurations.fast,
-            curve: MellowDurations.press,
-            child: content,
+      content = RepaintBoundary(
+        child: MouseRegion(
+          onEnter: (_) => setState(() => _isHovered = true),
+          onExit: (_) => setState(() {
+            _isHovered = false;
+            _isPressed = false;
+          }),
+          cursor: SystemMouseCursors.click,
+          child: GestureDetector(
+            onTapDown: (_) => setState(() => _isPressed = true),
+            onTapUp: (_) => setState(() => _isPressed = false),
+            onTapCancel: () => setState(() => _isPressed = false),
+            onTap: widget.onTap,
+            child: AnimatedScale(
+              scale: _isPressed ? 0.97 : (_isHovered ? 1.01 : 1.0),
+              duration: MellowDurations.fast,
+              curve: MellowDurations.press,
+              child: content,
+            ),
           ),
         ),
       );

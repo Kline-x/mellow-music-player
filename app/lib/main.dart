@@ -7,6 +7,8 @@ import 'design_system/tokens.dart';
 import 'design_system/theme_provider.dart';
 import 'core/audio/audio_player_service.dart';
 import 'core/audio/equalizer_manager.dart';
+import 'core/audio/player_backend.dart';
+import 'core/audio/web_audio_dsp_backend.dart';
 import 'core/storage/storage_service.dart';
 import 'core/sources/lx_script_sandbox.dart';
 import 'core/window/desktop_floating_lyric_service.dart';
@@ -45,6 +47,9 @@ void main() async {
   await StorageService.instance.init();
   // ignore: avoid_print
   print('>>> [STEP 3] StorageService initialized, immediate runApp');
+
+  // 激活 Web 端实时 10 频段 DSP 后端（非 Web 端由条件导出安全隔离并走各自原生通道）
+  AudioPlayerBackendFactory.webDspBackendBuilder = () => WebAudioDspBackend();
 
   runApp(
     MultiProvider(
