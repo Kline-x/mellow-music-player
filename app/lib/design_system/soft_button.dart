@@ -133,45 +133,47 @@ class _SoftButtonState extends State<SoftButton> {
       );
     }
 
-    Widget button = MouseRegion(
-      onEnter: (_) => setState(() => _isHovered = true),
-      onExit: (_) => setState(() {
-        _isHovered = false;
-        _isPressed = false;
-      }),
-      cursor: widget.onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
-      child: GestureDetector(
-        onTapDown: (_) => setState(() => _isPressed = true),
-        onTapUp: (_) => setState(() => _isPressed = false),
-        onTapCancel: () => setState(() => _isPressed = false),
-        onTap: widget.onTap,
-        child: AnimatedScale(
-          scale: _isPressed ? 0.96 : (_isHovered ? 1.03 : 1.0),
-          duration: MellowDurations.fast,
-          curve: MellowDurations.press,
-          child: AnimatedContainer(
-            duration: MellowDurations.normal,
-            curve: MellowDurations.standard,
-            width: widget.width,
-            height: widget.height,
-            padding: widget.padding ??
-                (widget.isCircle
-                    ? const EdgeInsets.all(10)
-                    : const EdgeInsets.symmetric(horizontal: 14, vertical: 9)),
-            decoration: BoxDecoration(
-              color: bgColor,
-              borderRadius: borderRadius,
-              boxShadow: shadows,
-              border: Border.all(
-                color: widget.isActive
-                    ? accent
-                    : (isDark
-                        ? Colors.white.withValues(alpha: 0.06)
-                        : Colors.white.withValues(alpha: 0.85)),
-                width: 1,
+    Widget button = RepaintBoundary(
+      child: MouseRegion(
+        onEnter: (_) => setState(() => _isHovered = true),
+        onExit: (_) => setState(() {
+          _isHovered = false;
+          _isPressed = false;
+        }),
+        cursor: widget.onTap != null ? SystemMouseCursors.click : SystemMouseCursors.basic,
+        child: GestureDetector(
+          onTapDown: (_) => setState(() => _isPressed = true),
+          onTapUp: (_) => setState(() => _isPressed = false),
+          onTapCancel: () => setState(() => _isPressed = false),
+          onTap: widget.onTap,
+          child: AnimatedScale(
+            scale: _isPressed ? 0.96 : (_isHovered ? 1.03 : 1.0),
+            duration: MellowDurations.fast,
+            curve: MellowDurations.press,
+            child: AnimatedContainer(
+              duration: MellowDurations.normal,
+              curve: MellowDurations.standard,
+              width: widget.width,
+              height: widget.height,
+              padding: widget.padding ??
+                  (widget.isCircle
+                      ? const EdgeInsets.all(10)
+                      : const EdgeInsets.symmetric(horizontal: 14, vertical: 9)),
+              decoration: BoxDecoration(
+                color: bgColor,
+                borderRadius: borderRadius,
+                boxShadow: shadows,
+                border: Border.all(
+                  color: widget.isActive
+                      ? accent
+                      : (isDark
+                          ? Colors.white.withValues(alpha: 0.06)
+                          : Colors.white.withValues(alpha: 0.85)),
+                  width: 1,
+                ),
               ),
+              child: contentWidget,
             ),
-            child: contentWidget,
           ),
         ),
       ),

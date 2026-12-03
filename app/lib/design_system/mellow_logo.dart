@@ -16,7 +16,7 @@ class MellowBrandLogo extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Container(
+    final logo = Container(
       width: size,
       height: size,
       decoration: BoxDecoration(
@@ -53,5 +53,8 @@ class MellowBrandLogo extends StatelessWidget {
         ),
       ),
     );
+
+    // 微光徽标通过 RepaintBoundary 隔离光晕阴影重绘边界
+    return showGlow ? RepaintBoundary(child: logo) : logo;
   }
 }
