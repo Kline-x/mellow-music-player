@@ -320,6 +320,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
         let album = args?["album"] as? String ?? ""
         let coverUrl = args?["coverUrl"] as? String ?? ""
         let durationMs = (args?["durationMs"] as? NSNumber)?.int64Value ?? 0
+        let isPlaying = args?["isPlaying"] as? Bool
         MellowAppleAudioEngine.shared.updateNowPlaying(
           title: title,
           artist: artist,
@@ -327,7 +328,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
           coverUrl: coverUrl,
           durationMs: durationMs,
           positionMs: -1,
-          isPlaying: true
+          isPlaying: isPlaying
         )
         result(true)
       case "updatePlaybackState":

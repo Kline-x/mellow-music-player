@@ -148,7 +148,11 @@ private final class DspParameterHub {
         31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
     ]
 
-    private var lock = os_unfair_lock_s()
+    private let lock: UnsafeMutablePointer<os_unfair_lock_s> = {
+        let ptr = UnsafeMutablePointer<os_unfair_lock_s>.allocate(capacity: 1)
+        ptr.initialize(to: os_unfair_lock_s())
+        return ptr
+    }()
     private var enabled: Bool = true
     private var bandGainsDb: [Double] = Array(repeating: 0.0, count: 10)
     private var bassBoost: Double = 0.0
@@ -156,8 +160,13 @@ private final class DspParameterHub {
     private var sampleRate: Double = 44100.0
     private var snapshot = DspParameterSnapshot()
 
+    deinit {
+        lock.deinitialize(count: 1)
+        lock.deallocate()
+    }
+
     func update(enabled: Bool, gains: [Double], bassBoost: Double, spatializer: Double) {
-        os_unfair_lock_lock(&lock)
+        os_unfair_lock_lock(lock)
         self.enabled = enabled
         for i in 0..<10 {
             let v = i < gains.count ? gains[i] : 0.0
@@ -166,30 +175,30 @@ private final class DspParameterHub {
         self.bassBoost = max(0.0, min(1.0, bassBoost))
         self.spatializer = max(0.0, min(1.0, spatializer))
         rebuildSnapshotLocked()
-        os_unfair_lock_unlock(&lock)
+        os_unfair_lock_unlock(lock)
     }
 
     func updateSampleRate(_ sr: Double) {
         guard sr > 100.0 else { return }
-        os_unfair_lock_lock(&lock)
+        os_unfair_lock_lock(lock)
         if abs(self.sampleRate - sr) > 1.0 {
             self.sampleRate = sr
             rebuildSnapshotLocked()
         }
-        os_unfair_lock_unlock(&lock)
+        os_unfair_lock_unlock(lock)
     }
 
     func tryReadSnapshot(into out: inout DspParameterSnapshot) -> Bool {
-        guard os_unfair_lock_trylock(&lock) else { return false }
+        guard os_unfair_lock_trylock(lock) else { return false }
         out = snapshot
-        os_unfair_lock_unlock(&lock)
+        os_unfair_lock_unlock(lock)
         return true
     }
 
     func copyCurrentSnapshot() -> DspParameterSnapshot {
-        os_unfair_lock_lock(&lock)
+        os_unfair_lock_lock(lock)
         let copy = snapshot
-        os_unfair_lock_unlock(&lock)
+        os_unfair_lock_unlock(lock)
         return copy
     }
 
@@ -754,18 +763,24 @@ final class MellowAppleAudioEngine: NSObject {
     }
 
     @objc private func handleItemDidPlayToEnd(_ notification: Notification) {
-        guard let item = notification.object as? AVPlayerItem, item === currentItem else { return }
-        npIsPlaying = false
-        emitPlayingChanged(false)
-        channel?.invokeMethod("onPlayerComplete", arguments: nil)
+        let item = notification.object as? AVPlayerItem
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let item = item, item === self.currentItem else { return }
+            self.npIsPlaying = false
+            self.emitPlayingChanged(false)
+            self.channel?.invokeMethod("onPlayerComplete", arguments: nil)
+        }
     }
 
     @objc private func handleItemFailedToPlay(_ notification: Notification) {
-        guard let item = notification.object as? AVPlayerItem, item === currentItem else { return }
+        let item = notification.object as? AVPlayerItem
         let err = notification.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
-        npIsPlaying = false
-        emitPlayingChanged(false)
-        emitPlaybackError(code: "PLAY_TO_END_FAILED", message: err?.localizedDescription ?? "音频流中断")
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, let item = item, item === self.currentItem else { return }
+            self.npIsPlaying = false
+            self.emitPlayingChanged(false)
+            self.emitPlaybackError(code: "PLAY_TO_END_FAILED", message: err?.localizedDescription ?? "音频流中断")
+        }
     }
 
     func pause() {
@@ -805,9 +820,11 @@ final class MellowAppleAudioEngine: NSObject {
         }
         let target = CMTime(value: clampedMs, timescale: 1000)
         p.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            guard let self = self else { return }
-            self.channel?.invokeMethod("onPositionChanged", arguments: ["positionMs": clampedMs])
-            self.refreshNowPlayingInfoDictionary()
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.channel?.invokeMethod("onPositionChanged", arguments: ["positionMs": clampedMs])
+                self.refreshNowPlayingInfoDictionary()
+            }
         }
     }
 
@@ -826,7 +843,7 @@ final class MellowAppleAudioEngine: NSObject {
         coverUrl: String,
         durationMs: Int64,
         positionMs: Int64,
-        isPlaying: Bool
+        isPlaying: Bool? = nil
     ) {
         let coverChanged = coverUrl != npCoverUrl
         npTitle = title
@@ -834,7 +851,9 @@ final class MellowAppleAudioEngine: NSObject {
         npAlbum = album
         if durationMs > 0 { npDurationMs = durationMs }
         if positionMs >= 0 { npPositionMs = positionMs }
-        npIsPlaying = isPlaying
+        if let playing = isPlaying {
+            npIsPlaying = playing
+        }
 
         if coverChanged {
             npCoverUrl = coverUrl
@@ -848,7 +867,7 @@ final class MellowAppleAudioEngine: NSObject {
             }
         }
 
-        if isPlaying {
+        if npIsPlaying {
             activateAudioSession()
         }
         refreshNowPlayingInfoDictionary()
@@ -1041,19 +1060,22 @@ final class MellowAppleAudioEngine: NSObject {
               let type = AVAudioSession.InterruptionType(rawValue: typeValue) else {
             return
         }
-        switch type {
-        case .began:
-            pause()
-            dispatchMediaButton("pause")
-        case .ended:
-            let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
-            let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-            if options.contains(.shouldResume) {
-                resume()
-                dispatchMediaButton("play")
+        let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            switch type {
+            case .began:
+                self.pause()
+                self.dispatchMediaButton("pause")
+            case .ended:
+                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
+                if options.contains(.shouldResume) {
+                    self.resume()
+                    self.dispatchMediaButton("play")
+                }
+            @unknown default:
+                break
             }
-        @unknown default:
-            break
         }
     }
 
@@ -1064,8 +1086,11 @@ final class MellowAppleAudioEngine: NSObject {
             return
         }
         if reason == .oldDeviceUnavailable {
-            pause()
-            dispatchMediaButton("pause")
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.pause()
+                self.dispatchMediaButton("pause")
+            }
         }
     }
     #endif
