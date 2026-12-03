@@ -1,15 +1,15 @@
-import 'dart:io';
-import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/design_system/mellow_image.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
 import 'package:mellow_music/core/audio/equalizer_manager.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
+import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/navigation/desktop_scaffold.dart';
 import 'package:mellow_music/navigation/mobile_scaffold.dart';
 import 'package:mellow_music/core/sync/lan_sync_service.dart';
@@ -17,44 +17,40 @@ import 'package:mellow_music/core/sync/lan_sync_service.dart';
 void main() {
   setUpAll(() {
     MellowImage.isInTest = true;
-    FlutterError.onError = (details) {
-      debugPrint('🔥 [EXACT_OVERFLOW_TRACE]: ${details.toStringShort()}');
-      debugPrint('🔥 [DETAIL_STACK]: ${details.stack}');
-    };
   });
 
-  final envArtifacts = Platform.environment['SESSION_ARTIFACTS_DIR'];
-  final sessionArtifactsDir = envArtifacts != null && envArtifacts.isNotEmpty
-      ? Directory(envArtifacts)
-      : Directory('${Directory.systemTemp.path}/mellow_session_artifacts');
+  testWidgets('桌面端与移动端全量端到端渲染布局与交互闭环验收套件 (Desktop 1200x800 & Mobile 390x844)',
+      (tester) async {
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.instance.init();
 
-  final exportToRepo = Platform.environment['EXPORT_EVIDENCE_TO_REPO'] == 'true';
-  final evidenceDir = exportToRepo ? Directory('docs/evidence/acceptance-20260924') : null;
-
-  if (!sessionArtifactsDir.existsSync()) {
-    sessionArtifactsDir.createSync(recursive: true);
-  }
-  if (evidenceDir != null && !evidenceDir.existsSync()) {
-    evidenceDir.createSync(recursive: true);
-  }
-
-  testWidgets('真机全量端到端验收与高保真像素帧捕获套件 (Desktop 1440x900 & Mobile 390x844)', (tester) async {
     final repaintKey = GlobalKey();
     final themeProvider = ThemeProvider();
     final audioService = AudioPlayerService();
-    final equalizerManager = EqualizerManager();
+    final equalizerManager = EqualizerManager.instance;
+    addTearDown(() async {
+      audioService.pause();
+      audioService.clearPlaybackNotice();
+      audioService.dispose();
+      await LanSyncService.instance.stopServer();
+      LanSyncService.instance.client.dispose();
+    });
 
-    // 注入标准播放曲目（带真实歌词与封面）
-    final currentTrack = mockPresetTracks.first;
+    // 注入标准播放曲目（替换在线死链与短词，确保离线测试确定性秒过）
+    final currentTrack = mockPresetTracks.first.copyWith(
+      audioUrl: 'https://example.com/mock_yunshuichanxin.mp3',
+      lyrics: const [
+        LyricLine(time: Duration(seconds: 1), text: '云水禅心 - 巫娜'),
+        LyricLine(time: Duration(seconds: 12), text: '古筝幽弦，流水静淌'),
+      ],
+    );
     audioService.playTrack(currentTrack);
     audioService.seek(const Duration(seconds: 28));
-
-    // 添加到收藏
     audioService.toggleFavorite(currentTrack.id);
 
     // 设定桌面视口 1200 x 800 逻辑像素 (物理像素 2400 x 1600 @2x)
     tester.view.physicalSize = const Size(2400, 1600);
-    tester.view.devicePixelRatio = 2.0; // 2x 视网膜高清输出 2400x1600
+    tester.view.devicePixelRatio = 2.0;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
 
@@ -63,14 +59,17 @@ void main() {
         providers: [
           ChangeNotifierProvider<ThemeProvider>.value(value: themeProvider),
           ChangeNotifierProvider<AudioPlayerService>.value(value: audioService),
-          ChangeNotifierProvider<EqualizerManager>.value(value: equalizerManager),
+          ChangeNotifierProvider<EqualizerManager>.value(
+            value: equalizerManager,
+          ),
         ],
         child: RepaintBoundary(
           key: repaintKey,
           child: MaterialApp(
             debugShowCheckedModeBanner: false,
             theme: ThemeData(
-              brightness: themeProvider.isDarkMode ? Brightness.dark : Brightness.light,
+              brightness:
+                  themeProvider.isDarkMode ? Brightness.dark : Brightness.light,
               scaffoldBackgroundColor: themeProvider.canvasColor,
             ),
             home: home,
@@ -79,206 +78,265 @@ void main() {
       );
     }
 
-    Future<void> capture(String filename) async {
-      await tester.runAsync(() async {
-        final boundary = repaintKey.currentContext!.findRenderObject() as RenderRepaintBoundary;
-        final image = await boundary.toImage(pixelRatio: 1.0);
-        final byteData = await image.toByteData(format: ui.ImageByteFormat.png);
-        final bytes = byteData!.buffer.asUint8List();
-
-        File('${sessionArtifactsDir.path}/$filename').writeAsBytesSync(bytes);
-        if (evidenceDir != null) {
-          File('${evidenceDir.path}/$filename').writeAsBytesSync(bytes);
-        }
-        debugPrint('📸 Captured: $filename (${image.width}x${image.height})');
-      });
+    // 无头环境下验证布局边界与渲染状态，替代会挂死引擎的 boundary.toImage()
+    void verifyViewportLayout(
+      String stepName, {
+      required Size expectedLogicalSize,
+      Finder? expectedFinder,
+    }) {
+      expect(tester.takeException(), isNull, reason: '$stepName 不应发生异常');
+      final renderObj = repaintKey.currentContext?.findRenderObject();
+      expect(
+        renderObj,
+        isA<RenderRepaintBoundary>(),
+        reason: '$stepName 根渲染边界应存在',
+      );
+      final boundary = renderObj! as RenderRepaintBoundary;
+      expect(boundary.hasSize, isTrue, reason: '$stepName 应已完成布局');
+      expect(boundary.size.width, closeTo(expectedLogicalSize.width, 0.5));
+      expect(boundary.size.height, closeTo(expectedLogicalSize.height, 0.5));
+      if (expectedFinder != null) {
+        expect(expectedFinder, findsWidgets, reason: '$stepName 关键元素缺失');
+      }
     }
 
     Future<void> clickSidebarItem(String label) async {
       final itemFinder = find.text(label);
-      final scrollableFinder = find.byType(Scrollable).first;
-      try {
-        await tester.scrollUntilVisible(itemFinder, 50.0, scrollable: scrollableFinder);
-      } catch (_) {
+      if (itemFinder.evaluate().isEmpty) {
+        final scrollableFinder = find.byType(Scrollable).first;
         try {
-          await tester.scrollUntilVisible(itemFinder, -50.0, scrollable: scrollableFinder);
-        } catch (_) {}
+          await tester.scrollUntilVisible(
+            itemFinder,
+            300.0,
+            scrollable: scrollableFinder,
+          );
+        } catch (_) {
+          try {
+            await tester.scrollUntilVisible(
+              itemFinder,
+              -300.0,
+              scrollable: scrollableFinder,
+            );
+          } catch (_) {}
+        }
       }
-      await tester.pump(const Duration(milliseconds: 200));
-      await tester.tap(itemFinder);
-      await tester.pump(const Duration(milliseconds: 300));
+      await tester.ensureVisible(itemFinder.first);
+      await tester.pump();
+      await tester.tap(itemFinder.first);
+      await tester.pump(const Duration(milliseconds: 50));
     }
 
     // -------------------------------------------------------------------------
     // 1. 桌面端浅色全视图走查
     // -------------------------------------------------------------------------
+    const desktopSize = Size(1200, 800);
     await tester.pumpWidget(buildApp(home: const DesktopScaffold()));
-    await tester.pump(const Duration(milliseconds: 400));
-    await capture('audit_01_desktop_discover_light.png');
-    debugPrint('🏁 [STEP 1 PASS] 发现音乐');
+    await tester.pump(const Duration(milliseconds: 120));
+    verifyViewportLayout(
+      '桌面发现音乐',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('发现音乐'),
+    );
 
     // 2. 全网搜索
     await clickSidebarItem('全网搜索');
-    await capture('audit_02_desktop_search_initial.png');
-    debugPrint('🏁 [STEP 2 PASS] 全网搜索');
+    verifyViewportLayout(
+      '桌面全网搜索',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.byType(TextField),
+    );
 
     // 3. 歌单广场
     await clickSidebarItem('歌单广场');
-    await capture('audit_03_desktop_playlists.png');
-    debugPrint('🏁 [STEP 3 PASS] 歌单广场');
+    verifyViewportLayout(
+      '桌面歌单广场',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('歌单广场'),
+    );
 
     // 4. 巅峰榜单
     await clickSidebarItem('巅峰榜单');
-    await capture('audit_04_desktop_toplist.png');
-    debugPrint('🏁 [STEP 4 PASS] 巅峰榜单');
+    verifyViewportLayout(
+      '桌面巅峰榜单',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('巅峰榜单'),
+    );
 
     // 5. 热门歌手
     await clickSidebarItem('热门歌手');
-    await capture('audit_05_desktop_artists.png');
-    debugPrint('🏁 [STEP 5 PASS] 热门歌手');
+    verifyViewportLayout(
+      '桌面热门歌手',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('热门歌手'),
+    );
 
     // 6. 声音电台
     await clickSidebarItem('声音电台');
-    await capture('audit_06_desktop_podcasts.png');
-    debugPrint('🏁 [STEP 6 PASS] 声音电台');
+    verifyViewportLayout(
+      '桌面声音电台',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('声音电台'),
+    );
 
     // 7. 我喜欢的音乐
     await clickSidebarItem('我喜欢的音乐');
-    await capture('audit_07_desktop_favorites.png');
-    debugPrint('🏁 [STEP 7 PASS] 我喜欢的音乐');
+    verifyViewportLayout(
+      '桌面我喜欢的音乐',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('我喜欢的音乐'),
+    );
 
     // 8. 本地与下载
     await clickSidebarItem('本地与下载');
-    await capture('audit_08_desktop_local.png');
-    debugPrint('🏁 [STEP 8 PASS] 本地与下载');
+    verifyViewportLayout(
+      '桌面本地与下载',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('本地与下载'),
+    );
 
     // 9. 播放历史
     await clickSidebarItem('播放历史');
-    await capture('audit_09_desktop_history.png');
-    debugPrint('🏁 [STEP 9 PASS] 播放历史');
+    verifyViewportLayout(
+      '桌面播放历史',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('播放历史'),
+    );
 
     // 10. 多端同步中心
     await clickSidebarItem('多端同步中心');
-    await capture('audit_10_desktop_sync.png');
-    debugPrint('🏁 [STEP 10 PASS] 多端同步中心');
+    verifyViewportLayout(
+      '桌面多端同步中心',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('多端同步中心'),
+    );
 
     // 11. LX 音源管理
     await clickSidebarItem('LX 音源管理');
-    await capture('audit_11_desktop_sources.png');
-    debugPrint('🏁 [STEP 11 PASS] LX 音源管理');
+    verifyViewportLayout(
+      '桌面 LX 音源管理',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('LX 音源管理'),
+    );
 
     // 12. 个性化设置 (浅色)
     await clickSidebarItem('个性化设置');
-    await capture('audit_12_desktop_settings_light.png');
-    debugPrint('🏁 [STEP 12 PASS] 个性化设置');
+    verifyViewportLayout(
+      '桌面个性化设置浅色',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('个性化设置'),
+    );
 
     // 13. 巨幕全屏歌词
     await tester.tap(find.byIcon(Icons.lyrics_rounded));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_15_desktop_fullscreen_lyrics.png');
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout(
+      '桌面全屏歌词',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.byIcon(Icons.fullscreen_exit_rounded),
+    );
 
     // 退出全屏歌词
     await tester.tap(find.byIcon(Icons.fullscreen_exit_rounded));
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 100));
 
     // 14. 弹窗与抽屉: 均衡器 EQ
     await tester.tap(find.byIcon(Icons.tune_rounded).last);
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_16_desktop_modal_eq.png');
-    // 关闭 EQ
-    await tester.tapAt(const Offset(50, 50)); // 点击蒙层关闭
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout('桌面 EQ 弹窗', expectedLogicalSize: desktopSize);
+    await tester.tapAt(const Offset(50, 50));
+    await tester.pump(const Duration(milliseconds: 100));
 
     // 15. 弹窗: 睡眠定时器
     await tester.tap(find.byIcon(Icons.hourglass_bottom_rounded));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_17_desktop_modal_sleep_timer.png');
-    // 关闭定时器
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout('桌面睡眠定时器弹窗', expectedLogicalSize: desktopSize);
     await tester.tapAt(const Offset(50, 50));
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 100));
 
     // 16. 抽屉: 播放队列
     await tester.tap(find.byIcon(Icons.queue_music_rounded).last);
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_18_desktop_drawer_queue.png');
-    // 关闭队列
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout('桌面播放队列抽屉', expectedLogicalSize: desktopSize);
     await tester.tap(find.byIcon(Icons.queue_music_rounded).last);
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 100));
 
     // 17. 切换深色模式
     themeProvider.toggleTheme();
-    await tester.pump(const Duration(milliseconds: 300));
-    // 回到发现页
-    await tester.scrollUntilVisible(find.text('发现音乐'), -50.0, scrollable: find.byType(Scrollable).first);
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.text('发现音乐'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_14_desktop_discover_dark.png');
+    await tester.pump(const Duration(milliseconds: 80));
+    await clickSidebarItem('发现音乐');
+    verifyViewportLayout(
+      '桌面发现音乐深色',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('发现音乐'),
+    );
 
-    // 设置深色模式
-    await tester.scrollUntilVisible(find.text('个性化设置'), 50.0, scrollable: find.byType(Scrollable).first);
-    await tester.pump(const Duration(milliseconds: 300));
-    await tester.tap(find.text('个性化设置'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_13_desktop_settings_dark.png');
+    await clickSidebarItem('个性化设置');
+    verifyViewportLayout(
+      '桌面个性化设置深色',
+      expectedLogicalSize: desktopSize,
+      expectedFinder: find.text('个性化设置'),
+    );
 
     // 恢复浅色
     themeProvider.toggleTheme();
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 80));
 
     // -------------------------------------------------------------------------
     // 2. 移动端原生全景走查 (逻辑尺寸 390 x 844, 物理像素 780 x 1688 @2x)
     // -------------------------------------------------------------------------
+    const mobileSize = Size(390, 844);
     tester.view.physicalSize = const Size(780, 1688);
     tester.view.devicePixelRatio = 2.0;
 
     await tester.pumpWidget(buildApp(home: const MobileScaffold()));
-    await tester.pump(const Duration(milliseconds: 400));
-    await capture('audit_19_mobile_home_discover.png');
+    await tester.pump(const Duration(milliseconds: 120));
+    verifyViewportLayout(
+      '移动端首页发现',
+      expectedLogicalSize: mobileSize,
+      expectedFinder: find.text('每日推荐'),
+    );
 
     // 移动端每日推荐二级页
     await tester.tap(find.text('每日推荐'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_20_mobile_daily_recommend.png');
-    // 返回
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout(
+      '移动端每日推荐',
+      expectedLogicalSize: mobileSize,
+      expectedFinder: find.byIcon(Icons.arrow_back_ios_new_rounded),
+    );
     await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 100));
 
-    // 移动端热门歌手（已取代私人漫游与全端对齐）
+    // 移动端热门歌手
     await tester.tap(find.text('热门歌手'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_21_mobile_artists.png');
-    // 返回
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout(
+      '移动端热门歌手',
+      expectedLogicalSize: mobileSize,
+      expectedFinder: find.byIcon(Icons.arrow_back_ios_new_rounded),
+    );
     await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded));
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 100));
 
     // 移动端探索 / 搜索
     await tester.tap(find.text('探索'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_22_mobile_search.png');
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout('移动端探索', expectedLogicalSize: mobileSize);
 
     // 移动端资料库
     await tester.tap(find.text('资料库'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_23_mobile_library.png');
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout('移动端资料库', expectedLogicalSize: mobileSize);
 
     // 移动端深色模式
     themeProvider.toggleTheme();
-    await tester.pump(const Duration(milliseconds: 300));
+    await tester.pump(const Duration(milliseconds: 80));
     await tester.tap(find.text('发现'));
-    await tester.pump(const Duration(milliseconds: 300));
-    await capture('audit_24_mobile_home_dark.png');
+    await tester.pump(const Duration(milliseconds: 100));
+    verifyViewportLayout('移动端深色首页', expectedLogicalSize: mobileSize);
 
-    // 清理
+    // 清理 widget 树（服务端及音频释放由 addTearDown 兜底执行）
     await tester.pumpWidget(const SizedBox());
     await tester.pump();
-    debugPrint('🧹 [TEARDOWN 1] audioService.pause()');
-    audioService.pause();
-    debugPrint('🧹 [TEARDOWN 2] audioService.dispose()');
-    audioService.dispose();
-    debugPrint('🧹 [TEARDOWN 3] LanSyncService.instance.stopServer()');
-    await LanSyncService.instance.stopServer();
-    LanSyncService.instance.client.dispose();
-    debugPrint('🧹 [TEARDOWN 4] ALL TEARDOWN FINISHED!');
   });
 }

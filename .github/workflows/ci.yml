@@ -8,13 +8,40 @@ on:
   workflow_dispatch:
 
 jobs:
-  # 1. 静态代码分析与全量测试套件
+  # 1. 静态代码分析、版本 SSOT 一致性与离线快捷全量测试套件
   code-quality-and-desktop-tests:
     name: Code Quality & Test Suites
     runs-on: ubuntu-latest
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
+
+      - name: Verify Version SSOT Consistency
+        run: |
+          python3 - <<'PY'
+          import json
+          import re
+          import sys
+
+          with open('app/pubspec.yaml', 'r', encoding='utf-8') as f:
+              pubspec = f.read()
+          m = re.search(r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)', pubspec, re.MULTILINE)
+          if not m:
+              print('ERROR: app/pubspec.yaml 缺少标准 version: X.Y.Z+N 定义')
+              sys.exit(1)
+          pub_name, pub_code = m.group(1), int(m.group(2))
+
+          with open('version_manifest.json', 'r', encoding='utf-8') as f:
+              manifest = json.load(f)
+          man_name = manifest.get('versionName')
+          man_code = manifest.get('versionCode')
+
+          print(f'pubspec.yaml -> {pub_name}+{pub_code}')
+          print(f'version_manifest.json -> {man_name}+{man_code}')
+          if man_name != pub_name or man_code != pub_code:
+              print('ERROR: version_manifest.json 与 app/pubspec.yaml 版本号不一致！')
+              sys.exit(1)
+          PY
 
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
@@ -30,14 +57,19 @@ jobs:
         working-directory: app
         run: flutter analyze
 
-      - name: Run Full Test Suites (Including Desktop Native E2E Journeys)
+      - name: Run Offline Fast Test Suites (0 Deadlock Gate)
         working-directory: app
-        run: flutter test
+        run: flutter test --concurrency=6 --timeout=45s
 
   # 2. Web 与 Android 快速预编译门禁 (Ubuntu)
   verify-web-and-android-build:
     name: Verify Web & Android Release Builds
     runs-on: ubuntu-latest
+    env:
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -65,25 +97,38 @@ jobs:
       - name: Configure Android Release Signing
         if: env.ANDROID_KEYSTORE_BASE64 != ''
         working-directory: app/android
-        env:
-          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           echo "$ANDROID_KEYSTORE_BASE64" | base64 -d > mellow-release.jks
-          cat <<EOF > key.properties
-          storePassword=$ANDROID_KEYSTORE_PASSWORD
-          keyPassword=$ANDROID_KEY_PASSWORD
-          keyAlias=$ANDROID_KEY_ALIAS
-          storeFile=mellow-release.jks
-          EOF
+          printf 'storePassword=%s\nkeyPassword=%s\nkeyAlias=%s\nstoreFile=mellow-release.jks\n' "$ANDROID_KEYSTORE_PASSWORD" "$ANDROID_KEY_PASSWORD" "$ANDROID_KEY_ALIAS" > key.properties
+          test -s mellow-release.jks && test -s key.properties
 
       - name: Compile Android APK Target
         working-directory: app
         run: flutter build apk --release
 
-  # 3. Windows 原生客户端编译预检 (Windows)
+  # 3. macOS 原生桌面端编译预检 (macOS)
+  verify-macos-desktop-build:
+    name: Verify macOS Desktop Debug Build
+    runs-on: macos-14
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Install Dependencies
+        working-directory: app
+        run: flutter pub get
+
+      - name: Compile macOS Desktop Debug Target
+        working-directory: app
+        run: flutter build macos --debug
+
+  # 4. Windows 原生客户端编译预检 (Windows)
   build-windows-desktop-client:
     name: Build Windows Desktop Release Executable
     runs-on: windows-latest
@@ -111,7 +156,11 @@ jobs:
       - name: Compile Windows Setup Installer
         shell: pwsh
         run: |
-          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" app/windows/installer.iss
+          $line = Get-Content app/pubspec.yaml | Where-Object { $_ -match '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)' } | Select-Object -First 1
+          if (-not $line) { throw "Failed to parse version from app/pubspec.yaml" }
+          $null = $line -match '^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)'
+          $VERSION_NAME = $Matches[1]
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$VERSION_NAME" app/windows/installer.iss
           Move-Item app/windows/Mellow-Music-Windows-x64-Setup.exe .
 
       - name: Upload Windows Setup Artifact
