@@ -34,41 +34,111 @@ class MellowResponsiveDialogShell extends StatelessWidget {
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final screenSize = MediaQuery.sizeOf(context);
     final safePadding = MediaQuery.paddingOf(context);
+    final isKeyboardOpen = viewInsets.bottom > 0;
+
+    // 软键盘弹出时紧凑化外边距与卡片内边距，留出最大化可视交互高度
+    final effectiveInsetPadding = isKeyboardOpen
+        ? EdgeInsets.symmetric(
+            horizontal: math.min(insetPadding.horizontal / 2, 14.0),
+            vertical: math.min(insetPadding.vertical / 2, 8.0),
+          )
+        : insetPadding;
+    final effectiveContentPadding = isKeyboardOpen
+        ? EdgeInsets.symmetric(
+            horizontal: math.min(contentPadding.horizontal / 2, 16.0),
+            vertical: math.min(contentPadding.vertical / 2, 14.0),
+          )
+        : contentPadding;
+
+    // 软键盘开启时底部安全区已被键盘覆盖，仅计入未被键盘吞并的底部安全区，避免重复扣距
+    final effectiveSafeBottom =
+        math.max(0.0, safePadding.bottom - viewInsets.bottom);
     final availableHeight = math.max(
-      240.0,
-      screenSize.height - safePadding.vertical - viewInsets.bottom - insetPadding.vertical,
+      120.0,
+      screenSize.height -
+          safePadding.top -
+          effectiveSafeBottom -
+          viewInsets.bottom -
+          effectiveInsetPadding.vertical,
     );
     final resolvedMaxHeight = maxHeight != null
         ? math.min(maxHeight!, availableHeight)
-        : math.min(screenSize.height * maxHeightFactor, availableHeight);
+        : math.min(
+            isKeyboardOpen
+                ? availableHeight
+                : screenSize.height * maxHeightFactor,
+            availableHeight,
+          );
 
+    // 移除外层冗余的 AnimatedPadding(viewInsets.bottom)，将键盘避让全权交由原生 Dialog 单次处理，
+    // 彻底消除软键盘弹起时的双倍扣距压扁裁切。
     return SafeArea(
-      child: AnimatedPadding(
-        duration: const Duration(milliseconds: 160),
-        curve: Curves.easeOut,
-        padding: EdgeInsets.only(bottom: viewInsets.bottom),
-        child: Dialog(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          insetPadding: insetPadding,
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: maxWidth,
-              maxHeight: resolvedMaxHeight,
-            ),
-            child: SoftCard(
-              padding: contentPadding,
-              borderRadius: borderRadius ?? MellowRadii.borderR24,
-              child: scrollable
-                  ? SingleChildScrollView(
-                      physics: const BouncingScrollPhysics(),
-                      child: child,
-                    )
-                  : child,
-            ),
+      bottom: !isKeyboardOpen,
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        insetPadding: effectiveInsetPadding,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: maxWidth,
+            maxHeight: resolvedMaxHeight,
+          ),
+          child: SoftCard(
+            padding: effectiveContentPadding,
+            borderRadius: borderRadius ?? MellowRadii.borderR24,
+            child: scrollable
+                ? SingleChildScrollView(
+                    physics: const BouncingScrollPhysics(),
+                    child: child,
+                  )
+                : child,
           ),
         ),
       ),
+    );
+  }
+}
+
+/// 粘性头尾弹窗布局：固定顶部 Header 与底部操作栏，中间内容在矮屏或软键盘态下紧凑自适应滚动，
+/// 确保标题与提交/取消按钮始终完整停留在可视高度内可点击。
+class MellowStickyDialogLayout extends StatelessWidget {
+  final Widget header;
+  final Widget body;
+  final Widget? footer;
+  final double spacing;
+  final double compactSpacing;
+
+  const MellowStickyDialogLayout({
+    super.key,
+    required this.header,
+    required this.body,
+    this.footer,
+    this.spacing = 16,
+    this.compactSpacing = 10,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final gap = isKeyboardOpen ? compactSpacing : spacing;
+
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        header,
+        SizedBox(height: gap),
+        Flexible(
+          child: SingleChildScrollView(
+            physics: const BouncingScrollPhysics(),
+            child: body,
+          ),
+        ),
+        if (footer != null) ...[
+          SizedBox(height: gap),
+          footer!,
+        ],
+      ],
     );
   }
 }

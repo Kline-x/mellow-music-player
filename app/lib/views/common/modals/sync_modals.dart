@@ -123,211 +123,213 @@ class _WebDavConfigModalState extends State<WebDavConfigModal> {
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
     final isDark = theme.isDarkMode;
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return MellowResponsiveDialogShell(
       maxWidth: 480,
+      scrollable: false,
       contentPadding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          MellowDialogHeader(
-            icon: Icons.cloud_sync_rounded,
-            title: '配置 WebDAV 私有云盘',
-            subtitle: '跨设备热备与多端同步',
-            theme: theme,
-            onClose: () => Navigator.of(context).pop(),
-          ),
-          const SizedBox(height: 16),
-
-          // 快捷填充芯片（Wrap 弹性换行防窄屏溢出）
-          Wrap(
-            spacing: 8,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text('推荐服务商: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
-              GestureDetector(
-                onTap: () {
-                  setState(() {
-                    _serverCtrl.text = 'https://dav.jianguoyun.com/dav/';
-                  });
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: theme.accentColor.withValues(alpha: 0.12),
-                    borderRadius: MellowRadii.borderPill,
-                  ),
-                  child: Text('坚果云 WebDAV', style: TextStyle(fontSize: 11, color: theme.accentColor, fontWeight: FontWeight.bold)),
-                ),
-              ),
-              GestureDetector(
-                onTap: () {
-                  setState(() {
-                    _serverCtrl.text = 'https://your-nextcloud.com/remote.php/dav/files/user/';
-                  });
-                },
-                child: Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05),
-                    borderRadius: MellowRadii.borderPill,
-                  ),
-                  child: Text('Nextcloud / 自建', style: TextStyle(fontSize: 11, color: theme.textSecondary)),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 14),
-
-          Text('服务器端点 URL', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _serverCtrl,
-              focusNode: _serverFocus,
-              scrollPadding: const EdgeInsets.only(bottom: 120),
-              style: TextStyle(color: theme.textPrimary, fontSize: 13),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: 'https://dav.jianguoyun.com/dav/'),
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          Text('账号 / 邮箱', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _userCtrl,
-              focusNode: _userFocus,
-              scrollPadding: const EdgeInsets.only(bottom: 120),
-              style: TextStyle(color: theme.textPrimary, fontSize: 13),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: 'username@example.com'),
-            ),
-          ),
-          const SizedBox(height: 12),
-
-          Text('应用密码 / Token', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            borderRadius: MellowRadii.borderR12,
-            child: Row(
+      child: MellowStickyDialogLayout(
+        spacing: 16,
+        compactSpacing: 10,
+        header: MellowDialogHeader(
+          icon: Icons.cloud_sync_rounded,
+          title: '配置 WebDAV 私有云盘',
+          subtitle: '跨设备热备与多端同步',
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(),
+        ),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 快捷填充芯片（Wrap 弹性换行防窄屏溢出）
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
               children: [
-                Expanded(
-                  child: TextField(
-                    controller: _passCtrl,
-                    focusNode: _passFocus,
-                    obscureText: _obscurePassword,
-                    scrollPadding: const EdgeInsets.only(bottom: 120),
-                    style: TextStyle(color: theme.textPrimary, fontSize: 13),
-                    decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '第三方应用授权密码'),
+                Text('推荐服务商: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                GestureDetector(
+                  onTap: () {
+                    setState(() {
+                      _serverCtrl.text = 'https://dav.jianguoyun.com/dav/';
+                    });
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: theme.accentColor.withValues(alpha: 0.12),
+                      borderRadius: MellowRadii.borderPill,
+                    ),
+                    child: Text('坚果云 WebDAV', style: TextStyle(fontSize: 11, color: theme.accentColor, fontWeight: FontWeight.bold)),
                   ),
                 ),
-                IconButton(
-                  icon: Icon(_obscurePassword ? Icons.visibility_off_rounded : Icons.visibility_rounded, size: 18, color: theme.textMuted),
-                  onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
+                GestureDetector(
+                  onTap: () {
+                    setState(() {
+                      _serverCtrl.text = 'https://your-nextcloud.com/remote.php/dav/files/user/';
+                    });
+                  },
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: isDark ? Colors.white10 : Colors.black.withValues(alpha: 0.05),
+                      borderRadius: MellowRadii.borderPill,
+                    ),
+                    child: Text('Nextcloud / 自建', style: TextStyle(fontSize: 11, color: theme.textSecondary)),
+                  ),
                 ),
               ],
             ),
-          ),
-          const SizedBox(height: 12),
+            SizedBox(height: isKeyboardOpen ? 10 : 14),
 
-          Text('备份子目录 (选填)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _dirCtrl,
-              focusNode: _dirFocus,
-              scrollPadding: const EdgeInsets.only(bottom: 120),
-              style: TextStyle(color: theme.textPrimary, fontSize: 13),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '/mellow_music/'),
-            ),
-          ),
-          const SizedBox(height: 16),
-
-          if (_testMessage != null) ...[
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              decoration: BoxDecoration(
-                color: (_testSuccess == true
-                        ? const Color(0xFF10B981)
-                        : (_testSuccess == false ? const Color(0xFFEF4444) : theme.accentColor))
-                    .withValues(alpha: 0.12),
-                borderRadius: MellowRadii.borderR8,
+            Text('服务器端点 URL', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _serverCtrl,
+                focusNode: _serverFocus,
+                scrollPadding: const EdgeInsets.only(bottom: 120),
+                style: TextStyle(color: theme.textPrimary, fontSize: 13),
+                decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: 'https://dav.jianguoyun.com/dav/'),
               ),
+            ),
+            const SizedBox(height: 10),
+
+            Text('账号 / 邮箱', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _userCtrl,
+                focusNode: _userFocus,
+                scrollPadding: const EdgeInsets.only(bottom: 120),
+                style: TextStyle(color: theme.textPrimary, fontSize: 13),
+                decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: 'username@example.com'),
+              ),
+            ),
+            const SizedBox(height: 10),
+
+            Text('应用密码 / Token', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              borderRadius: MellowRadii.borderR12,
               child: Row(
                 children: [
-                  if (_isTesting)
-                    SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor))
-                  else
-                    Icon(
-                      _testSuccess == true ? Icons.check_circle_rounded : Icons.error_outline_rounded,
-                      size: 16,
-                      color: _testSuccess == true ? const Color(0xFF10B981) : const Color(0xFFEF4444),
-                    ),
-                  const SizedBox(width: 8),
                   Expanded(
-                    child: Text(
-                      _testMessage!,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: _testSuccess == true
-                            ? const Color(0xFF10B981)
-                            : (_testSuccess == false ? const Color(0xFFEF4444) : theme.accentColor),
-                        fontWeight: FontWeight.w600,
-                      ),
+                    child: TextField(
+                      controller: _passCtrl,
+                      focusNode: _passFocus,
+                      obscureText: _obscurePassword,
+                      scrollPadding: const EdgeInsets.only(bottom: 120),
+                      style: TextStyle(color: theme.textPrimary, fontSize: 13),
+                      decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '第三方应用授权密码'),
                     ),
+                  ),
+                  IconButton(
+                    icon: Icon(_obscurePassword ? Icons.visibility_off_rounded : Icons.visibility_rounded, size: 18, color: theme.textMuted),
+                    onPressed: () => setState(() => _obscurePassword = !_obscurePassword),
                   ),
                 ],
               ),
             ),
-            const SizedBox(height: 16),
-          ],
+            const SizedBox(height: 10),
 
-          SizedBox(
-            width: double.infinity,
-            child: Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 10,
-              runSpacing: 10,
-              children: [
-                SoftButton(
-                  label: _isTesting ? '正在测试...' : '测试连接',
-                  icon: Icons.network_check_rounded,
-                  onTap: _isTesting ? null : _testConnection,
+            Text('备份子目录 (选填)', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _dirCtrl,
+                focusNode: _dirFocus,
+                scrollPadding: const EdgeInsets.only(bottom: 120),
+                style: TextStyle(color: theme.textPrimary, fontSize: 13),
+                decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '/mellow_music/'),
+              ),
+            ),
+
+            if (_testMessage != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                decoration: BoxDecoration(
+                  color: (_testSuccess == true
+                          ? const Color(0xFF10B981)
+                          : (_testSuccess == false ? const Color(0xFFEF4444) : theme.accentColor))
+                      .withValues(alpha: 0.12),
+                  borderRadius: MellowRadii.borderR8,
                 ),
-                Wrap(
-                  spacing: 10,
-                  runSpacing: 8,
+                child: Row(
                   children: [
-                    SoftButton(
-                      label: '取消',
-                      onTap: () => Navigator.of(context).pop(),
-                    ),
-                    SoftButton(
-                      label: '保存配置',
-                      icon: Icons.save_rounded,
-                      isActive: true,
-                      onTap: _saveConfig,
+                    if (_isTesting)
+                      SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor))
+                    else
+                      Icon(
+                        _testSuccess == true ? Icons.check_circle_rounded : Icons.error_outline_rounded,
+                        size: 16,
+                        color: _testSuccess == true ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _testMessage!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: _testSuccess == true
+                              ? const Color(0xFF10B981)
+                              : (_testSuccess == false ? const Color(0xFFEF4444) : theme.accentColor),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
                     ),
                   ],
                 ),
-              ],
-            ),
+              ),
+            ],
+          ],
+        ),
+        footer: SizedBox(
+          width: double.infinity,
+          child: Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 10,
+            runSpacing: 8,
+            children: [
+              SoftButton(
+                label: _isTesting ? '正在测试...' : '测试连接',
+                icon: Icons.network_check_rounded,
+                onTap: _isTesting ? null : _testConnection,
+              ),
+              Wrap(
+                spacing: 10,
+                runSpacing: 8,
+                children: [
+                  SoftButton(
+                    label: '取消',
+                    onTap: () => Navigator.of(context).pop(),
+                  ),
+                  SoftButton(
+                    label: '保存配置',
+                    icon: Icons.save_rounded,
+                    isActive: true,
+                    onTap: _saveConfig,
+                  ),
+                ],
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }
@@ -526,6 +528,8 @@ class _ImportSnapshotModalState extends State<ImportSnapshotModal> {
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
     final screenH = MediaQuery.sizeOf(context).height;
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final gap = isKeyboardOpen ? 8.0 : 12.0;
 
     return MellowResponsiveDialogShell(
       maxWidth: 480,
@@ -542,10 +546,10 @@ class _ImportSnapshotModalState extends State<ImportSnapshotModal> {
             theme: theme,
             onClose: () => Navigator.of(context).pop(),
           ),
-          const SizedBox(height: 14),
+          SizedBox(height: gap),
 
           Text('请在下方粘贴导出的快照 JSON 数据：', style: TextStyle(fontSize: 12.5, color: theme.textSecondary)),
-          const SizedBox(height: 8),
+          SizedBox(height: isKeyboardOpen ? 6.0 : 8.0),
 
           Expanded(
             child: RecessedWell(
@@ -564,7 +568,7 @@ class _ImportSnapshotModalState extends State<ImportSnapshotModal> {
               ),
             ),
           ),
-          const SizedBox(height: 12),
+          SizedBox(height: gap),
 
           if (_error != null) ...[
             Text(_error!, style: const TextStyle(color: Color(0xFFEF4444), fontSize: 12)),
@@ -766,368 +770,370 @@ class _LanPairingModalState extends State<LanPairingModal> {
     final port = _lanService.serverPort;
     final authKey = _lanService.serverAuthKey;
     final pairingUri = _lanService.generatePairingUri(localIp);
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return MellowResponsiveDialogShell(
       maxWidth: 520,
+      scrollable: false,
       contentPadding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          MellowDialogHeader(
-            icon: Icons.hub_rounded,
-            iconColor: Colors.indigoAccent,
-            title: '局域网近场直连配对',
-            subtitle: '同 Wi-Fi 局域网下秒级 P2P 快照投送与歌单漫游',
-            theme: theme,
-            onClose: () => Navigator.of(context).pop(),
-          ),
-          const SizedBox(height: 18),
-
-          // 本机服务卡片
-          Text('本机节点信息', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 8),
-          RecessedWell(
-            padding: const EdgeInsets.all(14),
-            borderRadius: MellowRadii.borderR16,
-            child: Column(
-              children: [
-                Row(
-                  children: [
-                    Text('本机地址: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
-                    Expanded(
-                      child: SelectableText(
-                        '$localIp:$port',
-                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: theme.textPrimary),
-                      ),
-                    ),
-                    InkWell(
-                      onTap: () {
-                        Clipboard.setData(ClipboardData(text: '$localIp:$port'));
-                        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制本机地址')));
-                      },
-                      child: Padding(
-                        padding: const EdgeInsets.all(4),
-                        child: Icon(Icons.copy_rounded, size: 15, color: theme.accentColor),
-                      ),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                SizedBox(
-                  width: double.infinity,
-                  child: Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 8,
-                    runSpacing: 6,
+      child: MellowStickyDialogLayout(
+        spacing: 16,
+        compactSpacing: 10,
+        header: MellowDialogHeader(
+          icon: Icons.hub_rounded,
+          iconColor: Colors.indigoAccent,
+          title: '局域网近场直连配对',
+          subtitle: '同 Wi-Fi 局域网下秒级 P2P 快照投送与歌单漫游',
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(),
+        ),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 本机服务卡片
+            Text('本机节点信息', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 8),
+            RecessedWell(
+              padding: const EdgeInsets.all(14),
+              borderRadius: MellowRadii.borderR16,
+              child: Column(
+                children: [
+                  Row(
                     children: [
-                      Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text('配对密钥: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
-                          Container(
-                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
-                            decoration: BoxDecoration(
-                              color: theme.accentColor.withValues(alpha: 0.15),
-                              borderRadius: MellowRadii.borderPill,
-                            ),
-                            child: Text(
-                              authKey.isNotEmpty ? authKey : '免密',
-                              style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.accentColor),
-                            ),
-                          ),
-                        ],
+                      Text('本机地址: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                      Expanded(
+                        child: SelectableText(
+                          '$localIp:$port',
+                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: theme.textPrimary),
+                        ),
                       ),
                       InkWell(
                         onTap: () {
-                          Clipboard.setData(ClipboardData(text: pairingUri));
-                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制 lxsync:// 完整配对协议链接')));
+                          Clipboard.setData(ClipboardData(text: '$localIp:$port'));
+                          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制本机地址')));
                         },
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Icon(Icons.link_rounded, size: 15, color: theme.accentColor),
-                            const SizedBox(width: 4),
-                            Text('复制配对 URI', style: TextStyle(fontSize: 11.5, color: theme.accentColor, fontWeight: FontWeight.bold)),
-                          ],
+                        child: Padding(
+                          padding: const EdgeInsets.all(4),
+                          child: Icon(Icons.copy_rounded, size: 15, color: theme.accentColor),
                         ),
                       ),
                     ],
                   ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 18),
-
-          // 局域网在线设备发现
-          Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-            children: [
-              Flexible(
-                child: Text(
-                  '在线协同设备 (${_discoveredDevices.length})',
-                  style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary),
-                  overflow: TextOverflow.ellipsis,
-                ),
-              ),
-              InkWell(
-                onTap: _isScanning ? null : _scanLanDevices,
-                borderRadius: BorderRadius.circular(12),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      if (_isScanning)
-                        SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor))
-                      else
-                        Icon(Icons.radar_rounded, size: 14, color: theme.accentColor),
-                      const SizedBox(width: 4),
-                      Text(
-                        _isScanning ? '正在扫描...' : '雷达扫描',
-                        style: TextStyle(fontSize: 11.5, color: theme.accentColor, fontWeight: FontWeight.bold),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-
-          if (_isScanning && _discoveredDevices.isEmpty)
-            RecessedWell(
-              padding: const EdgeInsets.all(16),
-              borderRadius: MellowRadii.borderR16,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor)),
-                  const SizedBox(width: 10),
-                  Flexible(
-                    child: Text('正在扫描局域网内的 PC 与手机设备...', style: TextStyle(fontSize: 12, color: theme.textMuted)),
-                  ),
-                ],
-              ),
-            )
-          else if (_discoveredDevices.isNotEmpty)
-            SizedBox(
-              height: math.min(180.0, _discoveredDevices.length * 76.0),
-              child: ListView.builder(
-                controller: _deviceScrollCtrl,
-                itemCount: _discoveredDevices.length,
-                itemBuilder: (ctx, idx) {
-                  final dev = _discoveredDevices[idx];
-                  final isPushingThis = _pushingDeviceId == dev.id;
-                  return Padding(
-                    padding: const EdgeInsets.only(bottom: 8),
-                    child: SoftCard(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
-                      borderRadius: MellowRadii.borderR12,
-                      onTap: () {
-                        _targetIpCtrl.text = dev.ip;
-                        _targetPortCtrl.text = dev.port.toString();
-                        if (dev.authKey != null) _targetKeyCtrl.text = dev.authKey!;
-                      },
-                      child: Row(
-                        children: [
-                          Container(
-                            padding: const EdgeInsets.all(8),
-                            decoration: BoxDecoration(
-                              color: dev.osBrandColor.withValues(alpha: 0.15),
-                              borderRadius: MellowRadii.borderR8,
+                  const SizedBox(height: 8),
+                  SizedBox(
+                    width: double.infinity,
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text('配对密钥: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                              decoration: BoxDecoration(
+                                color: theme.accentColor.withValues(alpha: 0.15),
+                                borderRadius: MellowRadii.borderPill,
+                              ),
+                              child: Text(
+                                authKey.isNotEmpty ? authKey : '免密',
+                                style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.accentColor),
+                              ),
                             ),
-                            child: Icon(dev.deviceIcon, color: dev.osBrandColor, size: 20),
+                          ],
+                        ),
+                        InkWell(
+                          onTap: () {
+                            Clipboard.setData(ClipboardData(text: pairingUri));
+                            ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('已复制 lxsync:// 完整配对协议链接')));
+                          },
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.link_rounded, size: 15, color: theme.accentColor),
+                              const SizedBox(width: 4),
+                              Text('复制配对 URI', style: TextStyle(fontSize: 11.5, color: theme.accentColor, fontWeight: FontWeight.bold)),
+                            ],
                           ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        dev.name,
-                                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: theme.textPrimary),
-                                        overflow: TextOverflow.ellipsis,
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
-                                      decoration: BoxDecoration(
-                                        color: dev.osBrandColor.withValues(alpha: 0.12),
-                                        borderRadius: MellowRadii.borderPill,
-                                      ),
-                                      child: Text(
-                                        dev.displayOsName,
-                                        style: TextStyle(fontSize: 9.5, color: dev.osBrandColor, fontWeight: FontWeight.bold),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  '${dev.ip}:${dev.port} · ${dev.displayDeviceTypeName}',
-                                  style: TextStyle(fontSize: 11, color: theme.textMuted),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          SoftButton(
-                            label: isPushingThis ? '投送中' : '一键投送',
-                            icon: Icons.send_rounded,
-                            iconSize: 14,
-                            isActive: true,
-                            isPill: true,
-                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                            onTap: isPushingThis ? null : () => _pushToDevice(dev),
-                          ),
-                        ],
-                      ),
-                    ),
-                  );
-                },
-              ),
-            )
-          else
-            RecessedWell(
-              padding: const EdgeInsets.all(12),
-              borderRadius: MellowRadii.borderR12,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Icon(Icons.wifi_find_rounded, size: 16, color: theme.textMuted),
-                  const SizedBox(width: 6),
-                  Flexible(
-                    child: Text(
-                      '暂未扫描到在线设备，可点右上角重新探测或手动直连',
-                      style: TextStyle(fontSize: 11.5, color: theme.textMuted),
+                        ),
+                      ],
                     ),
                   ),
                 ],
               ),
             ),
-          const SizedBox(height: 18),
+            SizedBox(height: isKeyboardOpen ? 12 : 16),
 
-          // 手动直连投送目标
-          Text('向目标设备直连发送曲库快照', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 8),
-          Row(
-            children: [
-              Expanded(
-                flex: 3,
-                child: RecessedWell(
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  borderRadius: MellowRadii.borderR12,
-                  child: TextField(
-                    controller: _targetIpCtrl,
-                    focusNode: _ipFocus,
-                    scrollPadding: const EdgeInsets.only(bottom: 120),
-                    style: TextStyle(color: theme.textPrimary, fontSize: 13),
-                    decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '目标设备 IP (如 192.168.1.100)'),
-                  ),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 1,
-                child: RecessedWell(
-                  height: 40,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
-                  borderRadius: MellowRadii.borderR12,
-                  child: TextField(
-                    controller: _targetPortCtrl,
-                    focusNode: _portFocus,
-                    scrollPadding: const EdgeInsets.only(bottom: 120),
-                    style: TextStyle(color: theme.textPrimary, fontSize: 13),
-                    decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '23332'),
-                  ),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          RecessedWell(
-            height: 40,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _targetKeyCtrl,
-              focusNode: _keyFocus,
-              scrollPadding: const EdgeInsets.only(bottom: 120),
-              style: TextStyle(color: theme.textPrimary, fontSize: 13),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '目标配对密钥 (选填)'),
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          if (_statusMessage != null) ...[
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: _pushSuccess == true
-                    ? const Color(0xFF10B981).withValues(alpha: 0.12)
-                    : (_pushSuccess == false
-                        ? const Color(0xFFEF4444).withValues(alpha: 0.12)
-                        : theme.accentColor.withValues(alpha: 0.12)),
-                borderRadius: MellowRadii.borderR12,
-              ),
-              child: Row(
-                children: [
-                  if (_isPushing)
-                    SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor))
-                  else
-                    Icon(
-                      _pushSuccess == true ? Icons.check_circle_rounded : Icons.info_outline_rounded,
-                      size: 16,
-                      color: _pushSuccess == true ? const Color(0xFF10B981) : const Color(0xFFEF4444),
-                    ),
-                  const SizedBox(width: 8),
-                  Expanded(
-                    child: Text(
-                      _statusMessage!,
-                      style: TextStyle(
-                        fontSize: 12,
-                        color: _pushSuccess == true ? const Color(0xFF10B981) : (_pushSuccess == false ? const Color(0xFFEF4444) : theme.accentColor),
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(height: 14),
-          ],
-
-          Align(
-            alignment: Alignment.centerRight,
-            child: Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              alignment: WrapAlignment.end,
+            // 局域网在线设备发现
+            Row(
+              mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
-                SoftButton(
-                  label: '关闭',
-                  onTap: () => Navigator.of(context).pop(),
+                Flexible(
+                  child: Text(
+                    '在线协同设备 (${_discoveredDevices.length})',
+                    style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary),
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
-                SoftButton(
-                  label: _isPushing ? '正在投送...' : '立即无线投送',
-                  icon: Icons.send_rounded,
-                  isActive: true,
-                  onTap: _isPushing ? null : _handlePush,
+                InkWell(
+                  onTap: _isScanning ? null : _scanLanDevices,
+                  borderRadius: BorderRadius.circular(12),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_isScanning)
+                          SizedBox(width: 12, height: 12, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor))
+                        else
+                          Icon(Icons.radar_rounded, size: 14, color: theme.accentColor),
+                        const SizedBox(width: 4),
+                        Text(
+                          _isScanning ? '正在扫描...' : '雷达扫描',
+                          style: TextStyle(fontSize: 11.5, color: theme.accentColor, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ],
             ),
+            const SizedBox(height: 8),
+
+            if (_isScanning && _discoveredDevices.isEmpty)
+              RecessedWell(
+                padding: const EdgeInsets.all(16),
+                borderRadius: MellowRadii.borderR16,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    SizedBox(width: 16, height: 16, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor)),
+                    const SizedBox(width: 10),
+                    Flexible(
+                      child: Text('正在扫描局域网内的 PC 与手机设备...', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                    ),
+                  ],
+                ),
+              )
+            else if (_discoveredDevices.isNotEmpty)
+              SizedBox(
+                height: math.min(180.0, _discoveredDevices.length * 76.0),
+                child: ListView.builder(
+                  controller: _deviceScrollCtrl,
+                  itemCount: _discoveredDevices.length,
+                  itemBuilder: (ctx, idx) {
+                    final dev = _discoveredDevices[idx];
+                    final isPushingThis = _pushingDeviceId == dev.id;
+                    return Padding(
+                      padding: const EdgeInsets.only(bottom: 8),
+                      child: SoftCard(
+                        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+                        borderRadius: MellowRadii.borderR12,
+                        onTap: () {
+                          _targetIpCtrl.text = dev.ip;
+                          _targetPortCtrl.text = dev.port.toString();
+                          if (dev.authKey != null) _targetKeyCtrl.text = dev.authKey!;
+                        },
+                        child: Row(
+                          children: [
+                            Container(
+                              padding: const EdgeInsets.all(8),
+                              decoration: BoxDecoration(
+                                color: dev.osBrandColor.withValues(alpha: 0.15),
+                                borderRadius: MellowRadii.borderR8,
+                              ),
+                              child: Icon(dev.deviceIcon, color: dev.osBrandColor, size: 20),
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          dev.name,
+                                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13, color: theme.textPrimary),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+                                        decoration: BoxDecoration(
+                                          color: dev.osBrandColor.withValues(alpha: 0.12),
+                                          borderRadius: MellowRadii.borderPill,
+                                        ),
+                                        child: Text(
+                                          dev.displayOsName,
+                                          style: TextStyle(fontSize: 9.5, color: dev.osBrandColor, fontWeight: FontWeight.bold),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    '${dev.ip}:${dev.port} · ${dev.displayDeviceTypeName}',
+                                    style: TextStyle(fontSize: 11, color: theme.textMuted),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                  ),
+                                ],
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            SoftButton(
+                              label: isPushingThis ? '投送中' : '一键投送',
+                              icon: Icons.send_rounded,
+                              iconSize: 14,
+                              isActive: true,
+                              isPill: true,
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                              onTap: isPushingThis ? null : () => _pushToDevice(dev),
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              )
+            else
+              RecessedWell(
+                padding: const EdgeInsets.all(12),
+                borderRadius: MellowRadii.borderR12,
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(Icons.wifi_find_rounded, size: 16, color: theme.textMuted),
+                    const SizedBox(width: 6),
+                    Flexible(
+                      child: Text(
+                        '暂未扫描到在线设备，可点右上角重新探测或手动直连',
+                        style: TextStyle(fontSize: 11.5, color: theme.textMuted),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            SizedBox(height: isKeyboardOpen ? 12 : 16),
+
+            // 手动直连投送目标
+            Text('向目标设备直连发送曲库快照', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 8),
+            Row(
+              children: [
+                Expanded(
+                  flex: 3,
+                  child: RecessedWell(
+                    height: 40,
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    borderRadius: MellowRadii.borderR12,
+                    child: TextField(
+                      controller: _targetIpCtrl,
+                      focusNode: _ipFocus,
+                      scrollPadding: const EdgeInsets.only(bottom: 120),
+                      style: TextStyle(color: theme.textPrimary, fontSize: 13),
+                      decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '目标设备 IP (如 192.168.1.100)'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  flex: 1,
+                  child: RecessedWell(
+                    height: 40,
+                    padding: const EdgeInsets.symmetric(horizontal: 10),
+                    borderRadius: MellowRadii.borderR12,
+                    child: TextField(
+                      controller: _targetPortCtrl,
+                      focusNode: _portFocus,
+                      scrollPadding: const EdgeInsets.only(bottom: 120),
+                      style: TextStyle(color: theme.textPrimary, fontSize: 13),
+                      decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '23332'),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            RecessedWell(
+              height: 40,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _targetKeyCtrl,
+                focusNode: _keyFocus,
+                scrollPadding: const EdgeInsets.only(bottom: 120),
+                style: TextStyle(color: theme.textPrimary, fontSize: 13),
+                decoration: const InputDecoration(border: InputBorder.none, isDense: true, hintText: '目标配对密钥 (选填)'),
+              ),
+            ),
+
+            if (_statusMessage != null) ...[
+              const SizedBox(height: 12),
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: _pushSuccess == true
+                      ? const Color(0xFF10B981).withValues(alpha: 0.12)
+                      : (_pushSuccess == false
+                          ? const Color(0xFFEF4444).withValues(alpha: 0.12)
+                          : theme.accentColor.withValues(alpha: 0.12)),
+                  borderRadius: MellowRadii.borderR12,
+                ),
+                child: Row(
+                  children: [
+                    if (_isPushing)
+                      SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor))
+                    else
+                      Icon(
+                        _pushSuccess == true ? Icons.check_circle_rounded : Icons.info_outline_rounded,
+                        size: 16,
+                        color: _pushSuccess == true ? const Color(0xFF10B981) : const Color(0xFFEF4444),
+                      ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _statusMessage!,
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: _pushSuccess == true ? const Color(0xFF10B981) : (_pushSuccess == false ? const Color(0xFFEF4444) : theme.accentColor),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+        footer: Align(
+          alignment: Alignment.centerRight,
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              SoftButton(
+                label: '关闭',
+                onTap: () => Navigator.of(context).pop(),
+              ),
+              SoftButton(
+                label: _isPushing ? '正在投送...' : '立即无线投送',
+                icon: Icons.send_rounded,
+                isActive: true,
+                onTap: _isPushing ? null : _handlePush,
+              ),
+            ],
           ),
-        ],
+        ),
       ),
     );
   }

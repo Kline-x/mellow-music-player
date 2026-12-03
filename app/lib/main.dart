@@ -10,6 +10,7 @@ import 'core/audio/equalizer_manager.dart';
 import 'core/audio/player_backend.dart';
 import 'core/audio/web_audio_dsp_backend.dart';
 import 'core/storage/storage_service.dart';
+import 'core/services/version_check_service.dart';
 import 'core/sources/lx_script_sandbox.dart';
 import 'core/window/desktop_floating_lyric_service.dart';
 import 'core/audio/windows_tray_service.dart';
@@ -79,6 +80,12 @@ void main() async {
 
   // 首帧立即上屏后，后台异步非阻塞并行初始化非核心重量级服务，根除启动黑屏与卡顿
   Future.microtask(() async {
+    try {
+      await VersionCheckService.instance.syncCurrentVersionFromPlatform();
+    } catch (e) {
+      debugPrint('[Init] VersionCheckService 版本同步异常: $e');
+    }
+
     try {
       await LxSourceEngine.instance.initFromStorage();
       // ignore: avoid_print

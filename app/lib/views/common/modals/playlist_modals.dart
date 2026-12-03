@@ -79,181 +79,183 @@ class _ImportPlaylistModalState extends State<ImportPlaylistModal> {
 
     return MellowResponsiveDialogShell(
       maxWidth: 520,
+      scrollable: false,
       insetPadding: const EdgeInsets.symmetric(horizontal: 18, vertical: 24),
       contentPadding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          MellowDialogHeader(
-            icon: Icons.queue_music_rounded,
-            circleIconBackground: true,
-            title: '一键导入外部歌单',
-            subtitle: '支持网易云音乐公开歌单 ID 或分享链接一键解析',
-            theme: theme,
-            onClose: () => Navigator.of(context).pop(),
-          ),
-          const SizedBox(height: 18),
-
-          // 输入框
-          RecessedWell(
-            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-            borderRadius: MellowRadii.borderR16,
-            child: Row(
-              children: [
-                Icon(Icons.link_rounded, color: theme.accentColor, size: 20),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: TextField(
-                    controller: _controller,
-                    focusNode: _focusNode,
-                    scrollPadding: const EdgeInsets.only(bottom: 100),
-                    style: TextStyle(color: theme.textPrimary, fontSize: 14),
-                    decoration: InputDecoration(
-                      hintText: '输入歌单ID (如 3778678) 或粘贴分享链接...',
-                      hintStyle: TextStyle(color: theme.textMuted, fontSize: 13),
-                      border: InputBorder.none,
-                      isDense: true,
+      child: MellowStickyDialogLayout(
+        header: MellowDialogHeader(
+          icon: Icons.queue_music_rounded,
+          circleIconBackground: true,
+          title: '一键导入外部歌单',
+          subtitle: '支持网易云音乐公开歌单 ID 或分享链接一键解析',
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(),
+        ),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 输入框
+            RecessedWell(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+              borderRadius: MellowRadii.borderR16,
+              child: Row(
+                children: [
+                  Icon(Icons.link_rounded, color: theme.accentColor, size: 20),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: TextField(
+                      controller: _controller,
+                      focusNode: _focusNode,
+                      scrollPadding: const EdgeInsets.only(bottom: 100),
+                      style: TextStyle(color: theme.textPrimary, fontSize: 14),
+                      decoration: InputDecoration(
+                        hintText: '输入歌单ID (如 3778678) 或粘贴分享链接...',
+                        hintStyle: TextStyle(color: theme.textMuted, fontSize: 13),
+                        border: InputBorder.none,
+                        isDense: true,
+                      ),
+                      onSubmitted: (_) => _doImport(),
                     ),
-                    onSubmitted: (_) => _doImport(),
                   ),
-                ),
-                const SizedBox(width: 8),
-                if (_isLoading)
-                  SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor),
-                  )
-                else
-                  SoftButton(
-                    label: '解析',
-                    isActive: true,
-                    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
-                    onTap: _doImport,
+                  const SizedBox(width: 8),
+                  if (_isLoading)
+                    SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2, color: theme.accentColor),
+                    )
+                  else
+                    SoftButton(
+                      label: '解析',
+                      isActive: true,
+                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                      onTap: _doImport,
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 12),
+
+            // 快速填充预设（Wrap 防窄屏溢出）
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text('快速体验: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                for (final item in _quickPresets)
+                  GestureDetector(
+                    onTap: () {
+                      _controller.text = item['id']!;
+                      _doImport();
+                    },
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: theme.cardColor,
+                        border: Border.all(color: theme.borderColor),
+                        borderRadius: BorderRadius.circular(6),
+                      ),
+                      child: Text(
+                        item['title']!,
+                        style: TextStyle(fontSize: 11, color: theme.accentColor),
+                      ),
+                    ),
                   ),
               ],
             ),
-          ),
-          const SizedBox(height: 12),
 
-          // 快速填充预设（Wrap 防窄屏溢出）
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              Text('快速体验: ', style: TextStyle(fontSize: 12, color: theme.textMuted)),
-              for (final item in _quickPresets)
-                GestureDetector(
-                  onTap: () {
-                    _controller.text = item['id']!;
-                    _doImport();
-                  },
-                  child: Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: theme.cardColor,
-                      border: Border.all(color: theme.borderColor),
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      item['title']!,
-                      style: TextStyle(fontSize: 11, color: theme.accentColor),
-                    ),
-                  ),
-                ),
+            if (_errorMsg != null) ...[
+              const SizedBox(height: 12),
+              Text(
+                _errorMsg!,
+                style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+              ),
             ],
-          ),
 
-          if (_errorMsg != null) ...[
-            const SizedBox(height: 12),
-            Text(
-              _errorMsg!,
-              style: const TextStyle(color: Colors.redAccent, fontSize: 12),
-            ),
-          ],
-
-          if (_imported != null) ...[
-            const SizedBox(height: 20),
-            SoftCard(
-              padding: const EdgeInsets.all(14),
-              borderRadius: MellowRadii.borderR16,
-              color: theme.accentColor.withValues(alpha: 0.08),
-              child: Row(
-                children: [
-                  MellowImage(
-                    url: _imported!.coverUrl,
-                    width: 60,
-                    height: 60,
-                    borderRadius: MellowRadii.borderR12,
-                  ),
-                  const SizedBox(width: 14),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          _imported!.title,
-                          style: TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.bold,
-                            color: theme.textPrimary,
-                          ),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          '共解析成功 ${_imported!.trackCount} 首高保真曲目',
-                          style: TextStyle(fontSize: 12, color: theme.accentColor),
-                        ),
-                        Text(
-                          _imported!.description,
-                          style: TextStyle(fontSize: 11, color: theme.textMuted),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
+            if (_imported != null) ...[
+              const SizedBox(height: 16),
+              SoftCard(
+                padding: const EdgeInsets.all(14),
+                borderRadius: MellowRadii.borderR16,
+                color: theme.accentColor.withValues(alpha: 0.08),
+                child: Row(
+                  children: [
+                    MellowImage(
+                      url: _imported!.coverUrl,
+                      width: 60,
+                      height: 60,
+                      borderRadius: MellowRadii.borderR12,
                     ),
-                  ),
-                ],
+                    const SizedBox(width: 14),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            _imported!.title,
+                            style: TextStyle(
+                              fontSize: 15,
+                              fontWeight: FontWeight.bold,
+                              color: theme.textPrimary,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '共解析成功 ${_imported!.trackCount} 首高保真曲目',
+                            style: TextStyle(fontSize: 12, color: theme.accentColor),
+                          ),
+                          Text(
+                            _imported!.description,
+                            style: TextStyle(fontSize: 11, color: theme.textMuted),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
               ),
-            ),
-            const SizedBox(height: 18),
-            Align(
-              alignment: Alignment.centerRight,
-              child: Wrap(
-                spacing: 10,
-                runSpacing: 8,
-                alignment: WrapAlignment.end,
-                children: [
-                  SoftButton(
-                    label: '存入资料库',
-                    icon: Icons.bookmark_add_rounded,
-                    onTap: () {
-                      player.addImportedPlaylist(_imported!);
-                      Navigator.of(context).pop();
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(content: Text('已将《${_imported!.title}》保存至我的资料库！')),
-                      );
-                    },
-                  ),
-                  SoftButton(
-                    label: '一键全部播放',
-                    icon: Icons.play_arrow_rounded,
-                    isActive: true,
-                    onTap: () {
-                      player.addImportedPlaylist(_imported!);
-                      player.playPlaylist(_imported!.tracks);
-                      Navigator.of(context).pop();
-                    },
-                  ),
-                ],
-              ),
-            ),
+            ],
           ],
-        ],
+        ),
+        footer: _imported == null
+            ? null
+            : Align(
+                alignment: Alignment.centerRight,
+                child: Wrap(
+                  spacing: 10,
+                  runSpacing: 8,
+                  alignment: WrapAlignment.end,
+                  children: [
+                    SoftButton(
+                      label: '存入资料库',
+                      icon: Icons.bookmark_add_rounded,
+                      onTap: () {
+                        player.addImportedPlaylist(_imported!);
+                        Navigator.of(context).pop();
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          SnackBar(content: Text('已将《${_imported!.title}》保存至我的资料库！')),
+                        );
+                      },
+                    ),
+                    SoftButton(
+                      label: '一键全部播放',
+                      icon: Icons.play_arrow_rounded,
+                      isActive: true,
+                      onTap: () {
+                        player.addImportedPlaylist(_imported!);
+                        player.playPlaylist(_imported!.tracks);
+                        Navigator.of(context).pop();
+                      },
+                    ),
+                  ],
+                ),
+              ),
       ),
     );
   }
@@ -323,133 +325,135 @@ class _CreatePlaylistModalState extends State<CreatePlaylistModal> {
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
     final isDark = theme.isDarkMode;
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return MellowResponsiveDialogShell(
       maxWidth: 440,
+      scrollable: false,
       contentPadding: const EdgeInsets.all(24),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          MellowDialogHeader(
-            icon: Icons.playlist_add_rounded,
-            title: '新建自建歌单',
-            theme: theme,
-            onClose: () => Navigator.of(context).pop(),
-          ),
-          const SizedBox(height: 18),
-
-          if (widget.initialTrack != null) ...[
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.04),
-                borderRadius: MellowRadii.borderR12,
+      child: MellowStickyDialogLayout(
+        spacing: 18,
+        compactSpacing: 12,
+        header: MellowDialogHeader(
+          icon: Icons.playlist_add_rounded,
+          title: '新建自建歌单',
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(),
+        ),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (widget.initialTrack != null) ...[
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.04),
+                  borderRadius: MellowRadii.borderR12,
+                ),
+                child: Row(
+                  children: [
+                    MellowImage(url: widget.initialTrack!.coverUrl, width: 40, height: 40, borderRadius: MellowRadii.borderR8),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            widget.initialTrack!.title,
+                            style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: theme.textPrimary),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          Text(
+                            widget.initialTrack!.artist,
+                            style: TextStyle(fontSize: 11, color: theme.textMuted),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                      decoration: BoxDecoration(
+                        color: theme.accentColor.withValues(alpha: 0.15),
+                        borderRadius: MellowRadii.borderPill,
+                      ),
+                      child: Text('收录首曲', style: TextStyle(fontSize: 10.5, color: theme.accentColor, fontWeight: FontWeight.bold)),
+                    ),
+                  ],
+                ),
               ),
-              child: Row(
-                children: [
-                  MellowImage(url: widget.initialTrack!.coverUrl, width: 40, height: 40, borderRadius: MellowRadii.borderR8),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(
-                          widget.initialTrack!.title,
-                          style: TextStyle(fontSize: 13, fontWeight: FontWeight.bold, color: theme.textPrimary),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        Text(
-                          widget.initialTrack!.artist,
-                          style: TextStyle(fontSize: 11, color: theme.textMuted),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 6),
-                  Container(
-                    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                    decoration: BoxDecoration(
-                      color: theme.accentColor.withValues(alpha: 0.15),
-                      borderRadius: MellowRadii.borderPill,
-                    ),
-                    child: Text('收录首曲', style: TextStyle(fontSize: 10.5, color: theme.accentColor, fontWeight: FontWeight.bold)),
-                  ),
-                ],
+              SizedBox(height: isKeyboardOpen ? 10 : 16),
+            ],
+
+            Text('歌单名称', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: isKeyboardOpen ? 40 : 44,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _titleController,
+                focusNode: _titleFocus,
+                autofocus: true,
+                scrollPadding: const EdgeInsets.only(bottom: 100),
+                style: TextStyle(color: theme.textPrimary, fontSize: 14),
+                decoration: InputDecoration(
+                  border: InputBorder.none,
+                  hintText: '如：深夜疗愈电台 / 节奏运动精选',
+                  hintStyle: TextStyle(color: theme.textMuted, fontSize: 13),
+                  isDense: true,
+                ),
+                onSubmitted: (_) => _submit(),
               ),
             ),
-            const SizedBox(height: 16),
+            SizedBox(height: isKeyboardOpen ? 10 : 14),
+
+            Text('歌单描述 (选填)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: isKeyboardOpen ? 40 : 44,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _descController,
+                focusNode: _descFocus,
+                scrollPadding: const EdgeInsets.only(bottom: 100),
+                style: TextStyle(color: theme.textPrimary, fontSize: 14),
+                decoration: InputDecoration(
+                  border: InputBorder.none,
+                  hintText: '写一段简短的话记录这份歌单的心情...',
+                  hintStyle: TextStyle(color: theme.textMuted, fontSize: 13),
+                  isDense: true,
+                ),
+                onSubmitted: (_) => _submit(),
+              ),
+            ),
           ],
-
-          Text('歌单名称', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 44,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _titleController,
-              focusNode: _titleFocus,
-              autofocus: true,
-              scrollPadding: const EdgeInsets.only(bottom: 100),
-              style: TextStyle(color: theme.textPrimary, fontSize: 14),
-              decoration: InputDecoration(
-                border: InputBorder.none,
-                hintText: '如：深夜疗愈电台 / 节奏运动精选',
-                hintStyle: TextStyle(color: theme.textMuted, fontSize: 13),
-                isDense: true,
+        ),
+        footer: Align(
+          alignment: Alignment.centerRight,
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              SoftButton(
+                label: '取消',
+                onTap: () => Navigator.of(context).pop(),
               ),
-              onSubmitted: (_) => _submit(),
-            ),
-          ),
-          const SizedBox(height: 14),
-
-          Text('歌单描述 (选填)', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 44,
-            padding: const EdgeInsets.symmetric(horizontal: 14),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _descController,
-              focusNode: _descFocus,
-              scrollPadding: const EdgeInsets.only(bottom: 100),
-              style: TextStyle(color: theme.textPrimary, fontSize: 14),
-              decoration: InputDecoration(
-                border: InputBorder.none,
-                hintText: '写一段简短的话记录这份歌单的心情...',
-                hintStyle: TextStyle(color: theme.textMuted, fontSize: 13),
-                isDense: true,
+              SoftButton(
+                label: '立即创建',
+                icon: Icons.check_rounded,
+                isActive: true,
+                onTap: _submit,
               ),
-              onSubmitted: (_) => _submit(),
-            ),
+            ],
           ),
-          const SizedBox(height: 24),
-
-          Align(
-            alignment: Alignment.centerRight,
-            child: Wrap(
-              spacing: 12,
-              runSpacing: 8,
-              alignment: WrapAlignment.end,
-              children: [
-                SoftButton(
-                  label: '取消',
-                  onTap: () => Navigator.of(context).pop(),
-                ),
-                SoftButton(
-                  label: '立即创建',
-                  icon: Icons.check_rounded,
-                  isActive: true,
-                  onTap: _submit,
-                ),
-              ],
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }
@@ -509,71 +513,75 @@ class _RenamePlaylistModalState extends State<RenamePlaylistModal> {
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
+    final isKeyboardOpen = MediaQuery.viewInsetsOf(context).bottom > 0;
 
     return MellowResponsiveDialogShell(
       maxWidth: 420,
+      scrollable: false,
       contentPadding: const EdgeInsets.all(22),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          MellowDialogHeader(
-            icon: Icons.edit_rounded,
-            title: '编辑歌单信息',
-            theme: theme,
-            onClose: () => Navigator.of(context).pop(false),
-          ),
-          const SizedBox(height: 16),
-          Text('歌单名称', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _titleCtrl,
-              focusNode: _titleFocus,
-              scrollPadding: const EdgeInsets.only(bottom: 100),
-              style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true),
-              onSubmitted: (_) => _save(),
+      child: MellowStickyDialogLayout(
+        spacing: 16,
+        compactSpacing: 10,
+        header: MellowDialogHeader(
+          icon: Icons.edit_rounded,
+          title: '编辑歌单信息',
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(false),
+        ),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text('歌单名称', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: isKeyboardOpen ? 40 : 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _titleCtrl,
+                focusNode: _titleFocus,
+                scrollPadding: const EdgeInsets.only(bottom: 100),
+                style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
+                decoration: const InputDecoration(border: InputBorder.none, isDense: true),
+                onSubmitted: (_) => _save(),
+              ),
             ),
-          ),
-          const SizedBox(height: 12),
-          Text('歌单描述', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
-          const SizedBox(height: 6),
-          RecessedWell(
-            height: 42,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
-            borderRadius: MellowRadii.borderR12,
-            child: TextField(
-              controller: _descCtrl,
-              focusNode: _descFocus,
-              scrollPadding: const EdgeInsets.only(bottom: 100),
-              style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
-              decoration: const InputDecoration(border: InputBorder.none, isDense: true),
-              onSubmitted: (_) => _save(),
+            SizedBox(height: isKeyboardOpen ? 10 : 12),
+            Text('歌单描述', style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: theme.textSecondary)),
+            const SizedBox(height: 6),
+            RecessedWell(
+              height: isKeyboardOpen ? 40 : 42,
+              padding: const EdgeInsets.symmetric(horizontal: 12),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _descCtrl,
+                focusNode: _descFocus,
+                scrollPadding: const EdgeInsets.only(bottom: 100),
+                style: TextStyle(color: theme.textPrimary, fontSize: 13.5),
+                decoration: const InputDecoration(border: InputBorder.none, isDense: true),
+                onSubmitted: (_) => _save(),
+              ),
             ),
+          ],
+        ),
+        footer: Align(
+          alignment: Alignment.centerRight,
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              SoftButton(label: '取消', onTap: () => Navigator.of(context).pop(false)),
+              SoftButton(
+                label: '保存修改',
+                icon: Icons.check_rounded,
+                isActive: true,
+                onTap: _save,
+              ),
+            ],
           ),
-          const SizedBox(height: 20),
-          Align(
-            alignment: Alignment.centerRight,
-            child: Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              alignment: WrapAlignment.end,
-              children: [
-                SoftButton(label: '取消', onTap: () => Navigator.of(context).pop(false)),
-                SoftButton(
-                  label: '保存修改',
-                  icon: Icons.check_rounded,
-                  isActive: true,
-                  onTap: _save,
-                ),
-              ],
-            ),
-          ),
-        ],
+        ),
       ),
     );
   }

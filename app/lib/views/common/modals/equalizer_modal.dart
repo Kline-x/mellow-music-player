@@ -63,9 +63,15 @@ class EqualizerModal extends StatelessWidget {
     final viewInsets = MediaQuery.viewInsetsOf(context);
     final screenSize = MediaQuery.sizeOf(context);
     final safePadding = MediaQuery.paddingOf(context);
+    final effectiveSafeBottom =
+        math.max(0.0, safePadding.bottom - viewInsets.bottom);
     final maxDialogHeight = math.max(
-      300.0,
-      screenSize.height - safePadding.vertical - viewInsets.bottom - (isBottomSheet ? 40.0 : 40.0),
+      240.0,
+      screenSize.height -
+          safePadding.top -
+          effectiveSafeBottom -
+          viewInsets.bottom -
+          40.0,
     );
 
     final innerCard = SoftCard(
@@ -387,20 +393,17 @@ class EqualizerModal extends StatelessWidget {
     }
 
     return SafeArea(
-      child: AnimatedPadding(
-        duration: const Duration(milliseconds: 160),
-        padding: EdgeInsets.only(bottom: viewInsets.bottom),
-        child: Dialog(
-          backgroundColor: Colors.transparent,
-          elevation: 0,
-          insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(
-              maxWidth: 740,
-              maxHeight: maxDialogHeight,
-            ),
-            child: innerCard,
+      bottom: viewInsets.bottom <= 0,
+      child: Dialog(
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxWidth: 740,
+            maxHeight: maxDialogHeight,
           ),
+          child: innerCard,
         ),
       ),
     );

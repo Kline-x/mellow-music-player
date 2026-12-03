@@ -12,8 +12,10 @@ import 'package:mellow_music/core/audio/audio_player_service.dart';
 import 'package:mellow_music/core/audio/equalizer_manager.dart';
 import 'package:mellow_music/core/audio/player_backend.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
+import 'package:mellow_music/core/services/version_check_service.dart';
 import 'package:mellow_music/core/sources/online_music_service.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
+import 'package:mellow_music/core/sync/lan_sync_service.dart';
 import 'package:mellow_music/design_system/acoustic_mesh_glow.dart';
 import 'package:mellow_music/design_system/mellow_image.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
@@ -772,6 +774,366 @@ void main() {
 
       expect(find.byType(CreatePlaylistModal), findsNothing);
       expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('5. 真机缺陷批次 B 回归（冷启动禁23332、二级页避让灵动岛、软键盘弹窗不裁切、v1.1.5+7 对齐）', () {
+    testWidgets('① MobileScaffold 冷启动后 LanSyncService.instance.isServerRunning 为 false（未自动监听 23332）',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      await LanSyncService.instance.stopServer();
+      expect(LanSyncService.instance.isServerRunning, isFalse);
+
+      final backend = InMemoryAudioPlayerBackend();
+      final player = AudioPlayerService(backend: backend);
+      addTearDown(player.dispose);
+
+      await tester.pumpWidget(
+        buildTestApp(const MobileScaffold(), player: player),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(LanSyncService.instance.isServerRunning, isFalse);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('② 开启悬浮灵动岛并在播放态下压入二级页，AppBar 标题与返回图标严格位于灵动岛 bottom 之下（零遮挡）',
+        (tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final backend = InMemoryAudioPlayerBackend();
+      final player = AudioPlayerService(backend: backend);
+      addTearDown(player.dispose);
+      player.playPlaylist(createSampleTracks(count: 2), startIndex: 0);
+
+      await MellowDynamicIslandController.setEnabled(true);
+
+      await tester.pumpWidget(
+        MultiProvider(
+          providers: [
+            ChangeNotifierProvider<ThemeProvider>(create: (_) => ThemeProvider()),
+            ChangeNotifierProvider<AudioPlayerService>.value(value: player),
+            ChangeNotifierProvider<EqualizerManager>.value(
+              value: EqualizerManager.instance,
+            ),
+          ],
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            builder: (context, child) {
+              return MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  padding: const EdgeInsets.only(top: 36),
+                  viewPadding: const EdgeInsets.only(top: 36),
+                ),
+                child: child!,
+              );
+            },
+            home: const MobileScaffold(),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 350));
+
+      // 1. 进入壳内全网搜索二级页
+      await tester.tap(find.text('搜索歌曲、歌手、专辑、播客...'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(find.byType(MobileSearchPage), findsOneWidget);
+      final islandRectSearch =
+          tester.getRect(find.byKey(const Key('dynamic_island_capsule')));
+      final searchBackIconRect =
+          tester.getRect(find.byIcon(Icons.arrow_back_ios_new_rounded).first);
+      final searchTitleRect = tester.getRect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.text('全网搜索'),
+        ),
+      );
+
+      expect(searchBackIconRect.top, greaterThan(islandRectSearch.bottom));
+      expect(searchTitleRect.top, greaterThan(islandRectSearch.bottom));
+
+      // 2. 返回首页后进入声音电台二级页
+      await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded).first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      await tester.tap(find.text('声音电台'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(find.byType(MobileRadioPage), findsOneWidget);
+      final islandRectRadio =
+          tester.getRect(find.byKey(const Key('dynamic_island_capsule')));
+      final radioBackIconRect =
+          tester.getRect(find.byIcon(Icons.arrow_back_ios_new_rounded).first);
+      final radioTitleRect = tester.getRect(
+        find.descendant(
+          of: find.byType(AppBar),
+          matching: find.text('声音电台'),
+        ),
+      );
+      expect(radioBackIconRect.top, greaterThan(islandRectRadio.bottom));
+      expect(radioTitleRect.top, greaterThan(islandRectRadio.bottom));
+
+      // 3. 返回首页后再进入歌单详情二级页
+      await tester.tap(find.byIcon(Icons.arrow_back_ios_new_rounded).first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      await tester.drag(find.byType(ListView).first, const Offset(0, -320));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.tap(find.text('云音乐热歌榜 · 甄选精选集'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 350));
+
+      expect(find.byType(MobileToplistDetailPage), findsOneWidget);
+      final islandRectDetail =
+          tester.getRect(find.byKey(const Key('dynamic_island_capsule')));
+      final detailAppBar = find.descendant(
+        of: find.byType(MobileToplistDetailPage),
+        matching: find.byType(AppBar),
+      );
+      final detailBackIconRect = tester.getRect(
+        find.descendant(
+          of: detailAppBar,
+          matching: find.byIcon(Icons.arrow_back_ios_new_rounded),
+        ),
+      );
+      final detailTitleRect = tester.getRect(
+        find.descendant(
+          of: detailAppBar,
+          matching: find.byType(Text),
+        ).first,
+      );
+
+      expect(detailBackIconRect.top, greaterThan(islandRectDetail.bottom));
+      expect(detailTitleRect.top, greaterThan(islandRectDetail.bottom));
+      expect(tester.takeException(), isNull);
+
+      player.pause();
+    });
+
+    testWidgets('③ 软键盘弹出 (360×780, viewInsets.bottom=320) 下 CreatePlaylistModal 与 WebDavConfigModal 标题/输入框/按钮全部位于 [0, 460] 可点击',
+        (tester) async {
+      tester.view.physicalSize = const Size(360, 780);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+
+      final backend = InMemoryAudioPlayerBackend();
+      final player = AudioPlayerService(backend: backend);
+      addTearDown(player.dispose);
+
+      Widget buildKeyboardApp(Widget home) {
+        return MultiProvider(
+          providers: [
+            ChangeNotifierProvider<ThemeProvider>(create: (_) => ThemeProvider()),
+            ChangeNotifierProvider<AudioPlayerService>.value(value: player),
+            ChangeNotifierProvider<EqualizerManager>.value(
+              value: EqualizerManager.instance,
+            ),
+          ],
+          child: MaterialApp(
+            debugShowCheckedModeBanner: false,
+            builder: (_, child) => MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 780),
+                viewInsets: EdgeInsets.only(bottom: 320),
+              ),
+              child: child!,
+            ),
+            home: home,
+          ),
+        );
+      }
+
+      // 1. CreatePlaylistModal 验证（带 initialTrack 的最严苛紧凑场景）
+      final sampleTrack = createSampleTracks(count: 1).first;
+      await tester.pumpWidget(
+        buildKeyboardApp(
+          Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  key: const Key('open_create_kb_btn'),
+                  onPressed: () => showDialog<void>(
+                    context: ctx,
+                    builder: (_) => CreatePlaylistModal(initialTrack: sampleTrack),
+                  ),
+                  child: const Text('打开'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('open_create_kb_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(CreatePlaylistModal), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      final titleRect = tester.getRect(find.text('新建自建歌单'));
+      final fields = find.byType(TextField);
+      expect(fields, findsNWidgets(2));
+      final nameFieldRect = tester.getRect(fields.at(0));
+      final descFieldRect = tester.getRect(fields.at(1));
+      final cancelBtnRect = tester.getRect(find.text('取消'));
+      final createBtnRect = tester.getRect(find.text('立即创建'));
+
+      for (final rect in [
+        titleRect,
+        nameFieldRect,
+        descFieldRect,
+        cancelBtnRect,
+        createBtnRect,
+      ]) {
+        expect(rect.top, greaterThanOrEqualTo(0.0));
+        expect(rect.bottom, lessThanOrEqualTo(460.0));
+      }
+
+      // 验证键盘开启态下可直接输入并点击“立即创建”提交成功
+      await tester.enterText(fields.at(0), '软键盘可见区测试歌单');
+      await tester.tap(find.text('立即创建'));
+      await tester.pumpAndSettle();
+      expect(find.byType(CreatePlaylistModal), findsNothing);
+      expect(
+        player.importedPlaylists.any((pl) => pl.title == '软键盘可见区测试歌单'),
+        isTrue,
+      );
+
+      // 2. WebDavConfigModal 验证：长表单下粘性头尾确保标题与保存/取消按钮始终命中 [0, 460]
+      await tester.pumpWidget(
+        buildKeyboardApp(
+          Scaffold(
+            body: Builder(
+              builder: (ctx) => Center(
+                child: ElevatedButton(
+                  key: const Key('open_webdav_kb_btn'),
+                  onPressed: () => showDialog<void>(
+                    context: ctx,
+                    builder: (_) => const WebDavConfigModal(),
+                  ),
+                  child: const Text('打开WebDAV'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('open_webdav_kb_btn')));
+      await tester.pumpAndSettle();
+
+      expect(find.byType(WebDavConfigModal), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      for (final finder in [
+        find.text('配置 WebDAV 私有云盘'),
+        find.text('取消'),
+        find.text('保存配置'),
+      ]) {
+        final rect = tester.getRect(finder);
+        expect(rect.top, greaterThanOrEqualTo(0.0));
+        expect(rect.bottom, lessThanOrEqualTo(460.0));
+      }
+
+      // 关闭 WebDavConfigModal 并依次校验其它输入弹窗
+      await tester.tap(find.text('取消'));
+      await tester.pumpAndSettle();
+
+      Future<void> verifyInputModal(
+        Widget modal,
+        List<String> expectedVisibleTexts,
+        String closeLabel,
+      ) async {
+        await tester.pumpWidget(
+          buildKeyboardApp(
+            Scaffold(
+              body: Builder(
+                builder: (ctx) => Center(
+                  child: ElevatedButton(
+                    onPressed: () => showDialog<void>(
+                      context: ctx,
+                      builder: (_) => modal,
+                    ),
+                    child: const Text('弹出弹窗'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('弹出弹窗'));
+        await tester.pumpAndSettle();
+
+        expect(tester.takeException(), isNull);
+        for (final label in expectedVisibleTexts) {
+          final rect = tester.getRect(find.text(label).first);
+          expect(rect.top, greaterThanOrEqualTo(0.0), reason: '$label top < 0');
+          expect(rect.bottom, lessThanOrEqualTo(460.0), reason: '$label bottom > 460');
+        }
+        await tester.tap(find.text(closeLabel).first);
+        await tester.pumpAndSettle();
+      }
+
+      await verifyInputModal(
+        RenamePlaylistModal(
+          playlist: ImportedPlaylist(
+            id: 'test_pl_rename',
+            title: '原歌单',
+            coverUrl: '',
+            description: '描述',
+            trackCount: 0,
+            tracks: const [],
+          ),
+        ),
+        ['编辑歌单信息', '取消', '保存修改'],
+        '取消',
+      );
+
+      await verifyInputModal(
+        const LocalScanDirectoryModal(),
+        ['扫描本地音频目录', '取消', '开始扫描'],
+        '取消',
+      );
+
+      await verifyInputModal(
+        const ImportScriptSourceModal(),
+        ['导入外部自定义音源脚本', '取消', '确认导入并挂载'],
+        '取消',
+      );
+
+      await verifyInputModal(
+        const ImportSnapshotModal(),
+        ['导入离线曲库快照', '取消', '解析并合并'],
+        '取消',
+      );
+
+      await verifyInputModal(
+        const LanPairingModal(),
+        ['局域网近场直连配对', '关闭', '立即无线投送'],
+        '关闭',
+      );
+    });
+
+    test('④ VersionCheckService.instance 默认版本对齐 1.1.5+7 且 EqualizerManager 无误伤', () {
+      expect(identical(VersionCheckService.instance, VersionCheckService()), isTrue);
+      expect(VersionCheckService.instance.currentVersionName, '1.1.5');
+      expect(VersionCheckService.instance.currentVersionCode, 7);
+      expect(EqualizerManager.instance.activeDspEngineName, isNotEmpty);
     });
   });
 }
