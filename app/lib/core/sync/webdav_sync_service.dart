@@ -1,8 +1,118 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
+import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'sync_data_model.dart';
+
+/// WebDAV 本地凭据密钥衍生加密包装器
+///
+/// 在无额外原生密钥库插件的场景下，禁止将 WebDAV 应用密码以明文落盘，
+/// 采用设备随机主密钥 + 随机 16 字节 IV + HMAC-SHA256 密钥流 XOR 与认证标签封存。
+class WebDavCredentialCipher {
+  static const String cipherPrefix = 'enc:v1:';
+  static const String _appDomainSalt = 'mellow_music_webdav_cred_v1';
+
+  /// 生成 32 字节安全随机主密钥（Base64Url 编码）
+  static String generateMasterKey() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(32, (_) => rng.nextInt(256));
+    return base64UrlEncode(bytes);
+  }
+
+  static bool isEncrypted(String value) => value.startsWith(cipherPrefix);
+
+  static List<int> _deriveSubKey(String masterKey, String purpose) {
+    final mac = Hmac(sha256, utf8.encode('$masterKey|$_appDomainSalt'));
+    return mac.convert(utf8.encode(purpose)).bytes;
+  }
+
+  static List<int> _xorWithKeyStream(
+    List<int> input,
+    List<int> encKey,
+    List<int> iv,
+  ) {
+    final out = List<int>.filled(input.length, 0);
+    var offset = 0;
+    var counter = 0;
+    final hmac = Hmac(sha256, encKey);
+    while (offset < input.length) {
+      final blockInput = <int>[
+        ...iv,
+        (counter >> 24) & 0xff,
+        (counter >> 16) & 0xff,
+        (counter >> 8) & 0xff,
+        counter & 0xff,
+      ];
+      final keyBlock = hmac.convert(blockInput).bytes;
+      for (var i = 0; i < keyBlock.length && offset < input.length; i++) {
+        out[offset] = input[offset] ^ keyBlock[i];
+        offset++;
+      }
+      counter++;
+    }
+    return out;
+  }
+
+  static bool _constantTimeEquals(List<int> a, List<int> b) {
+    if (a.length != b.length) return false;
+    var diff = 0;
+    for (var i = 0; i < a.length; i++) {
+      diff |= a[i] ^ b[i];
+    }
+    return diff == 0;
+  }
+
+  /// 加密密码（带随机 IV 与防篡改 HMAC）
+  static String encryptPassword(String plain, String masterKey) {
+    if (plain.isEmpty) return '';
+    if (isEncrypted(plain)) return plain;
+
+    final rng = Random.secure();
+    final iv = List<int>.generate(16, (_) => rng.nextInt(256));
+    final encKey = _deriveSubKey(masterKey, 'enc');
+    final macKey = _deriveSubKey(masterKey, 'mac');
+
+    final plainBytes = utf8.encode(plain);
+    final cipherBytes = _xorWithKeyStream(plainBytes, encKey, iv);
+    final macBytes = Hmac(sha256, macKey).convert([...iv, ...cipherBytes]).bytes;
+
+    return '$cipherPrefix${base64UrlEncode(iv)}:'
+        '${base64UrlEncode(cipherBytes)}:'
+        '${base64UrlEncode(macBytes)}';
+  }
+
+  /// 解密密码；若检测到旧版历史未加密明文，兼容返回以便无损升级迁移
+  static String decryptPassword(String stored, String masterKey) {
+    if (stored.isEmpty) return '';
+    if (!isEncrypted(stored)) {
+      return stored;
+    }
+    try {
+      final body = stored.substring(cipherPrefix.length);
+      final parts = body.split(':');
+      if (parts.length != 3) return '';
+
+      final iv = base64Url.decode(parts[0]);
+      final cipherBytes = base64Url.decode(parts[1]);
+      final tagBytes = base64Url.decode(parts[2]);
+
+      final encKey = _deriveSubKey(masterKey, 'enc');
+      final macKey = _deriveSubKey(masterKey, 'mac');
+      final expectedTag =
+          Hmac(sha256, macKey).convert([...iv, ...cipherBytes]).bytes;
+      if (!_constantTimeEquals(tagBytes, expectedTag)) {
+        return '';
+      }
+
+      final plainBytes = _xorWithKeyStream(cipherBytes, encKey, iv);
+      return utf8.decode(plainBytes);
+    } catch (_) {
+      return '';
+    }
+  }
+}
 
 /// WebDAV 同步状态枚举
 enum WebDavSyncStatus {
@@ -68,6 +178,18 @@ class WebDavConfig {
         'isAutoSyncEnabled': isAutoSyncEnabled,
       };
 
+  /// 持久化专用加密序列化（落盘 JSON 中绝对不保存明文 password）
+  Map<String, dynamic> toEncryptedJson(String masterKey) => {
+        'serverUrl': serverUrl,
+        'username': username,
+        'passwordCipher':
+            WebDavCredentialCipher.encryptPassword(password, masterKey),
+        'remoteDirectory': remoteDirectory,
+        'backupFileName': backupFileName,
+        'autoSyncIntervalMinutes': autoSyncInterval.inMinutes,
+        'isAutoSyncEnabled': isAutoSyncEnabled,
+      };
+
   factory WebDavConfig.fromJson(Map<String, dynamic> json) => WebDavConfig(
         serverUrl: json['serverUrl'] as String? ?? '',
         username: json['username'] as String? ?? '',
@@ -80,6 +202,99 @@ class WebDavConfig {
         ),
         isAutoSyncEnabled: json['isAutoSyncEnabled'] as bool? ?? false,
       );
+
+  /// 从持久化存储解析，支持加密密文还原与旧版明文兼容读取
+  factory WebDavConfig.fromStorageJson(
+    Map<String, dynamic> json,
+    String masterKey,
+  ) {
+    final cipher = json['passwordCipher'] as String?;
+    final plainFallback = json['password'] as String? ?? '';
+    final resolvedPassword = (cipher != null && cipher.isNotEmpty)
+        ? WebDavCredentialCipher.decryptPassword(cipher, masterKey)
+        : plainFallback;
+    return WebDavConfig(
+      serverUrl: json['serverUrl'] as String? ?? '',
+      username: json['username'] as String? ?? '',
+      password: resolvedPassword,
+      remoteDirectory: json['remoteDirectory'] as String? ?? '/mellow_music/',
+      backupFileName:
+          json['backupFileName'] as String? ?? 'mellow_sync_snapshot.json',
+      autoSyncInterval: Duration(
+        minutes: (json['autoSyncIntervalMinutes'] as num?)?.toInt() ?? 30,
+      ),
+      isAutoSyncEnabled: json['isAutoSyncEnabled'] as bool? ?? false,
+    );
+  }
+
+  /// 判断主机是否为本地回环或 RFC1918 内网地址
+  static bool isPrivateOrLoopbackHost(String host) {
+    final clean = host.trim().toLowerCase().replaceAll(RegExp(r'^\[|\]$'), '');
+    if (clean.isEmpty) return false;
+    if (clean == 'localhost' ||
+        clean == '127.0.0.1' ||
+        clean == '::1' ||
+        clean == '0.0.0.0' ||
+        clean.endsWith('.local') ||
+        clean.endsWith('.lan') ||
+        clean.endsWith('.internal')) {
+      return true;
+    }
+
+    final parts = clean.split('.');
+    if (parts.length == 4) {
+      final a = int.tryParse(parts[0]);
+      final b = int.tryParse(parts[1]);
+      final c = int.tryParse(parts[2]);
+      final d = int.tryParse(parts[3]);
+      if (a == null || b == null || c == null || d == null) return false;
+      if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
+        return false;
+      }
+      if (a == 10 || a == 127) return true;
+      if (a == 192 && b == 168) return true;
+      if (a == 172 && b >= 16 && b <= 31) return true;
+      if (a == 169 && b == 254) return true;
+    }
+    return false;
+  }
+
+  /// 是否使用安全的 HTTPS 或内网私网端点
+  bool get isPrivateNetworkHost {
+    final uri = Uri.tryParse(serverUrl.trim());
+    if (uri == null || uri.host.isEmpty) return false;
+    return isPrivateOrLoopbackHost(uri.host);
+  }
+
+  /// 阻断级安全告警：公网非内网地址未使用 https:// 时返回明确安全拒绝提示
+  String? get securityWarning {
+    final raw = serverUrl.trim();
+    if (raw.isEmpty) return 'WebDAV 服务器地址不能为空';
+    final uri = Uri.tryParse(raw);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return 'WebDAV 服务器地址格式无效，请使用 https:// 开头的有效地址';
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme == 'https') return null;
+    if (scheme != 'http') {
+      return '不支持的协议 "$scheme"，请使用 https://';
+    }
+    if (!isPrivateOrLoopbackHost(uri.host)) {
+      return '安全告警：公网 WebDAV 地址 (${uri.host}) 禁止使用明文 http://，请升级为 https:// 以防账号密码泄露';
+    }
+    return null;
+  }
+
+  /// 非阻断提示（如局域网 NAS 使用 http:// 时的友好提示）
+  String? get advisoryWarning {
+    final uri = Uri.tryParse(serverUrl.trim());
+    if (uri != null &&
+        uri.scheme.toLowerCase() == 'http' &&
+        isPrivateOrLoopbackHost(uri.host)) {
+      return '当前使用局域网明文 HTTP 连接，建议仅在受信任家庭/办公内网环境使用';
+    }
+    return null;
+  }
 
   /// 是否已配置基本端点与账号
   bool get isConfigured =>
@@ -235,23 +450,44 @@ class WebDavSyncService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 统一发送无需读取 body 的 WebDAV 控制请求，并强制排空流释放连接槽
+  Future<int> _sendWithoutBody(
+    String method,
+    Uri uri, {
+    Map<String, String>? extraHeaders,
+    Duration timeout = const Duration(seconds: 10),
+  }) async {
+    final request = http.Request(method, uri)
+      ..headers.addAll({
+        ...config.authHeaders,
+        ...?extraHeaders,
+      });
+    final response = await _client.send(request).timeout(timeout);
+    try {
+      return response.statusCode;
+    } finally {
+      await response.stream.drain<void>();
+    }
+  }
+
   /// 测试 WebDAV 连接与鉴权可用性
   Future<bool> testConnection() async {
+    final secWarning = config.securityWarning;
+    if (secWarning != null) {
+      _setStatus(WebDavSyncStatus.failed, error: secWarning);
+      return false;
+    }
+
     _setStatus(WebDavSyncStatus.connecting);
     try {
       final uri = config.remoteDirectoryUri;
-      // 优先尝试 PROPFIND 获取目录属性，若不支持则降级为 HEAD / GET
-      final request = http.Request('PROPFIND', uri)
-        ..headers.addAll({
-          ...config.authHeaders,
-          'Depth': '0',
-        });
-
-      http.StreamedResponse response;
+      int statusCode;
       try {
-        response = await _client.send(request).timeout(
-              const Duration(seconds: 10),
-            );
+        statusCode = await _sendWithoutBody(
+          'PROPFIND',
+          uri,
+          extraHeaders: const {'Depth': '0'},
+        );
       } catch (_) {
         // 部分 WebDAV 服务器不支持根 PROPFIND，使用 HEAD 重试
         final headRes = await _client
@@ -261,24 +497,27 @@ class WebDavSyncService extends ChangeNotifier {
           _setStatus(WebDavSyncStatus.idle);
           return true;
         }
-        _setStatus(WebDavSyncStatus.failed, error: '连接测试失败: HTTP ${headRes.statusCode}');
+        _setStatus(
+          WebDavSyncStatus.failed,
+          error: '连接测试失败: HTTP ${headRes.statusCode}',
+        );
         return false;
       }
 
-      if (response.statusCode >= 200 && response.statusCode < 400) {
+      if (statusCode >= 200 && statusCode < 400) {
         _setStatus(WebDavSyncStatus.idle);
         return true;
-      } else if (response.statusCode == 404) {
+      } else if (statusCode == 404) {
         // 目录尚不存在，但服务器连接与认证成功
         _setStatus(WebDavSyncStatus.idle);
         return true;
-      } else if (response.statusCode == 401) {
+      } else if (statusCode == 401) {
         _setStatus(WebDavSyncStatus.failed, error: 'WebDAV 账号或应用密码错误 (401)');
         return false;
       } else {
         _setStatus(
           WebDavSyncStatus.failed,
-          error: '服务器返回异常状态码: ${response.statusCode}',
+          error: '服务器返回异常状态码: $statusCode',
         );
         return false;
       }
@@ -291,16 +530,26 @@ class WebDavSyncService extends ChangeNotifier {
   /// 确保远程目录存在（若不存在则尝试创建 MKCOL）
   Future<bool> _ensureRemoteDirectory() async {
     try {
-      final dirUri = config.remoteDirectoryUri;
-      final request = http.Request('MKCOL', dirUri)
-        ..headers.addAll(config.authHeaders);
-      final response = await _client.send(request).timeout(
-            const Duration(seconds: 10),
-          );
+      final statusCode = await _sendWithoutBody('MKCOL', config.remoteDirectoryUri);
       // 201 Created 代表创建成功，405 Method Not Allowed 代表目录已存在
-      return response.statusCode == 201 ||
-          response.statusCode == 405 ||
-          (response.statusCode >= 200 && response.statusCode < 300);
+      return statusCode == 201 ||
+          statusCode == 405 ||
+          (statusCode >= 200 && statusCode < 300);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 删除远程备份文件（供清理或测试使用，同样强制 drain 释放流）
+  Future<bool> deleteRemoteBackup() async {
+    final secWarning = config.securityWarning;
+    if (secWarning != null) {
+      _setStatus(WebDavSyncStatus.failed, error: secWarning);
+      return false;
+    }
+    try {
+      final statusCode = await _sendWithoutBody('DELETE', config.fullBackupUri);
+      return (statusCode >= 200 && statusCode < 300) || statusCode == 404;
     } catch (_) {
       return false;
     }
@@ -308,6 +557,12 @@ class WebDavSyncService extends ChangeNotifier {
 
   /// 上传数据快照到 WebDAV
   Future<WebDavSyncResult> uploadSnapshot(SyncSnapshot snapshot) async {
+    final secWarning = config.securityWarning;
+    if (secWarning != null) {
+      _setStatus(WebDavSyncStatus.failed, error: secWarning);
+      return WebDavSyncResult.failed(secWarning);
+    }
+
     _setStatus(WebDavSyncStatus.uploading);
     try {
       await _ensureRemoteDirectory();
@@ -343,6 +598,12 @@ class WebDavSyncService extends ChangeNotifier {
 
   /// 从 WebDAV 拉取最新快照
   Future<SyncSnapshot?> downloadSnapshot() async {
+    final secWarning = config.securityWarning;
+    if (secWarning != null) {
+      _setStatus(WebDavSyncStatus.failed, error: secWarning);
+      return null;
+    }
+
     _setStatus(WebDavSyncStatus.downloading);
     try {
       final targetUri = config.fullBackupUri;
@@ -377,6 +638,12 @@ class WebDavSyncService extends ChangeNotifier {
 
   /// 核心双向同步（拉取 -> Last-Write-Wins 冲突合并 -> 回传最新快照）
   Future<WebDavSyncResult> sync(SyncSnapshot localSnapshot) async {
+    final secWarning = config.securityWarning;
+    if (secWarning != null) {
+      _setStatus(WebDavSyncStatus.failed, error: secWarning);
+      return WebDavSyncResult.failed(secWarning);
+    }
+
     if (_isSyncing) {
       return WebDavSyncResult.failed('当前已有同步任务正在进行');
     }
@@ -387,6 +654,9 @@ class WebDavSyncService extends ChangeNotifier {
 
       SyncSnapshot mergedSnapshot;
       if (remoteSnapshot == null) {
+        if (_status == WebDavSyncStatus.failed && _errorMessage != null) {
+          return WebDavSyncResult.failed(_errorMessage!);
+        }
         // 云端没有快照，直接将本地数据作为基准上传
         mergedSnapshot = localSnapshot;
       } else {

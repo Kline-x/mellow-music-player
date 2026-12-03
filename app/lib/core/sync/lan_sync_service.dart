@@ -1,10 +1,35 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math';
+import 'dart:typed_data';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import '../services/version_check_service.dart';
 import 'sync_data_model.dart';
+
+/// 请求体大小超限异常 (HTTP 413 Payload Too Large)
+class _PayloadTooLargeException implements Exception {
+  const _PayloadTooLargeException();
+}
+
+/// 外部设备未配对直连推送的确认请求上下文
+class LanPushRequestInfo {
+  final String remoteIp;
+  final String deviceId;
+  final String deviceName;
+  final int payloadBytes;
+  final bool isLxSyncFormat;
+
+  const LanPushRequestInfo({
+    required this.remoteIp,
+    required this.deviceId,
+    required this.deviceName,
+    required this.payloadBytes,
+    this.isLxSyncFormat = false,
+  });
+}
 
 /// 局域网在线设备信息
 class LanDevice {
@@ -45,8 +70,10 @@ class LanDevice {
   factory LanDevice.fromJson(Map<String, dynamic> json, {String? fallbackIp}) {
     final rawOs = json['os'] as String?;
     final rawType = json['deviceType'] as String?;
-    final name = json['deviceName'] as String? ?? json['name'] as String? ?? '未知设备';
-    final id = json['deviceId'] as String? ?? json['id'] as String? ?? 'unknown';
+    final name =
+        json['deviceName'] as String? ?? json['name'] as String? ?? '未知设备';
+    final id =
+        json['deviceId'] as String? ?? json['id'] as String? ?? 'unknown';
 
     // 智能启发式推断 OS
     String resolvedOs = rawOs ?? '';
@@ -54,11 +81,15 @@ class LanDevice {
       final lower = '${name.toLowerCase()} ${id.toLowerCase()}';
       if (lower.contains('windows') || lower.contains('win')) {
         resolvedOs = 'windows';
-      } else if (lower.contains('mac') || lower.contains('darwin') || lower.contains('apple')) {
+      } else if (lower.contains('mac') ||
+          lower.contains('darwin') ||
+          lower.contains('apple')) {
         resolvedOs = 'macos';
       } else if (lower.contains('android')) {
         resolvedOs = 'android';
-      } else if (lower.contains('iphone') || lower.contains('ios') || lower.contains('ipad')) {
+      } else if (lower.contains('iphone') ||
+          lower.contains('ios') ||
+          lower.contains('ipad')) {
         resolvedOs = 'ios';
       } else if (lower.contains('linux')) {
         resolvedOs = 'linux';
@@ -71,9 +102,13 @@ class LanDevice {
     String resolvedType = rawType ?? '';
     if (resolvedType.isEmpty) {
       final lower = '${name.toLowerCase()} ${id.toLowerCase()}';
-      if (lower.contains('phone') || lower.contains('android') || lower.contains('iphone')) {
+      if (lower.contains('phone') ||
+          lower.contains('android') ||
+          lower.contains('iphone')) {
         resolvedType = 'mobile';
-      } else if (lower.contains('ipad') || lower.contains('tablet') || lower.contains('pad')) {
+      } else if (lower.contains('ipad') ||
+          lower.contains('tablet') ||
+          lower.contains('pad')) {
         resolvedType = 'tablet';
       } else {
         resolvedType = 'desktop';
@@ -101,8 +136,14 @@ class LanDevice {
     if (o.contains('android')) return 'Android';
     if (o.contains('ios') || o.contains('iphone')) return 'iOS';
     if (o.contains('linux')) return 'Linux';
-    if (name.toLowerCase().contains('windows') || name.toLowerCase().contains('win')) return 'Windows';
-    if (name.toLowerCase().contains('mac') || name.toLowerCase().contains('darwin')) return 'macOS';
+    if (name.toLowerCase().contains('windows') ||
+        name.toLowerCase().contains('win')) {
+      return 'Windows';
+    }
+    if (name.toLowerCase().contains('mac') ||
+        name.toLowerCase().contains('darwin')) {
+      return 'macOS';
+    }
     return '通用设备';
   }
 
@@ -119,15 +160,15 @@ class LanDevice {
     final o = displayOsName;
     switch (o) {
       case 'Windows':
-        return const Color(0xFF0078D4); // 微软极光蓝
+        return const Color(0xFF0078D4);
       case 'macOS':
-        return const Color(0xFF0A84FF); // 苹果璀璨蓝 / 深空灰
+        return const Color(0xFF0A84FF);
       case 'Android':
-        return const Color(0xFF34A853); // 安卓薄荷绿
+        return const Color(0xFF34A853);
       case 'iOS':
-        return const Color(0xFF5856D6); // 苹果绚紫
+        return const Color(0xFF5856D6);
       case 'Linux':
-        return const Color(0xFFE95420); // Linux 暖橙
+        return const Color(0xFFE95420);
       default:
         return const Color(0xFF3B82F6);
     }
@@ -180,7 +221,8 @@ class LanPairingInfo {
 
       final port = uri.port != 0 ? uri.port : 23332;
       final key = uri.queryParameters['key'] ?? '';
-      final name = uri.queryParameters['name'] ?? uri.queryParameters['deviceName'];
+      final name =
+          uri.queryParameters['name'] ?? uri.queryParameters['deviceName'];
 
       return LanPairingInfo(
         ip: ip,
@@ -206,15 +248,40 @@ class LanPairingInfo {
   }
 }
 
-/// 局域网直连同步服务端 (监听 23332 端口并处理握手、配对与快照投送)
+/// 局域网直连同步服务端 (监听端口并处理握手、配对与强制鉴权快照投送)
 class LanSyncServer {
+  /// 单次请求最大字节限制 (10MB)，防止恶意超大报文导致 OOM
+  static const int maxRequestBodyBytes = 10 * 1024 * 1024;
+
+  static String resolveDefaultDeviceName() {
+    if (kIsWeb) return 'Mellow Web';
+    if (Platform.isAndroid) return 'Mellow Android';
+    if (Platform.isIOS) return 'Mellow iOS';
+    if (Platform.isMacOS) return 'Mellow macOS';
+    if (Platform.isWindows) return 'Mellow Windows';
+    if (Platform.isLinux) return 'Mellow Linux';
+    return 'Mellow Device';
+  }
+
+  static String _generateDefaultDeviceId() {
+    final rng = Random.secure();
+    final suffix = 100000 + rng.nextInt(900000);
+    return 'mellow-$suffix';
+  }
+
   HttpServer? _server;
   StreamSubscription<HttpRequest>? _serverSub;
   int _port = 23332;
   String _authKey = '';
-  bool _requireExplicitAuth = false;
-  String _deviceName = 'Mellow Desktop';
-  String _deviceId = 'mellow-${DateTime.now().millisecondsSinceEpoch % 1000000}';
+  bool _requireExplicitAuth = true;
+  String _deviceName = resolveDefaultDeviceName();
+  String _deviceId = _generateDefaultDeviceId();
+
+  /// 已通过用户确认或配对认证的外部信任设备集合 (`ip|deviceId`)
+  final Set<String> _trustedDeviceKeys = {};
+
+  /// 外部未信任设备首次无密钥推送的确认回调（仅在 allowLanDirectPush=true 时触发）
+  Future<bool> Function(LanPushRequestInfo info)? onConfirmUntrustedPush;
 
   final StreamController<SyncSnapshot> _incomingSnapshotController =
       StreamController<SyncSnapshot>.broadcast();
@@ -227,24 +294,41 @@ class LanSyncServer {
   String get authKey => _authKey;
   String get deviceId => _deviceId;
   String get deviceName => _deviceName;
-  bool allowLanDirectPush = true;
+  Set<String> get trustedDeviceKeys => Set.unmodifiable(_trustedDeviceKeys);
+
+  /// 安全默认关闭免密直推，强制要求配对密钥鉴权
+  bool allowLanDirectPush = false;
+
+  void clearTrustedDevices() => _trustedDeviceKeys.clear();
 
   /// 启动内置 HTTP 同步服务端
   Future<int> start({
     dynamic address,
     int port = 23332,
     String? authKey,
-    bool allowLanDirectPush = true,
+    bool allowLanDirectPush = false,
     String? deviceName,
     String? deviceId,
+    Future<bool> Function(LanPushRequestInfo info)? onConfirmUntrustedPush,
   }) async {
     await stop();
     _port = port;
-    _requireExplicitAuth = authKey != null && authKey.isNotEmpty;
     this.allowLanDirectPush = allowLanDirectPush;
-    _authKey = authKey ?? _generateRandomKey();
-    if (deviceName != null) _deviceName = deviceName;
-    if (deviceId != null) _deviceId = deviceId;
+    if (onConfirmUntrustedPush != null) {
+      this.onConfirmUntrustedPush = onConfirmUntrustedPush;
+    }
+
+    final cleanAuth = authKey?.trim() ?? '';
+    _authKey = cleanAuth.isNotEmpty ? cleanAuth : _generateRandomKey();
+    _requireExplicitAuth = !allowLanDirectPush || cleanAuth.isNotEmpty;
+
+    _deviceName = (deviceName != null && deviceName.trim().isNotEmpty)
+        ? deviceName.trim()
+        : resolveDefaultDeviceName();
+    if (deviceId != null && deviceId.trim().isNotEmpty) {
+      _deviceId = deviceId.trim();
+    }
+    _trustedDeviceKeys.clear();
 
     final bindAddress = address ?? InternetAddress.anyIPv4;
     _server = await HttpServer.bind(bindAddress, _port);
@@ -253,39 +337,69 @@ class LanSyncServer {
     return _port;
   }
 
-  /// 请求分发处理
-  void _handleRequest(HttpRequest request) async {
+  /// 恒定时间字符串比对，防止密钥逐字符时序侧信道探测
+  static bool _constantTimeEquals(String a, String b) {
+    final bytesA = utf8.encode(a);
+    final bytesB = utf8.encode(b);
+    if (bytesA.length != bytesB.length) return false;
+    var diff = 0;
+    for (var i = 0; i < bytesA.length; i++) {
+      diff |= bytesA[i] ^ bytesB[i];
+    }
+    return diff == 0;
+  }
+
+  /// 受上限保护的流式请求体读取，超出 maxRequestBodyBytes 立即拒绝 (413)
+  Future<Uint8List> _readRequestBodyBounded(HttpRequest request) async {
+    if (request.contentLength > maxRequestBodyBytes) {
+      throw const _PayloadTooLargeException();
+    }
+    final builder = BytesBuilder(copy: false);
+    int totalBytes = 0;
+    await for (final chunk in request) {
+      totalBytes += chunk.length;
+      if (totalBytes > maxRequestBodyBytes) {
+        throw const _PayloadTooLargeException();
+      }
+      builder.add(chunk);
+    }
+    return builder.takeBytes();
+  }
+
+  /// 请求分发处理（严禁响应 Access-Control-Allow-Origin: * 跨域头）
+  Future<void> _handleRequest(HttpRequest request) async {
     final path = request.uri.path;
     final method = request.method.toUpperCase();
 
-    // 跨域 CORS 支持
-    request.response.headers.set('Access-Control-Allow-Origin', '*');
-    request.response.headers.set(
-      'Access-Control-Allow-Headers',
-      'Origin, X-Requested-With, Content-Type, Accept, X-Auth-Key',
-    );
-    request.response.headers.set(
-      'Access-Control-Allow-Methods',
-      'GET, POST, OPTIONS',
-    );
+    // 安全防线：拒绝一切浏览器跨域探测与 CORS 预检，防止恶意网页通过局域网 CSRF 攻击本机
+    final originHeader = request.headers.value('origin');
+    if (originHeader != null && originHeader.isNotEmpty) {
+      request.response.statusCode = HttpStatus.forbidden;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': '禁止跨域访问局域网同步接口'}));
+      await request.response.close();
+      return;
+    }
 
     if (method == 'OPTIONS') {
-      request.response.statusCode = HttpStatus.ok;
+      request.response.statusCode = HttpStatus.methodNotAllowed;
       await request.response.close();
       return;
     }
 
     try {
       if (path == '/sync/hello' && method == 'GET') {
-        // 1. SPEC 7.2 握手探针
+        // 1. SPEC 7.2 握手探针（绝不泄露 _authKey，准确上报宿主平台名与真实版本号）
         final payload = {
           'status': 'ok',
           'action': 'hello',
-          'version': '1.0.0',
+          'version': VersionCheckService().currentVersionName,
           'deviceId': _deviceId,
           'deviceName': _deviceName,
-          'os': Platform.operatingSystem,
-          'deviceType': Platform.isAndroid || Platform.isIOS ? 'mobile' : 'desktop',
+          'os': kIsWeb ? 'web' : Platform.operatingSystem,
+          'deviceType': !kIsWeb && (Platform.isAndroid || Platform.isIOS)
+              ? 'mobile'
+              : 'desktop',
           'port': _port,
           'allowDirectPush': allowLanDirectPush && !_requireExplicitAuth,
         };
@@ -294,10 +408,22 @@ class LanSyncServer {
         request.response.write(jsonEncode(payload));
       } else if (path == '/sync/pair' && method == 'POST') {
         // 2. 配对校验
-        final body = await utf8.decodeStream(request);
-        final data = jsonDecode(body) as Map<String, dynamic>;
+        final bodyBytes = await _readRequestBodyBounded(request);
+        final data = jsonDecode(utf8.decode(bodyBytes));
+        if (data is! Map<String, dynamic>) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(jsonEncode({'error': '请求格式错误'}));
+          return;
+        }
         final reqKey = data['key'] as String? ?? '';
-        if (reqKey == _authKey) {
+        if (reqKey.isNotEmpty && _constantTimeEquals(reqKey, _authKey)) {
+          final remoteIp =
+              request.connectionInfo?.remoteAddress.address ?? 'unknown';
+          final peerDeviceId = data['deviceId'] as String?;
+          if (peerDeviceId != null && peerDeviceId.isNotEmpty) {
+            _trustedDeviceKeys.add('$remoteIp|$peerDeviceId');
+          }
           request.response.statusCode = HttpStatus.ok;
           request.response.headers.contentType = ContentType.json;
           request.response.write(jsonEncode({
@@ -308,37 +434,79 @@ class LanSyncServer {
         } else {
           request.response.statusCode = HttpStatus.unauthorized;
           request.response.headers.contentType = ContentType.json;
-          request.response.write(jsonEncode({'error': '密钥错误'}));
+          request.response.write(jsonEncode({'error': '配对密钥错误'}));
         }
       } else if (path == '/sync/push' && method == 'POST') {
-        // 3. 接收快照数据投送 (支持标准快照与 SPEC 7.2 LX-Sync 报文)
+        // 3. 接收快照数据投送（强制鉴权与未信任设备首次确认）
         final reqKey = request.headers.value('x-auth-key') ??
             request.uri.queryParameters['key'];
-        if ((_requireExplicitAuth || !allowLanDirectPush) &&
-            _authKey.isNotEmpty &&
-            reqKey != _authKey) {
+        final hasKeyProvided = reqKey != null && reqKey.isNotEmpty;
+        final isKeyMatched =
+            hasKeyProvided && _constantTimeEquals(reqKey, _authKey);
+
+        // 若携带了错误密钥，或处于默认非直连模式且未通过密钥校验，立即 401 拒绝（先鉴权后读体防爆内存）
+        if ((hasKeyProvided && !isKeyMatched) ||
+            (!allowLanDirectPush && !isKeyMatched)) {
           request.response.statusCode = HttpStatus.unauthorized;
           request.response.headers.contentType = ContentType.json;
-          request.response.write(jsonEncode({'error': '未授权的投送请求'}));
-          await request.response.close();
+          request.response.write(jsonEncode({'error': '未授权的投送请求，需要有效的配对密钥'}));
           return;
         }
 
-        final body = await utf8.decodeStream(request);
-        final map = jsonDecode(body) as Map<String, dynamic>;
-
-        SyncSnapshot snapshot;
-        if (map['action'] == 'sync_list') {
-          // LX-Sync 格式自动兼容导入
-          snapshot = SyncSnapshot.fromLxSyncPayload(
-            map,
-            deviceId: 'lx-peer',
-            deviceName: 'LX-Client',
-          );
-        } else {
-          // Mellow 原生数据快照
-          snapshot = SyncSnapshot.fromJson(map);
+        final bodyBytes = await _readRequestBodyBounded(request);
+        final decoded = jsonDecode(utf8.decode(bodyBytes));
+        if (decoded is! Map<String, dynamic>) {
+          request.response.statusCode = HttpStatus.badRequest;
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(jsonEncode({'error': '无效的 JSON 快照负载'}));
+          return;
         }
+
+        final isLxSync = decoded['action'] == 'sync_list';
+        final senderDeviceId =
+            decoded['deviceId']?.toString() ?? (isLxSync ? 'lx-peer' : 'unknown');
+        final senderDeviceName = decoded['deviceName']?.toString() ??
+            (isLxSync ? 'LX-Client' : '未知外部设备');
+        final remoteIp =
+            request.connectionInfo?.remoteAddress.address ?? 'unknown';
+        final trustKey = '$remoteIp|$senderDeviceId';
+
+        // 若密钥已匹配，记录信任设备；若为显式开启直连且无密钥的外部设备，检查信任列表与首次确认回调
+        if (isKeyMatched) {
+          _trustedDeviceKeys.add(trustKey);
+        } else if (!_trustedDeviceKeys.contains(trustKey)) {
+          if (onConfirmUntrustedPush != null) {
+            final approved = await onConfirmUntrustedPush!(
+              LanPushRequestInfo(
+                remoteIp: remoteIp,
+                deviceId: senderDeviceId,
+                deviceName: senderDeviceName,
+                payloadBytes: bodyBytes.length,
+                isLxSyncFormat: isLxSync,
+              ),
+            );
+            if (!approved) {
+              request.response.statusCode = HttpStatus.forbidden;
+              request.response.headers.contentType = ContentType.json;
+              request.response.write(jsonEncode({'error': '外部未信任设备推送已被拒绝'}));
+              return;
+            }
+            _trustedDeviceKeys.add(trustKey);
+          } else if (_requireExplicitAuth) {
+            request.response.statusCode = HttpStatus.unauthorized;
+            request.response.headers.contentType = ContentType.json;
+            request.response.write(jsonEncode({'error': '未授权的外部推送请求'}));
+            return;
+          }
+        }
+
+        final SyncSnapshot snapshot = isLxSync
+            ? SyncSnapshot.fromLxSyncPayload(
+                decoded,
+                deviceId: senderDeviceId,
+                deviceName: senderDeviceName,
+              )
+            : SyncSnapshot.fromJson(decoded);
 
         _incomingSnapshotController.add(snapshot);
 
@@ -349,6 +517,14 @@ class LanSyncServer {
         request.response.statusCode = HttpStatus.notFound;
         request.response.write('Not Found');
       }
+    } on _PayloadTooLargeException {
+      request.response.statusCode = HttpStatus.requestEntityTooLarge;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': '请求体大小超过 10MB 限制'}));
+    } on FormatException catch (e) {
+      request.response.statusCode = HttpStatus.badRequest;
+      request.response.headers.contentType = ContentType.json;
+      request.response.write(jsonEncode({'error': 'JSON 解析失败: ${e.message}'}));
     } catch (e) {
       request.response.statusCode = HttpStatus.internalServerError;
       request.response.headers.contentType = ContentType.json;
@@ -370,16 +546,15 @@ class LanSyncServer {
     }
   }
 
+  /// 使用密码学安全随机数生成器 Random.secure() 生成 8 位强配对密钥
   String _generateRandomKey() {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-    final now = DateTime.now().millisecondsSinceEpoch;
-    var result = '';
-    var seed = now;
-    for (int i = 0; i < 6; i++) {
-      result += chars[seed % chars.length];
-      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+    final rng = Random.secure();
+    final buffer = StringBuffer();
+    for (int i = 0; i < 8; i++) {
+      buffer.write(chars[rng.nextInt(chars.length)]);
     }
-    return result;
+    return buffer.toString();
   }
 
   void dispose() {
@@ -398,14 +573,17 @@ class LanSyncClient {
         _isCustomClient = client != null;
 
   /// 向对端发送握手探针 (/sync/hello)
-  Future<LanDevice?> pingDevice(String host, {int port = 23332}) async {
+  Future<LanDevice?> pingDevice(
+    String host, {
+    int port = 23332,
+    Duration timeout = const Duration(milliseconds: 1500),
+  }) async {
     try {
       final uri = Uri.parse('http://$host:$port/sync/hello');
-      final res = await _client.get(uri).timeout(
-            const Duration(milliseconds: 1500),
-          );
+      final res = await _client.get(uri).timeout(timeout);
       if (res.statusCode == 200) {
-        final json = jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
+        final json =
+            jsonDecode(utf8.decode(res.bodyBytes)) as Map<String, dynamic>;
         return LanDevice.fromJson(json, fallbackIp: host);
       }
     } catch (_) {}
@@ -491,7 +669,7 @@ class LanSyncClient {
     }
   }
 
-  /// 快速扫描指定网段内开启同步服务的设备 (支持移动端分批受控并发，杜绝套接字耗尽)
+  /// 快速扫描指定网段内开启同步服务的设备 (严格透传 timeout 与受控并发)
   Future<List<LanDevice>> scanSubnet(
     String subnetPrefix, {
     int port = 23332,
@@ -499,17 +677,19 @@ class LanSyncClient {
     int end = 254,
     Duration timeout = const Duration(milliseconds: 400),
   }) async {
+    final safeStart = start.clamp(1, 254);
+    final safeEnd = end.clamp(safeStart, 254);
     final List<LanDevice> discovered = [];
-    const batchSize = 36; // 批次并发控制，保障移动端套接字与内存安全
+    const batchSize = 36;
 
-    for (int i = start; i <= end; i += batchSize) {
-      final currentEnd = (i + batchSize - 1).clamp(start, end);
-      final futures = <Future>[];
+    for (int i = safeStart; i <= safeEnd; i += batchSize) {
+      final currentEnd = (i + batchSize - 1).clamp(safeStart, safeEnd);
+      final futures = <Future<void>>[];
 
       for (int j = i; j <= currentEnd; j++) {
         final ip = '$subnetPrefix.$j';
         futures.add(
-          pingDevice(ip, port: port).then((dev) {
+          pingDevice(ip, port: port, timeout: timeout).then((dev) {
             if (dev != null) {
               discovered.add(dev);
             }
@@ -557,6 +737,7 @@ class LanSyncService extends ChangeNotifier {
   Stream<SyncSnapshot> get onSnapshotReceived => server.onSnapshotReceived;
 
   String get localOsName {
+    if (kIsWeb) return 'Web';
     if (Platform.isWindows) return 'Windows';
     if (Platform.isMacOS) return 'macOS';
     if (Platform.isAndroid) return 'Android';
@@ -566,40 +747,57 @@ class LanSyncService extends ChangeNotifier {
   }
 
   String get localDeviceTypeName {
-    if (Platform.isAndroid || Platform.isIOS) return '移动手机';
+    if (!kIsWeb && (Platform.isAndroid || Platform.isIOS)) return '移动手机';
     return '桌面 PC / 工作站';
   }
 
-  /// 获取本机主物理局域网 IPv4 地址 (移动端优先识别 Wi-Fi 物理网卡)
+  /// 精确校验 IPv4 是否属于 RFC1918 私网地址段：
+  /// - 10.0.0.0 ~ 10.255.255.255 (10.0.0.0/8)
+  /// - 172.16.0.0 ~ 172.31.255.255 (172.16.0.0/12)
+  /// - 192.168.0.0 ~ 192.168.255.255 (192.168.0.0/16)
+  static bool isPrivateRfc1918Ipv4(String ip) {
+    final parts = ip.trim().split('.');
+    if (parts.length != 4) return false;
+    final a = int.tryParse(parts[0]);
+    final b = int.tryParse(parts[1]);
+    final c = int.tryParse(parts[2]);
+    final d = int.tryParse(parts[3]);
+    if (a == null || b == null || c == null || d == null) return false;
+    if (a < 0 || a > 255 || b < 0 || b > 255 || c < 0 || c > 255 || d < 0 || d > 255) {
+      return false;
+    }
+    if (a == 10) return true;
+    if (a == 172 && b >= 16 && b <= 31) return true;
+    if (a == 192 && b == 168) return true;
+    return false;
+  }
+
+  /// 获取本机主物理局域网 IPv4 地址 (严格匹配 RFC1918 私网段，移动端优先识别 Wi-Fi 物理网卡)
   static Future<String> getLocalIPv4() async {
     try {
       final interfaces = await NetworkInterface.list(
         includeLoopback: false,
         type: InternetAddressType.IPv4,
       );
-      // 1. 优先从 Wi-Fi / 有线网卡 (wlan, eth, en) 提取私有网段 IP
+      // 1. 优先从 Wi-Fi / 有线网卡 (wlan, eth, en) 提取 RFC1918 私网 IP
       for (final interface in interfaces) {
         final name = interface.name.toLowerCase();
-        if (name.startsWith('wlan') || name.startsWith('en') || name.startsWith('eth')) {
+        if (name.startsWith('wlan') ||
+            name.startsWith('en') ||
+            name.startsWith('eth')) {
           for (final addr in interface.addresses) {
             final ip = addr.address;
-            if (!addr.isLoopback &&
-                (ip.startsWith('192.168.') ||
-                    ip.startsWith('10.') ||
-                    ip.startsWith('172.'))) {
+            if (!addr.isLoopback && isPrivateRfc1918Ipv4(ip)) {
               return ip;
             }
           }
         }
       }
-      // 2. 通用私有局域网网卡匹配
+      // 2. 通用 RFC1918 私网网卡匹配
       for (final interface in interfaces) {
         for (final addr in interface.addresses) {
           final ip = addr.address;
-          if (!addr.isLoopback &&
-              (ip.startsWith('192.168.') ||
-                  ip.startsWith('10.') ||
-                  ip.startsWith('172.'))) {
+          if (!addr.isLoopback && isPrivateRfc1918Ipv4(ip)) {
             return ip;
           }
         }
@@ -637,40 +835,51 @@ class LanSyncService extends ChangeNotifier {
     return '192.168.1';
   }
 
-  /// 确保本机局域网接收服务已启动
-  Future<int> ensureServerRunning() async {
+  /// 确保本机局域网接收服务已按安全配置启动
+  Future<int> ensureServerRunning({
+    bool allowLanDirectPush = false,
+    Future<bool> Function(LanPushRequestInfo info)? onConfirmUntrustedPush,
+  }) async {
     _currentLocalIp = await getLocalIPv4();
     if (server.isRunning) {
       return server.port;
     }
-    // 测试环境检测：避免在 FakeAsync 组件测试中绑定物理端口导致死锁
     if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
       return 23332;
     }
     try {
-      final p = await startServer(port: 23332);
-      return p;
+      return await startServer(
+        port: 23332,
+        allowLanDirectPush: allowLanDirectPush,
+        onConfirmUntrustedPush: onConfirmUntrustedPush,
+      );
     } catch (_) {
-      // 端口冲突时自动寻找系统可用端口
-      final p = await startServer(port: 0);
-      return p;
+      return await startServer(
+        port: 0,
+        allowLanDirectPush: allowLanDirectPush,
+        onConfirmUntrustedPush: onConfirmUntrustedPush,
+      );
     }
   }
 
-  /// 启动本机服务
+  /// 启动本机服务（默认强制鉴权并生成基于 Random.secure() 的强配对密钥）
   Future<int> startServer({
     dynamic address,
     int port = 23332,
     String? authKey,
+    bool allowLanDirectPush = false,
     String? deviceName,
     String? deviceId,
+    Future<bool> Function(LanPushRequestInfo info)? onConfirmUntrustedPush,
   }) async {
     final assignedPort = await server.start(
       address: address,
       port: port,
       authKey: authKey,
+      allowLanDirectPush: allowLanDirectPush,
       deviceName: deviceName,
       deviceId: deviceId,
+      onConfirmUntrustedPush: onConfirmUntrustedPush,
     );
     notifyListeners();
     return assignedPort;
@@ -688,7 +897,7 @@ class LanSyncService extends ChangeNotifier {
       ip: localIp,
       port: server.port,
       authKey: server.authKey,
-      deviceName: 'Mellow Music Desktop',
+      deviceName: server.deviceName,
     );
     return info.toUri();
   }
@@ -699,6 +908,7 @@ class LanSyncService extends ChangeNotifier {
     int port = 23332,
     int start = 1,
     int end = 254,
+    Duration timeout = const Duration(milliseconds: 400),
   }) async {
     _isScanning = true;
     notifyListeners();
@@ -711,13 +921,13 @@ class LanSyncService extends ChangeNotifier {
         port: port,
         start: start,
         end: end,
+        timeout: timeout,
       );
 
       // 严格双重过滤：剔除所有属于本机自身的节点
       final remoteDevices = devices.where((dev) {
-        // 1. 若 IP 命中本机任何网卡且端口相同，则为本机
-        final isLocalIpAndPort = localIps.contains(dev.ip) && dev.port == server.port;
-        // 2. 若 deviceId 匹配本机服务端运行时的唯一 ID，则为本机
+        final isLocalIpAndPort =
+            localIps.contains(dev.ip) && dev.port == server.port;
         final isSelfDeviceId = server.isRunning && dev.id == server.deviceId;
         return !isLocalIpAndPort && !isSelfDeviceId;
       }).toList();

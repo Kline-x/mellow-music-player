@@ -1,5 +1,7 @@
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:mellow_music/core/sync/lan_sync_service.dart';
 import 'package:mellow_music/core/sync/sync_data_model.dart';
 
@@ -214,6 +216,38 @@ void main() {
       final ip = await LanSyncService.getLocalIPv4();
       expect(ip, isNotEmpty);
       expect(ip.split('.').length, 4);
+    });
+
+    test('scanSubnet 将传入 timeout 精确透传给 pingDevice', () async {
+      final mockClient = MockClient((request) async {
+        // 模拟网络延迟 150ms 才响应
+        await Future.delayed(const Duration(milliseconds: 150));
+        return http.Response(
+          '{"status":"ok","deviceId":"peer-1","deviceName":"Mellow Android","port":23332}',
+          200,
+        );
+      });
+
+      final client = LanSyncClient(client: mockClient);
+
+      // 传入 40ms 超时应快速超时，发现 0 台
+      final timedOut = await client.scanSubnet(
+        '192.168.1',
+        start: 10,
+        end: 11,
+        timeout: const Duration(milliseconds: 40),
+      );
+      expect(timedOut, isEmpty);
+
+      // 传入 500ms 超时应成功发现设备
+      final found = await client.scanSubnet(
+        '192.168.1',
+        start: 10,
+        end: 11,
+        timeout: const Duration(milliseconds: 500),
+      );
+      expect(found.length, 2);
+      expect(found.first.name, 'Mellow Android');
     });
   });
 }

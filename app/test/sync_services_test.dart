@@ -1,11 +1,20 @@
+import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:mellow_music/core/audio/audio_player_service.dart';
+import 'package:mellow_music/core/audio/equalizer_manager.dart';
+import 'package:mellow_music/core/audio/player_backend.dart';
+import 'package:mellow_music/core/audio/track_model.dart';
+import 'package:mellow_music/core/services/version_check_service.dart';
+import 'package:mellow_music/core/sources/online_music_service.dart';
+import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/core/sync/sync_data_model.dart';
 import 'package:mellow_music/core/sync/webdav_sync_service.dart';
 import 'package:mellow_music/core/sync/lan_sync_service.dart';
-import 'package:mellow_music/core/audio/track_model.dart';
 
 void main() {
   group('1. 数据快照模型与序列化 (SyncSnapshot Serialization)', () {
@@ -679,6 +688,347 @@ void main() {
       expect(facade.isServerRunning, isFalse);
 
       facade.dispose();
+    });
+  });
+
+  group('5. 安全加固与真实 LWW 墓碑回归测试 (Security & True LWW Tombstones)', () {
+    setUp(() async {
+      TestWidgetsFlutterBinding.ensureInitialized();
+      HttpOverrides.global = null;
+      SharedPreferences.setMockInitialValues({});
+      await StorageService.instance.init();
+    });
+
+    test('SyncTrack 完整保留 source 与 LyricLine.translation 双语歌词', () {
+      const track = Track(
+        id: 'wy_5566',
+        title: 'Lemon',
+        artist: '米津玄師',
+        album: 'Lemon',
+        coverUrl: 'https://example.com/lemon.jpg',
+        duration: Duration(minutes: 4, seconds: 15),
+        source: 'wy',
+        lyrics: [
+          LyricLine(
+            time: Duration(seconds: 12),
+            text: '夢ならばどれほどよかったでしょう',
+            translation: '如果这一切都是梦境该有多好',
+          ),
+        ],
+      );
+
+      final syncTrack = SyncTrack.fromTrack(track);
+      final roundTrip = SyncTrack.fromJson(syncTrack.toJson()).toTrack();
+
+      expect(roundTrip.source, 'wy');
+      expect(roundTrip.lyrics.length, 1);
+      expect(roundTrip.lyrics.first.translation, '如果这一切都是梦境该有多好');
+    });
+
+    test('createFromAppState 不伪造 DateTime.now()，精确使用真实时间戳与墓碑，applyToAppState 过滤已删并保留元数据', () async {
+      final storage = StorageService.instance;
+      final player = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      final eq = EqualizerManager.instance;
+      addTearDown(() => player.dispose());
+
+      // 1. 先预埋 1 个旧版无时间戳收藏与 1 个真实时间戳歌单
+      await storage.applySyncedFavoritesData(
+        activeIds: {'old-fav-no-ts'},
+        activeTracks: const [
+          Track(
+            id: 'old-fav-no-ts',
+            title: '历史无时间戳收藏',
+            artist: 'Old Artist',
+            album: 'Old Album',
+            duration: Duration(minutes: 3),
+            coverUrl: '',
+            source: 'kw',
+          ),
+        ],
+        timestamps: const {}, // 刻意不提供时间戳
+        tombstones: const {},
+      );
+      await storage.saveEqualizerUpdatedAt(1700000001000);
+      await storage.saveImportedPlaylists([
+        const ImportedPlaylist(
+          id: 'pl-keep',
+          title: '保留歌单',
+          coverUrl: '',
+          description: '',
+          trackCount: 0,
+          tracks: [],
+          isCustom: false,
+          allTrackIds: ['id1', 'id2'],
+          createdAt: 1700000002000,
+        ),
+        const ImportedPlaylist(
+          id: 'pl-to-del',
+          title: '待删歌单',
+          coverUrl: '',
+          description: '',
+          trackCount: 0,
+          tracks: [],
+          isCustom: true,
+          createdAt: 1700000003000,
+        ),
+      ]);
+      player.reloadFromStorage();
+
+      // 2. 删除其中一个歌单、取消收藏，触发真实墓碑记录
+      player.deletePlaylist('pl-to-del');
+      player.toggleFavorite('old-fav-no-ts');
+
+      // 再加一个全新收藏
+      const newFavTrack = Track(
+        id: 'new-fav-real',
+        title: '新红心',
+        artist: '歌手',
+        album: '专辑',
+        duration: Duration(minutes: 3),
+        coverUrl: '',
+        source: 'wy',
+      );
+      player.toggleFavorite(newFavTrack.id, newFavTrack);
+
+      final beforeSnap = DateTime.now();
+      await Future.delayed(const Duration(milliseconds: 5));
+      final snap = SyncSnapshot.createFromAppState(player: player, eqManager: eq);
+
+      // 断言 EQ 保留真实旧时间戳 1700000001000，而非 DateTime.now()
+      expect(snap.equalizer.updatedAt.millisecondsSinceEpoch, 1700000001000);
+      expect(snap.equalizer.updatedAt.isBefore(beforeSnap), isTrue);
+
+      // 断言取消收藏的 old-fav-no-ts 生成了 isRemoved: true 墓碑
+      final deletedFav =
+          snap.favorites.firstWhere((f) => f.track.id == 'old-fav-no-ts');
+      expect(deletedFav.isRemoved, isTrue);
+
+      // 断言保留歌单 isCustom: false、allTrackIds 与真实时间戳 1700000002000 未被覆盖
+      final keptPl = snap.playlists.firstWhere((p) => p.id == 'pl-keep');
+      expect(keptPl.isCustom, isFalse);
+      expect(keptPl.allTrackIds, ['id1', 'id2']);
+      expect(keptPl.updatedAt.millisecondsSinceEpoch, 1700000002000);
+
+      // 断言已删除歌单以 isDeleted: true 墓碑形式输出
+      final deletedPl = snap.playlists.firstWhere((p) => p.id == 'pl-to-del');
+      expect(deletedPl.isDeleted, isTrue);
+
+      // 3. 验证 applyToAppState 过滤 isDeleted 歌单、保留 isCustom/allTrackIds 并恢复墓碑集合
+      await SyncSnapshot.applyToAppState(snap, player: player, eqManager: eq);
+      expect(player.importedPlaylists.any((p) => p.id == 'pl-to-del'), isFalse);
+      final restoredKeep =
+          player.importedPlaylists.firstWhere((p) => p.id == 'pl-keep');
+      expect(restoredKeep.isCustom, isFalse);
+      expect(restoredKeep.allTrackIds, ['id1', 'id2']);
+      expect(storage.getFavoriteTombstones().containsKey('old-fav-no-ts'), isTrue);
+      expect(storage.getPlaylistTombstones().containsKey('pl-to-del'), isTrue);
+    });
+
+    test('WebDAV 密码禁止明文存储、公网非 HTTPS 阻断与 PROPFIND/MKCOL 强制流 drain()', () async {
+      final storage = StorageService.instance;
+      const secretPwd = 'MyUltraSecretWebDavAppPwd!2026';
+
+      // 1. 加密存储验证：落盘 JSON 绝不含明文密码，读出完整还原
+      const cfg = WebDavConfig(
+        serverUrl: 'https://dav.jianguoyun.com/dav/',
+        username: 'tester@mellow.fm',
+        password: secretPwd,
+      );
+      await storage.saveWebDavConfig(cfg);
+      final rawStored = storage.prefs.getString('mellow_webdav_config') ?? '';
+      expect(rawStored, isNotEmpty);
+      expect(rawStored.contains(secretPwd), isFalse, reason: '本地落盘 JSON 禁止含明文密码');
+      expect(rawStored.contains('enc:v1:'), isTrue);
+
+      final loaded = storage.getWebDavConfig();
+      expect(loaded, isNotNull);
+      expect(loaded!.password, secretPwd);
+
+      // 2. 公网 HTTP 明文阻断校验 vs 内网 HTTP 放行
+      const publicHttpCfg = WebDavConfig(
+        serverUrl: 'http://dav.public-cloud.com/dav/',
+        username: 'u',
+        password: 'p',
+      );
+      expect(publicHttpCfg.securityWarning, isNotNull);
+      expect(publicHttpCfg.securityWarning, contains('https://'));
+
+      final blockedService = WebDavSyncService(
+        config: publicHttpCfg,
+        client: MockClient((_) async => throw StateError('不应在公网明文发包')),
+      );
+      expect(await blockedService.testConnection(), isFalse);
+      expect(blockedService.status, WebDavSyncStatus.failed);
+      expect(blockedService.errorMessage, contains('https://'));
+
+      const lanHttpCfg = WebDavConfig(
+        serverUrl: 'http://192.168.10.50:5005/dav/',
+        username: 'u',
+        password: 'p',
+      );
+      expect(lanHttpCfg.securityWarning, isNull);
+      expect(lanHttpCfg.advisoryWarning, isNotNull);
+
+      // 3. 验证 StreamedResponse.stream.drain() 在 PROPFIND 与 MKCOL 被真实消费释放
+      var propfindDrained = false;
+      var mkcolDrained = false;
+      Stream<List<int>> trackedStream(String text, void Function() onDrained) {
+        return Stream<List<int>>.fromIterable([utf8.encode(text)]).transform(
+          StreamTransformer<List<int>, List<int>>.fromHandlers(
+            handleDone: (sink) {
+              onDrained();
+              sink.close();
+            },
+          ),
+        );
+      }
+
+      final streamingClient = MockClient.streaming((request, bodyStream) async {
+        if (request.method == 'PROPFIND') {
+          return http.StreamedResponse(
+            trackedStream('<multistatus/>', () => propfindDrained = true),
+            207,
+          );
+        }
+        if (request.method == 'MKCOL') {
+          return http.StreamedResponse(
+            trackedStream('Created', () => mkcolDrained = true),
+            201,
+          );
+        }
+        return http.StreamedResponse(const Stream.empty(), 201);
+      });
+
+      final service = WebDavSyncService(config: cfg, client: streamingClient);
+      expect(await service.testConnection(), isTrue);
+      expect(propfindDrained, isTrue, reason: 'PROPFIND 流必须被 drain() 释放');
+
+      final uploadRes = await service.uploadSnapshot(
+        SyncSnapshot(
+          deviceId: 'd1',
+          deviceName: 'D1',
+          timestamp: DateTime(2026),
+          equalizer: SyncEqualizerConfig.defaultFlat(),
+          playbackState: SyncPlaybackState.initial(),
+        ),
+      );
+      expect(uploadRes.isSuccess, isTrue);
+      expect(mkcolDrained, isTrue, reason: 'MKCOL 流必须被 drain() 释放');
+    });
+
+    test('LanSyncServer 默认关闭免密直推、移除 CORS:*、强制鉴权、确认回调、10MB 上限与 RFC1918 校验', () async {
+      final server = LanSyncServer();
+      // 默认安全策略：allowLanDirectPush 必须为 false
+      expect(server.allowLanDirectPush, isFalse);
+
+      final port = await server.start(
+        address: InternetAddress.loopbackIPv4,
+        port: 0,
+      );
+      // Random.secure() 自动生成 8 位强随机密钥
+      expect(server.authKey.length, 8);
+
+      final rawClient = http.Client();
+      addTearDown(() async {
+        rawClient.close();
+        await server.stop();
+        server.dispose();
+      });
+
+      // 1. /sync/hello 不含 Access-Control-Allow-Origin 且准确上报版本与非虚构设备名
+      VersionCheckService().currentVersionName = '1.1.5';
+      final helloRes =
+          await rawClient.get(Uri.parse('http://127.0.0.1:$port/sync/hello'));
+      expect(helloRes.statusCode, 200);
+      expect(helloRes.headers.containsKey('access-control-allow-origin'), isFalse);
+      final helloJson = jsonDecode(helloRes.body) as Map<String, dynamic>;
+      expect(helloJson['version'], '1.1.5');
+      expect(helloJson['allowDirectPush'], isFalse);
+      expect(helloJson['deviceName'], isNotEmpty);
+
+      // 2. 携带 Origin 头的跨站恶意请求必须被 403 拦截
+      final corsAttackRes = await rawClient.post(
+        Uri.parse('http://127.0.0.1:$port/sync/push'),
+        headers: {'Origin': 'https://evil.example.com'},
+        body: '{}',
+      );
+      expect(corsAttackRes.statusCode, 403);
+
+      // 3. 默认模式下未带密钥推送必须返回 401
+      final unauthRes = await rawClient.post(
+        Uri.parse('http://127.0.0.1:$port/sync/push'),
+        body: jsonEncode({
+          'deviceId': 'attacker',
+          'deviceName': 'Attacker',
+          'timestamp': DateTime.now().toIso8601String(),
+        }),
+      );
+      expect(unauthRes.statusCode, 401);
+
+      // 4. 超过 10MB 负载必须直接返回 HTTP 413 拒绝
+      final hugeBody = List<int>.filled(10 * 1024 * 1024 + 128, 65);
+      final oversizedRes = await rawClient.post(
+        Uri.parse('http://127.0.0.1:$port/sync/push'),
+        headers: {
+          'x-auth-key': server.authKey,
+          'Content-Type': 'application/json',
+        },
+        body: hugeBody,
+      );
+      expect(oversizedRes.statusCode, 413);
+
+      // 5. 外部未信任设备首次推送确认回调机制测试
+      int confirmCount = 0;
+      bool nextDecision = false;
+      final confirmPort = await server.start(
+        address: InternetAddress.loopbackIPv4,
+        port: 0,
+        allowLanDirectPush: true,
+        onConfirmUntrustedPush: (info) async {
+          confirmCount++;
+          return nextDecision;
+        },
+      );
+
+      final pushPayload = jsonEncode({
+        'deviceId': 'peer-phone-9',
+        'deviceName': 'Pixel 9',
+        'timestamp': DateTime.now().toIso8601String(),
+      });
+
+      // 第一次用户拒绝 -> 403
+      nextDecision = false;
+      final denied = await rawClient.post(
+        Uri.parse('http://127.0.0.1:$confirmPort/sync/push'),
+        body: pushPayload,
+      );
+      expect(denied.statusCode, 403);
+      expect(confirmCount, 1);
+
+      // 第二次用户同意 -> 200 并加入信任白名单
+      nextDecision = true;
+      final approved = await rawClient.post(
+        Uri.parse('http://127.0.0.1:$confirmPort/sync/push'),
+        body: pushPayload,
+      );
+      expect(approved.statusCode, 200);
+      expect(confirmCount, 2);
+
+      // 第三次同设备无需再弹窗确认直接放行
+      final trustedFollowUp = await rawClient.post(
+        Uri.parse('http://127.0.0.1:$confirmPort/sync/push'),
+        body: pushPayload,
+      );
+      expect(trustedFollowUp.statusCode, 200);
+      expect(confirmCount, 2);
+
+      // 6. RFC1918 私网精确校验 (172.16.0.0 ~ 172.31.255.255)
+      expect(LanSyncService.isPrivateRfc1918Ipv4('10.0.0.1'), isTrue);
+      expect(LanSyncService.isPrivateRfc1918Ipv4('192.168.1.55'), isTrue);
+      expect(LanSyncService.isPrivateRfc1918Ipv4('172.16.0.1'), isTrue);
+      expect(LanSyncService.isPrivateRfc1918Ipv4('172.31.255.254'), isTrue);
+      expect(LanSyncService.isPrivateRfc1918Ipv4('172.15.255.255'), isFalse);
+      expect(LanSyncService.isPrivateRfc1918Ipv4('172.32.0.1'), isFalse);
     });
   });
 }
