@@ -54,8 +54,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 验证标题呈现
-      expect(find.text('每日推荐 · Daily Recommend'), findsOneWidget);
+      // 验证标题呈现已纯净中文化（不再含 Daily Recommend 后缀）
+      expect(find.text('每日推荐 · Daily Recommend'), findsNothing);
+      expect(find.text('每日推荐'), findsOneWidget);
+      expect(find.text('今日专属推荐'), findsOneWidget);
       expect(find.text('播放全部'), findsWidgets);
 
       // 点击播放全部

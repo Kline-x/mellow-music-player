@@ -202,8 +202,10 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 回到发现主页
-      expect(find.text('每日推荐 · Daily Recommend'), findsOneWidget);
+      // 回到发现主页（已纯净中文化，去除 Daily Recommend 后缀）
+      expect(find.text('每日推荐 · Daily Recommend'), findsNothing);
+      expect(find.text('每日推荐'), findsOneWidget);
+      expect(find.text('今日专属推荐'), findsOneWidget);
     });
   });
 }
