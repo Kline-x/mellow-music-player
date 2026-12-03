@@ -201,7 +201,7 @@ class _JsAudioContext {
 ///   -> ChannelSplitter + Mid-Side 立体声扩宽矩阵 + ChannelMerger + StereoPannerNode
 ///   -> DynamicsCompressorNode (防削顶软限幅保护)
 ///   -> Master GainNode -> AudioContext.destination
-class WebAudioDspBackend implements AudioPlayerBackend {
+class WebAudioDspBackend implements NativeMediaEventBackend {
   static bool get isSupported => true;
 
   static const List<double> _bandFrequencies = [
@@ -271,8 +271,13 @@ class WebAudioDspBackend implements AudioPlayerBackend {
   @override
   Stream<void> get onPlayerComplete => _completeController.stream;
 
+  @override
   Stream<String> get onPlaybackError => _errorController.stream;
+
+  @override
   Stream<String> get onMediaButton => _mediaButtonController.stream;
+
+  @override
   Stream<Duration> get onSeekTo => _seekToController.stream;
 
   _JsAudioElement? get _activeAudio =>
@@ -608,6 +613,7 @@ class WebAudioDspBackend implements AudioPlayerBackend {
     }
   }
 
+  @override
   Future<void> applyAudioEffects({
     required bool enabled,
     required List<double> bandGainsDb,
@@ -721,6 +727,7 @@ class WebAudioDspBackend implements AudioPlayerBackend {
     } catch (_) {}
   }
 
+  @override
   Future<void> updateNowPlayingMetadata({
     required String trackId,
     required String title,
@@ -775,8 +782,10 @@ class WebAudioDspBackend implements AudioPlayerBackend {
     } catch (_) {}
   }
 
+  @override
   Future<void> updateLyricLine(String lyric) async {}
 
+  @override
   Future<void> clearNowPlaying() async {
     try {
       final ms = _jsNavigator.getProperty('mediaSession'.toJS);
