@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
@@ -27,10 +28,20 @@ class MellowHttpOverrides extends HttpOverrides {
 void main() async {
   // ignore: avoid_print
   print('>>> [STEP 1] main started');
-  HttpOverrides.global = MellowHttpOverrides();
+  if (!kIsWeb) {
+    HttpOverrides.global = MellowHttpOverrides();
+  }
   WidgetsFlutterBinding.ensureInitialized();
   // ignore: avoid_print
   print('>>> [STEP 2] WidgetsFlutterBinding ensured');
+
+  // 非 Web 移动端启用 edgeToEdge 沉浸式系统栏适配
+  if (!kIsWeb &&
+      (defaultTargetPlatform == TargetPlatform.android ||
+          defaultTargetPlatform == TargetPlatform.iOS)) {
+    await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+  }
+
   await StorageService.instance.init();
   // ignore: avoid_print
   print('>>> [STEP 3] StorageService initialized, immediate runApp');
@@ -40,7 +51,9 @@ void main() async {
       providers: [
         ChangeNotifierProvider(create: (_) => ThemeProvider()),
         ChangeNotifierProvider(create: (_) => AudioPlayerService()),
-        ChangeNotifierProvider(create: (_) => EqualizerManager()),
+        ChangeNotifierProvider<EqualizerManager>.value(
+          value: EqualizerManager.instance,
+        ),
       ],
       child: const MellowMusicApp(),
     ),
@@ -48,9 +61,11 @@ void main() async {
   // ignore: avoid_print
   print('>>> [STEP 4] runApp called successfully');
 
-  // 首帧渲染就绪回调：通知原生窗口淡入展现，杜绝冷启动黑屏/闪烁
+  // 首帧渲染就绪回调：通知原生窗口淡入展现，杜绝冷启动黑屏/闪烁（严格加 !kIsWeb 守卫）
   WidgetsBinding.instance.addPostFrameCallback((_) {
-    if (Platform.isMacOS || Platform.isWindows) {
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows)) {
       const MethodChannel('com.kline.mellow_music/window')
           .invokeMethod('firstFrameReady')
           .catchError((_) => null);
@@ -67,13 +82,18 @@ void main() async {
       debugPrint('[Init] LxSourceEngine 初始化异常: $e');
     }
 
-    try {
-      await DesktopFloatingLyricService.instance.init();
-      await DesktopTrayService.instance.init();
-      // ignore: avoid_print
-      print('>>> [STEP 6] Desktop services initialized in background');
-    } catch (e) {
-      debugPrint('[Init] 桌面辅助服务初始化异常: $e');
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.macOS ||
+            defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux)) {
+      try {
+        await DesktopFloatingLyricService.instance.init();
+        await DesktopTrayService.instance.init();
+        // ignore: avoid_print
+        print('>>> [STEP 6] Desktop services initialized in background');
+      } catch (e) {
+        debugPrint('[Init] 桌面辅助服务初始化异常: $e');
+      }
     }
   });
 }

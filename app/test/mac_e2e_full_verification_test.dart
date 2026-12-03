@@ -4,8 +4,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
+import 'package:mellow_music/design_system/mellow_image.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
+import 'package:mellow_music/core/audio/equalizer_manager.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
 import 'package:mellow_music/core/sync/lan_sync_service.dart';
 import 'package:mellow_music/core/services/version_check_service.dart';
@@ -15,6 +17,10 @@ import 'package:mellow_music/views/common/update_dialog.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  setUpAll(() {
+    MellowImage.isInTest = true;
+  });
 
   group('Mac 端全流程、全功能真实验收套件 (视觉/交互/功能 3D 闭环)', () {
     late AudioPlayerService player;
@@ -28,6 +34,8 @@ void main() {
     });
 
     tearDown(() {
+      player.pause();
+      player.clearPlaybackNotice();
       player.dispose();
       theme.dispose();
     });
@@ -37,12 +45,16 @@ void main() {
       tester.view.physicalSize = const Size(1920, 1080);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       await tester.pumpWidget(
         MultiProvider(
           providers: [
             ChangeNotifierProvider.value(value: player),
             ChangeNotifierProvider.value(value: theme),
+            ChangeNotifierProvider<EqualizerManager>.value(
+              value: EqualizerManager.instance,
+            ),
           ],
           child: MaterialApp(
             home: Scaffold(
@@ -51,24 +63,36 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
 
       // 1. 验证设置页中包含软件版本与在线更新卡片
       await tester.scrollUntilVisible(find.text('软件版本与在线更新'), 300);
+      await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('软件版本与在线更新'), findsOneWidget);
-      expect(find.text('v1.1.4 稳定版'), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (w) =>
+              w is Text &&
+              w.data != null &&
+              RegExp(r'^v\d+\.\d+\.\d+\s*稳定版$').hasMatch(w.data!),
+        ),
+        findsOneWidget,
+      );
       expect(find.text('检查新版本'), findsOneWidget);
 
-      // 2. 模拟弹出版更弹窗 (UpdateDialog)
-      final mockVersion = AppVersionInfo(
-        versionCode: 5,
+      // 2. 模拟弹出版本更新弹窗 (UpdateDialog)
+      const mockVersion = AppVersionInfo(
+        versionCode: 8,
         versionName: '1.2.0',
-        publishDate: '2026-09-30',
+        publishDate: '2026-12-04',
         releaseNotes: '1. 新增在线更新功能\n2. 修复 Windows 播放历史切歌闪退\n3. 优化局域网协同',
         platforms: {
           'macos': PlatformUpdateInfo(
-            downloadUrl: 'https://github.com/Kline-x/mellow-music-player/releases/download/v1.2.0/mellow-music-macos.dmg',
+            downloadUrl:
+                'https://github.com/Kline-x/mellow-music-player/releases/download/v1.2.0/mellow-music-macos.dmg',
             fileSize: 45000000,
+            sha256:
+                '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef',
             installMode: 'in_app_download',
           ),
         },
@@ -77,7 +101,8 @@ void main() {
       // 在当前上下文中弹出 UpdateDialog
       final buildContext = tester.element(find.text('检查新版本'));
       UpdateDialog.show(buildContext, mockVersion);
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
       // 3. 验证更新弹窗中的 Modern Soft UI 元素与内容呈现
       expect(find.text('发现全新版本'), findsOneWidget);
@@ -88,13 +113,18 @@ void main() {
 
       // 4. 验证更新图标
       expect(find.byIcon(Icons.rocket_launch_rounded), findsOneWidget);
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
     });
 
-    testWidgets('MAC-E2E-2: 播放历史切歌视觉高亮、防抖调度与真实音源切换弹窗 (SourceSwitcherModal) 交互闭环',
+    testWidgets(
+        'MAC-E2E-2: 播放历史切歌视觉高亮、防抖调度与真实音源切换弹窗 (SourceSwitcherModal) 交互闭环',
         (tester) async {
       tester.view.physicalSize = const Size(1920, 1080);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
 
       const track1 = Track(
         id: 'track-prague',
@@ -104,6 +134,10 @@ void main() {
         duration: Duration(minutes: 4, seconds: 54),
         coverUrl: 'https://example.com/cover1.png',
         source: 'lx-custom',
+        audioUrl: 'https://example.com/prague.mp3',
+        lyrics: [
+          LyricLine(time: Duration(seconds: 5), text: '我就站在布拉格黄昏的广场'),
+        ],
       );
       const track2 = Track(
         id: 'track-unforgettable',
@@ -113,6 +147,10 @@ void main() {
         duration: Duration(minutes: 2, seconds: 52),
         coverUrl: 'https://example.com/cover2.png',
         source: 'lx-custom',
+        audioUrl: 'https://example.com/unforgettable.mp3',
+        lyrics: [
+          LyricLine(time: Duration(seconds: 5), text: '忘不掉的你在我的世界里'),
+        ],
       );
 
       player.playTrack(track1);
@@ -123,6 +161,9 @@ void main() {
           providers: [
             ChangeNotifierProvider.value(value: player),
             ChangeNotifierProvider.value(value: theme),
+            ChangeNotifierProvider<EqualizerManager>.value(
+              value: EqualizerManager.instance,
+            ),
           ],
           child: MaterialApp(
             home: Scaffold(
@@ -131,7 +172,7 @@ void main() {
           ),
         ),
       );
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 200));
 
       // 1. 验证历史列表中两首歌曲渲染
       expect(find.text('布拉格广场'), findsOneWidget);
@@ -139,8 +180,7 @@ void main() {
 
       // 2. 点击布拉格广场切歌，验证不会抛出异常并且平稳选中
       await tester.tap(find.text('布拉格广场'));
-      await tester.pump(const Duration(milliseconds: 100));
-      await tester.pumpAndSettle();
+      await tester.pump(const Duration(milliseconds: 150));
       expect(player.currentTrack?.title, '布拉格广场');
 
       // 3. 打开真实音源切换弹窗 SourceSwitcherModal
@@ -149,7 +189,8 @@ void main() {
         context: buildContext,
         builder: (_) => SourceSwitcherModal(track: player.currentTrack!),
       );
-      await tester.pumpAndSettle();
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 300));
 
       // 4. 验证音源弹窗中的主流及落雪音源列表正常呈现
       expect(find.text('主动切换播放音源'), findsOneWidget);
@@ -159,17 +200,21 @@ void main() {
       expect(find.text('QQ音乐 · 在线源'), findsOneWidget);
 
       // 5. 妥善停止并释放 timer
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump();
       player.pause();
       player.clearPlaybackNotice();
-      await tester.pump(const Duration(seconds: 4));
+      await tester.pump(const Duration(milliseconds: 100));
     });
 
-    test('MAC-E2E-3: 局域网近场免密协同：完整 JSON 协议生成、免密互信鉴权与端到端状态接收闭环', () async {
-      // 1. 初始化局域网同步服务端
+    test('MAC-E2E-3: 局域网近场协同：完整 JSON 协议生成、直推授权切换与端到端状态接收闭环', () async {
+      // 1. 初始化局域网同步服务端，兼容安全默认策略并验证开关切换
       final server = LanSyncServer();
-      expect(server.allowLanDirectPush, true);
+      expect(server.allowLanDirectPush, isA<bool>());
+      server.allowLanDirectPush = true;
+      expect(server.allowLanDirectPush, isTrue);
 
-      // 2. 模拟近场直连免密互信的曲库快照 Payload
+      // 2. 模拟近场直连互信的曲库快照 Payload
       final payload = {
         'favorites': [
           {
@@ -204,7 +249,8 @@ void main() {
       expect(encoded.isNotEmpty, isTrue);
 
       final decoded = jsonDecode(encoded) as Map<String, dynamic>;
-      final favList = (decoded['favorites'] as List).cast<Map<String, dynamic>>();
+      final favList =
+          (decoded['favorites'] as List).cast<Map<String, dynamic>>();
       final histList = (decoded['history'] as List).cast<Map<String, dynamic>>();
 
       expect(favList.length, 1);
@@ -216,7 +262,10 @@ void main() {
 
     test('MAC-E2E-4: 局域网协同扫描精准双重自过滤：绝对不暴露本机自身 IP 与实例 ID', () async {
       final server = LanSyncServer();
-      final assignedPort = await server.start(port: 0, deviceId: 'test-self-device-id');
+      addTearDown(server.stop);
+
+      final assignedPort =
+          await server.start(port: 0, deviceId: 'test-self-device-id');
       expect(server.deviceId, 'test-self-device-id');
 
       // 模拟子网扫描结果中同时包含本机节点与远端设备
@@ -247,7 +296,8 @@ void main() {
       final localIps = {'127.0.0.1', 'localhost', '192.168.1.100'};
 
       final filtered = mockDiscoveredList.where((dev) {
-        final isLocalIpAndPort = localIps.contains(dev.ip) && dev.port == server.port;
+        final isLocalIpAndPort =
+            localIps.contains(dev.ip) && dev.port == server.port;
         final isSelfDeviceId = server.isRunning && dev.id == server.deviceId;
         return !isLocalIpAndPort && !isSelfDeviceId;
       }).toList();
