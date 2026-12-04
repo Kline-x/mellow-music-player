@@ -12,13 +12,15 @@ import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
 import '../widgets/mobile_track_tile.dart';
+import 'mobile_artist_detail_page.dart';
 import 'mobile_nav_args.dart';
+import 'mobile_playlist_detail_page.dart';
 
-/// 移动端独立全屏搜索页面
+/// 移动端独立全屏搜索页面（对标桌面端：单曲/歌手/歌单三分类 + 单曲触底分页 + 真实音乐热搜）
 ///
 /// - 0 结果时严格展示清晰空态缺省页与重试提示，绝不闪回覆盖推荐热搜；
 /// - 搜索输入框避让顶部居中悬浮灵动岛，确保窄屏与软键盘弹出 0 溢出；
-/// - 搜索结果列表采用 ListView.builder 虚拟化并补齐 `...` 操作菜单与 `30s 试听` 徽标。
+/// - 支持「单曲 / 歌手 / 歌单」三分类切换与单曲列表触底 `loadMore` 分页加载。
 class MobileSearchPage extends StatefulWidget {
   final VoidCallback onBack;
   const MobileSearchPage({super.key, required this.onBack});
@@ -30,10 +32,21 @@ class MobileSearchPage extends StatefulWidget {
 class _MobileSearchPageState extends State<MobileSearchPage> {
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _focusNode = FocusNode();
+  final ScrollController _scrollController = ScrollController();
+
   String _currentQuery = '';
+  String _activeCategory = 'songs'; // 'songs' | 'artists' | 'playlists'
   bool _isLoading = false;
   bool _hasSearched = false;
   List<Track> _searchResults = [];
+  List<ArtistProfile> _artistResults = [];
+  List<ImportedPlaylist> _playlistResults = [];
+  bool _isLoadingArtists = false;
+  bool _isLoadingPlaylists = false;
+  int _songPage = 1;
+  bool _isLoadingMoreSongs = false;
+  bool _hasMoreSongs = true;
+
   List<String> _history = [];
   int _searchToken = 0;
 
@@ -45,31 +58,45 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
 
   static const List<String> _hotSearches = [
     '周杰伦',
-    '结婚',
-    '国庆',
-    '新年',
-    '告五人',
-    '布拉格广场',
     '陈奕迅',
     '林俊杰',
+    '邓紫棋',
+    '告五人',
+    '布拉格广场',
     '晴天',
     '海阔天空',
-    '邓紫棋',
+    '稻香',
+    '七里香',
+    '夜的第七章',
     '粤语经典',
   ];
 
   @override
   void initState() {
     super.initState();
+    _scrollController.addListener(_onScroll);
     _loadHistory();
   }
 
   @override
   void dispose() {
     _debounceTimer?.cancel();
+    _scrollController.removeListener(_onScroll);
+    _scrollController.dispose();
     _searchController.dispose();
     _focusNode.dispose();
     super.dispose();
+  }
+
+  void _onScroll() {
+    if (!_scrollController.hasClients) return;
+    if (_activeCategory != 'songs') return;
+    if (_isLoading || _isLoadingMoreSongs || !_hasMoreSongs) return;
+    if (_searchResults.isEmpty || _currentQuery.isEmpty) return;
+    if (_scrollController.position.pixels >=
+        _scrollController.position.maxScrollExtent - 240) {
+      _loadMoreSongs();
+    }
   }
 
   void _loadHistory() {
@@ -93,7 +120,12 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
       _isLoading = true;
       _hasSearched = true;
       _currentQuery = clean;
+      _songPage = 1;
+      _hasMoreSongs = true;
+      _isLoadingMoreSongs = false;
       _searchResults = [];
+      _artistResults = [];
+      _playlistResults = [];
     });
 
     try {
@@ -103,22 +135,129 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
     } catch (_) {}
 
     try {
-      final results = await OnlineMusicService.searchOnlineTracks(
+      final tracksFuture = OnlineMusicService.searchOnlineTracks(
         clean,
+        page: 1,
         limit: 30,
       );
+      final artistsFuture = OnlineMusicService.searchOnlineArtists(
+        clean,
+        limit: 20,
+      );
+      final playlistsFuture = OnlineMusicService.searchOnlinePlaylists(
+        clean,
+        limit: 20,
+      );
+
+      final res =
+          await Future.wait([tracksFuture, artistsFuture, playlistsFuture]);
       if (mounted && token == _searchToken) {
+        final tracks = res[0] as List<Track>;
         setState(() {
           _isLoading = false;
-          _searchResults = results;
+          _searchResults = tracks;
+          _artistResults = res[1] as List<ArtistProfile>;
+          _playlistResults = res[2] as List<ImportedPlaylist>;
+          _hasMoreSongs = tracks.length >= 20;
         });
       }
     } catch (_) {
       if (mounted && token == _searchToken) {
         setState(() {
           _isLoading = false;
+          _hasMoreSongs = false;
           _searchResults = [];
+          _artistResults = [];
+          _playlistResults = [];
         });
+      }
+    }
+  }
+
+  Future<void> _loadMoreSongs() async {
+    if (_isLoadingMoreSongs || !_hasMoreSongs || _currentQuery.isEmpty) return;
+    final token = _searchToken;
+    setState(() => _isLoadingMoreSongs = true);
+
+    try {
+      final nextPage = _songPage + 1;
+      final more = await OnlineMusicService.searchOnlineTracks(
+        _currentQuery,
+        page: nextPage,
+        limit: 30,
+      );
+      if (!mounted || token != _searchToken) return;
+      setState(() {
+        _isLoadingMoreSongs = false;
+        _songPage = nextPage;
+        if (more.isEmpty) {
+          _hasMoreSongs = false;
+        } else {
+          final beforeLen = _searchResults.length;
+          _searchResults = OnlineMusicService.dedupeByTitleArtist(
+              [..._searchResults, ...more]);
+          if (_searchResults.length == beforeLen || more.length < 10) {
+            _hasMoreSongs = false;
+          }
+        }
+      });
+    } catch (_) {
+      if (mounted && token == _searchToken) {
+        setState(() => _isLoadingMoreSongs = false);
+      }
+    }
+  }
+
+  Future<void> _fetchArtistsOnly(String query) async {
+    final token = _searchToken;
+    setState(() => _isLoadingArtists = true);
+    try {
+      final res =
+          await OnlineMusicService.searchOnlineArtists(query, limit: 20);
+      if (mounted && token == _searchToken) {
+        setState(() {
+          _artistResults = res;
+          _isLoadingArtists = false;
+        });
+      }
+    } catch (_) {
+      if (mounted && token == _searchToken) {
+        setState(() => _isLoadingArtists = false);
+      }
+    }
+  }
+
+  Future<void> _fetchPlaylistsOnly(String query) async {
+    final token = _searchToken;
+    setState(() => _isLoadingPlaylists = true);
+    try {
+      final res =
+          await OnlineMusicService.searchOnlinePlaylists(query, limit: 20);
+      if (mounted && token == _searchToken) {
+        setState(() {
+          _playlistResults = res;
+          _isLoadingPlaylists = false;
+        });
+      }
+    } catch (_) {
+      if (mounted && token == _searchToken) {
+        setState(() => _isLoadingPlaylists = false);
+      }
+    }
+  }
+
+  void _switchCategory(String category) {
+    if (_activeCategory == category) return;
+    setState(() => _activeCategory = category);
+    if (_currentQuery.isNotEmpty) {
+      if (category == 'artists' &&
+          _artistResults.isEmpty &&
+          !_isLoadingArtists) {
+        _fetchArtistsOnly(_currentQuery);
+      } else if (category == 'playlists' &&
+          _playlistResults.isEmpty &&
+          !_isLoadingPlaylists) {
+        _fetchPlaylistsOnly(_currentQuery);
       }
     }
   }
@@ -130,7 +269,12 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
     setState(() {
       _currentQuery = '';
       _hasSearched = false;
+      _songPage = 1;
+      _hasMoreSongs = true;
+      _isLoadingMoreSongs = false;
       _searchResults.clear();
+      _artistResults.clear();
+      _playlistResults.clear();
       _suggestedTracks.clear();
       _showSuggestions = false;
       _isLoadingSuggestions = false;
@@ -149,6 +293,8 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
         _hasSearched = false;
         _currentQuery = '';
         _searchResults.clear();
+        _artistResults.clear();
+        _playlistResults.clear();
       });
       return;
     }
@@ -198,6 +344,47 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
     });
   }
 
+  void _openArtist(BuildContext context, ArtistProfile artist) {
+    final navScope = MobileShellNavScope.maybeOf(context);
+    if (navScope != null) {
+      navScope.openArtist(
+        artistId: artist.id,
+        artistName: artist.name,
+        avatarUrl: artist.avatarUrl,
+        bio: artist.bio,
+      );
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => MobileArtistDetailPage(
+          artistName: artist.name,
+          artistId: artist.id,
+          avatarUrl: artist.avatarUrl,
+          bio: artist.bio,
+          onBack: () => Navigator.of(context).pop(),
+        ),
+      ),
+    );
+  }
+
+  void _openPlaylist(BuildContext context, ImportedPlaylist playlist) {
+    final args = MobilePlaylistDetailArgs.onlinePlaylist(playlist);
+    final navScope = MobileShellNavScope.maybeOf(context);
+    if (navScope != null) {
+      navScope.openPlaylistDetail(args);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => MobileToplistDetailPage(
+          detailArgs: args,
+          onBack: () => Navigator.of(context).pop(),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
@@ -205,6 +392,9 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
     final hasFloatingIsland =
         MobileShellNavScope.maybeOf(context)?.hasFloatingDynamicIsland ?? false;
     final bottomPad = mobileScrollBottomPadding(context);
+    final hasAnyResults = _searchResults.isNotEmpty ||
+        _artistResults.isNotEmpty ||
+        _playlistResults.isNotEmpty;
 
     return Scaffold(
       backgroundColor: theme.canvasColor,
@@ -252,7 +442,7 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
                             style: TextStyle(
                                 fontSize: 13.5, color: theme.textPrimary),
                             decoration: InputDecoration(
-                              hintText: '搜索歌曲、歌手、专辑 (如布拉格广场)...',
+                              hintText: '搜索歌曲、歌手、专辑...',
                               hintStyle: TextStyle(
                                   fontSize: 12.5, color: theme.textMuted),
                               border: InputBorder.none,
@@ -292,6 +482,13 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
             ),
           ),
 
+          // 三分类切换栏（已提交搜索且非 0 结果态时展示）
+          if (_hasSearched && _currentQuery.isNotEmpty && !_isLoading && hasAnyResults)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+              child: _buildCategoryBar(theme),
+            ),
+
           Expanded(
             child: _isLoading
                 ? Center(
@@ -316,8 +513,8 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
                         (_suggestedTracks.isNotEmpty || _isLoadingSuggestions)
                     ? _buildMobileSuggestions(theme, player, bottomPad)
                     : (_hasSearched && _currentQuery.isNotEmpty)
-                        ? (_searchResults.isNotEmpty
-                            ? _buildSearchResultsList(theme, player, bottomPad)
+                        ? (hasAnyResults
+                            ? _buildCategorizedResults(theme, player, bottomPad)
                             : _buildZeroResultEmptyState(theme, bottomPad))
                         : _buildDiscoverKeywords(theme, bottomPad),
           ),
@@ -326,9 +523,93 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
     );
   }
 
+  Widget _buildCategoryBar(ThemeProvider theme) {
+    final isDark = theme.isDarkMode;
+    final items = [
+      (id: 'songs', label: '单曲', icon: Icons.music_note_rounded),
+      (id: 'artists', label: '歌手', icon: Icons.person_rounded),
+      (id: 'playlists', label: '歌单', icon: Icons.queue_music_rounded),
+    ];
+
+    return Container(
+      padding: const EdgeInsets.all(4),
+      decoration: BoxDecoration(
+        color: isDark
+            ? Colors.white.withValues(alpha: 0.05)
+            : MellowColors.recessedLight,
+        borderRadius: MellowRadii.borderPill,
+        border: Border.all(
+          color: theme.borderColor.withValues(alpha: 0.65),
+          width: 0.8,
+        ),
+      ),
+      child: Row(
+        children: items.map((item) {
+          final isSel = _activeCategory == item.id;
+          return Expanded(
+            child: GestureDetector(
+              key: Key('mobile_search_tab_${item.id}'),
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _switchCategory(item.id),
+              child: AnimatedContainer(
+                duration: MellowDurations.fast,
+                padding: const EdgeInsets.symmetric(vertical: 7),
+                decoration: BoxDecoration(
+                  color: isSel ? theme.accentColor : Colors.transparent,
+                  borderRadius: MellowRadii.borderPill,
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Icon(
+                      item.icon,
+                      size: 14,
+                      color: isSel ? Colors.white : theme.textSecondary,
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      item.label,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: isSel ? FontWeight.bold : FontWeight.w500,
+                        color: isSel ? Colors.white : theme.textSecondary,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }).toList(),
+      ),
+    );
+  }
+
+  Widget _buildCategorizedResults(
+      ThemeProvider theme, AudioPlayerService player, double bottomPad) {
+    switch (_activeCategory) {
+      case 'artists':
+        return _buildArtistsResultsList(theme, bottomPad);
+      case 'playlists':
+        return _buildPlaylistsResultsList(theme, bottomPad);
+      case 'songs':
+      default:
+        return _buildSearchResultsList(theme, player, bottomPad);
+    }
+  }
+
   Widget _buildSearchResultsList(
       ThemeProvider theme, AudioPlayerService player, double bottomPad) {
+    if (_searchResults.isEmpty) {
+      return Center(
+        child: Text(
+          '暂无匹配单曲，可切换「歌手」或「歌单」查看',
+          style: TextStyle(fontSize: 13, color: theme.textMuted),
+        ),
+      );
+    }
     return CustomScrollView(
+      controller: _scrollController,
       physics: const BouncingScrollPhysics(),
       slivers: [
         SliverPadding(
@@ -338,7 +619,7 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
                 Text(
-                  '共找到 ${_searchResults.length} 首单曲',
+                  '已检索 ${_searchResults.length} 首单曲',
                   style: TextStyle(fontSize: 12, color: theme.textMuted),
                 ),
                 GestureDetector(
@@ -373,7 +654,7 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
           ),
         ),
         SliverPadding(
-          padding: EdgeInsets.fromLTRB(16, 0, 16, bottomPad),
+          padding: const EdgeInsets.symmetric(horizontal: 16),
           sliver: SliverList.builder(
             itemCount: _searchResults.length,
             itemBuilder: (context, idx) {
@@ -385,7 +666,212 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
             },
           ),
         ),
+        SliverPadding(
+          padding: EdgeInsets.fromLTRB(16, 10, 16, bottomPad),
+          sliver: SliverToBoxAdapter(
+            child: _isLoadingMoreSongs
+                ? Center(
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        SizedBox(
+                          width: 14,
+                          height: 14,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: theme.accentColor,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Text(
+                          '正在加载更多单曲...',
+                          style:
+                              TextStyle(fontSize: 11.5, color: theme.textMuted),
+                        ),
+                      ],
+                    ),
+                  )
+                : (!_hasMoreSongs
+                    ? Center(
+                        child: Text(
+                          '已呈现全部 ${_searchResults.length} 首单曲',
+                          style:
+                              TextStyle(fontSize: 11.5, color: theme.textMuted),
+                        ),
+                      )
+                    : Center(
+                        child: SoftButton(
+                          label: '加载更多单曲',
+                          icon: Icons.expand_more_rounded,
+                          isPill: true,
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 12, vertical: 6),
+                          onTap: _loadMoreSongs,
+                        ),
+                      )),
+          ),
+        ),
       ],
+    );
+  }
+
+  Widget _buildArtistsResultsList(ThemeProvider theme, double bottomPad) {
+    if (_isLoadingArtists) {
+      return Center(
+        child: CircularProgressIndicator(
+          strokeWidth: 2.5,
+          valueColor: AlwaysStoppedAnimation<Color>(theme.accentColor),
+        ),
+      );
+    }
+    if (_artistResults.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.person_off_rounded, size: 42, color: theme.textMuted),
+            const SizedBox(height: 10),
+            Text(
+              '未找到与「$_currentQuery」相关的歌手',
+              style: TextStyle(fontSize: 13, color: theme.textMuted),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return ListView.builder(
+      physics: const BouncingScrollPhysics(),
+      padding: EdgeInsets.fromLTRB(16, 4, 16, bottomPad),
+      itemCount: _artistResults.length,
+      itemBuilder: (context, idx) {
+        final artist = _artistResults[idx];
+        return Padding(
+          padding: const EdgeInsets.only(bottom: 10),
+          child: SoftCard(
+            padding: const EdgeInsets.all(12),
+            borderRadius: MellowRadii.borderR16,
+            onTap: () => _openArtist(context, artist),
+            child: Row(
+              children: [
+                MellowAvatar(radius: 26, url: artist.avatarUrl),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        artist.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 14.5,
+                          fontWeight: FontWeight.bold,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                      const SizedBox(height: 3),
+                      Text(
+                        '${artist.musicSize} 首单曲 · ${artist.albumSize} 张专辑',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          color: theme.textMuted,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                Icon(Icons.chevron_right_rounded,
+                    color: theme.textMuted, size: 20),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildPlaylistsResultsList(ThemeProvider theme, double bottomPad) {
+    if (_isLoadingPlaylists) {
+      return Center(
+        child: CircularProgressIndicator(
+          strokeWidth: 2.5,
+          valueColor: AlwaysStoppedAnimation<Color>(theme.accentColor),
+        ),
+      );
+    }
+    if (_playlistResults.isEmpty) {
+      return Center(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.queue_music_rounded, size: 42, color: theme.textMuted),
+            const SizedBox(height: 10),
+            Text(
+              '未找到与「$_currentQuery」相关的歌单',
+              style: TextStyle(fontSize: 13, color: theme.textMuted),
+            ),
+          ],
+        ),
+      );
+    }
+
+    return GridView.builder(
+      physics: const BouncingScrollPhysics(),
+      padding: EdgeInsets.fromLTRB(16, 4, 16, bottomPad),
+      gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+        crossAxisCount: 2,
+        crossAxisSpacing: 12,
+        mainAxisSpacing: 12,
+        childAspectRatio: 0.80,
+      ),
+      itemCount: _playlistResults.length,
+      itemBuilder: (context, idx) {
+        final pl = _playlistResults[idx];
+        return SoftCard(
+          padding: const EdgeInsets.all(10),
+          borderRadius: MellowRadii.borderR16,
+          onTap: () => _openPlaylist(context, pl),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: ClipRRect(
+                  borderRadius: MellowRadii.borderR12,
+                  child: MellowImage(
+                    url: pl.coverUrl,
+                    width: double.infinity,
+                    height: double.infinity,
+                    fit: BoxFit.cover,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                pl.title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  fontWeight: FontWeight.bold,
+                  color: theme.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                pl.trackCount > 0
+                    ? '${pl.trackCount} 首 · ${pl.description}'
+                    : (pl.description.isNotEmpty ? pl.description : '公开精选歌单'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 11, color: theme.textMuted),
+              ),
+            ],
+          ),
+        );
+      },
     );
   }
 

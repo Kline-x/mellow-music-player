@@ -42,8 +42,9 @@ class _SoftCardState extends State<SoftCard> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final isDark = theme.isDarkMode;
+    final (isDark, _) = context.select<ThemeProvider, (bool, Color)>(
+      (t) => (t.isDarkMode, t.accentColor),
+    );
     final r = widget.borderRadius ?? MellowRadii.borderR24;
 
     // 阴影计算
@@ -66,12 +67,12 @@ class _SoftCardState extends State<SoftCard> {
       bgColor = MellowColors.card(isDark);
     }
 
-    // 默认高光微描边
+    // 温润白瓷物理边界与深石墨微高光描边
     final border = widget.border ??
         Border.all(
           color: isDark
               ? Colors.white.withValues(alpha: 0.06)
-              : Colors.white.withValues(alpha: 0.85),
+              : MellowColors.borderLight.withValues(alpha: 0.85),
           width: 1.0,
         );
 

@@ -5,6 +5,7 @@ import '../../../core/audio/track_model.dart';
 import '../../../core/sources/online_music_service.dart';
 import '../../../core/storage/storage_service.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
@@ -89,15 +90,11 @@ class _MobileArtistDetailPageState extends State<MobileArtistDetailPage> {
     }
     if (!mounted) return;
     setState(() => _isFollowing = nextState);
-    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text(
-          nextState ? '已关注歌手「${widget.artistName}」' : '已取消关注「${widget.artistName}」',
-        ),
-        duration: const Duration(milliseconds: 1400),
-        behavior: SnackBarBehavior.floating,
-      ),
+    showMellowToast(
+      context,
+      nextState ? '已关注歌手「${widget.artistName}」' : '已取消关注「${widget.artistName}」',
+      duration: const Duration(milliseconds: 1400),
+      icon: nextState ? Icons.favorite_rounded : Icons.favorite_border_rounded,
     );
   }
 
@@ -347,13 +344,11 @@ class _MobileArtistDetailPageState extends State<MobileArtistDetailPage> {
                                       player.playPlaylist(presetArtist.tracks,
                                           startIndex: 0);
                                     } else {
-                                      ScaffoldMessenger.maybeOf(context)
-                                          ?.showSnackBar(
-                                        const SnackBar(
-                                          content: Text('正在拉取歌手代表作，请稍候...'),
-                                          duration: Duration(seconds: 1),
-                                          behavior: SnackBarBehavior.floating,
-                                        ),
+                                      showMellowToast(
+                                        context,
+                                        '正在拉取歌手代表作，请稍候...',
+                                        duration: const Duration(seconds: 1),
+                                        icon: Icons.hourglass_top_rounded,
                                       );
                                     }
                                   },

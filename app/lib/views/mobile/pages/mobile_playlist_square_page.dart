@@ -4,6 +4,7 @@ import '../../../core/audio/audio_player_service.dart';
 import '../../../core/audio/track_model.dart';
 import '../../../core/sources/online_music_service.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
@@ -178,43 +179,6 @@ class _MobilePlaylistSquarePageState extends State<MobilePlaylistSquarePage> {
           ),
         ),
         centerTitle: !hasFloatingIsland,
-        actions: [
-          if (widget.onOpenScenarios != null)
-            Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: GestureDetector(
-                onTap: widget.onOpenScenarios,
-                child: Container(
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                  decoration: BoxDecoration(
-                    color: const Color(0xFF6366F1).withValues(alpha: 0.15),
-                    borderRadius: BorderRadius.circular(14),
-                    border: Border.all(
-                      color: const Color(0xFF6366F1).withValues(alpha: 0.4),
-                      width: 0.8,
-                    ),
-                  ),
-                  child: const Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.auto_awesome_motion_rounded,
-                          size: 13, color: Color(0xFF6366F1)),
-                      SizedBox(width: 4),
-                      Text(
-                        '场景歌单',
-                        style: TextStyle(
-                          fontSize: 11.5,
-                          fontWeight: FontWeight.bold,
-                          color: Color(0xFF6366F1),
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-        ],
       ),
       body: _isLoading && _playlists.isEmpty
           ? const Center(child: CircularProgressIndicator(strokeWidth: 2))
@@ -397,15 +361,12 @@ class _MobilePlaylistSquarePageState extends State<MobilePlaylistSquarePage> {
                                     child: GestureDetector(
                                       behavior: HitTestBehavior.opaque,
                                       onTap: () async {
-                                        ScaffoldMessenger.maybeOf(context)
-                                            ?.showSnackBar(
-                                          SnackBar(
-                                            content:
-                                                Text('正在播放歌单「${pl.title}」...'),
-                                            duration: const Duration(
-                                                milliseconds: 1200),
-                                            behavior: SnackBarBehavior.floating,
-                                          ),
+                                        showMellowToast(
+                                          context,
+                                          '正在播放歌单「${pl.title}」...',
+                                          duration: const Duration(
+                                              milliseconds: 1200),
+                                          icon: Icons.play_circle_outline_rounded,
                                         );
                                         if (pl.tracks.isNotEmpty) {
                                           player.playPlaylist(pl.tracks,

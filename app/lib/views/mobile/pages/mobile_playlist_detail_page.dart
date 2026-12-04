@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/audio/audio_player_service.dart';
@@ -7,10 +8,13 @@ import '../../../core/sources/daily_recommend_service.dart';
 import '../../../core/sources/online_music_service.dart';
 import '../../../core/sources/scenario_playlist_service.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
+import '../../common/modals.dart';
+import '../widgets/mobile_confirm_dialog.dart';
 import '../widgets/mobile_track_tile.dart';
 import 'mobile_nav_args.dart';
 
@@ -381,77 +385,21 @@ class _MobileToplistDetailPageState extends State<MobileToplistDetailPage> {
 
   Future<void> _showRenameDialog(
       BuildContext context, AudioPlayerService player, ImportedPlaylist pl) async {
-    final titleCtrl = TextEditingController(text: pl.title);
-    final descCtrl = TextEditingController(text: pl.description);
-    try {
-      await showDialog<void>(
-        context: context,
-        builder: (dlgCtx) => AlertDialog(
-          title: const Text('编辑歌单信息'),
-          content: SingleChildScrollView(
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                TextField(
-                  controller: titleCtrl,
-                  decoration: const InputDecoration(labelText: '歌单名称'),
-                  autofocus: true,
-                ),
-                const SizedBox(height: 10),
-                TextField(
-                  controller: descCtrl,
-                  decoration: const InputDecoration(labelText: '歌单简介'),
-                  maxLines: 2,
-                ),
-              ],
-            ),
-          ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.of(dlgCtx).pop(),
-              child: const Text('取消'),
-            ),
-            TextButton(
-              onPressed: () {
-                player.renamePlaylist(
-                  pl.id,
-                  titleCtrl.text,
-                  descCtrl.text.trim(),
-                );
-                Navigator.of(dlgCtx).pop();
-              },
-              child: const Text('保存'),
-            ),
-          ],
-        ),
-      );
-    } finally {
-      titleCtrl.dispose();
-      descCtrl.dispose();
-    }
+    await showDialog<bool>(
+      context: context,
+      builder: (_) => RenamePlaylistModal(playlist: pl),
+    );
   }
 
   Future<void> _confirmClearUserPlaylist(
       BuildContext context, AudioPlayerService player, ImportedPlaylist pl) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('清空歌单曲目'),
-        content: Text('确定要清空歌单「${pl.title}」中的所有 ${pl.tracks.length} 首歌曲吗？'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(true),
-            child: const Text(
-              '确定清空',
-              style: TextStyle(color: Color(0xFFEF4444)),
-            ),
-          ),
-        ],
-      ),
+    final confirmed = await showMobileConfirmDialog(
+      context,
+      title: '清空歌单曲目',
+      message: '确定要清空歌单「${pl.title}」中的所有 ${pl.tracks.length} 首歌曲吗？',
+      confirmText: '确定清空',
+      icon: Icons.delete_sweep_outlined,
+      isDestructive: true,
     );
     if (confirmed == true) {
       player.addImportedPlaylist(
@@ -461,8 +409,10 @@ class _MobileToplistDetailPageState extends State<MobileToplistDetailPage> {
         setState(() => _isReorderMode = false);
       }
       if (context.mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(content: Text('已清空歌单「${pl.title}」')),
+        showMellowToast(
+          context,
+          '已清空歌单「${pl.title}」',
+          icon: Icons.delete_sweep_outlined,
         );
       }
     }
@@ -645,13 +595,15 @@ class _MobileToplistDetailPageState extends State<MobileToplistDetailPage> {
                     title: _chartTitle,
                     coverUrl: _coverUrl,
                     description: _playlistDesc,
-                    trackCount: _tracks.length,
+                    trackCount: totalDisplay,
                     tracks: _tracks,
                     allTrackIds: _allTrackIds,
                   ),
                 );
-                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                  SnackBar(content: Text('已将「$_chartTitle」收藏至资料库！')),
+                showMellowToast(
+                  context,
+                  '已将「$_chartTitle」收藏至资料库！',
+                  icon: Icons.bookmark_added_rounded,
                 );
               },
             ),
@@ -1011,11 +963,11 @@ class _MobileToplistDetailPageState extends State<MobileToplistDetailPage> {
                             ? () {
                                 player.removeTrackFromPlaylist(
                                     liveUserPlaylist.id, t.id);
-                                ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                                  SnackBar(
-                                    content: Text('已从「${liveUserPlaylist.title}」移出「${t.title}」'),
-                                    duration: const Duration(seconds: 1),
-                                  ),
+                                showMellowToast(
+                                  context,
+                                  '已从「${liveUserPlaylist.title}」移出「${t.title}」',
+                                  duration: const Duration(seconds: 1),
+                                  icon: Icons.remove_circle_outline_rounded,
                                 );
                               }
                             : null,
@@ -1184,9 +1136,12 @@ class _AddSongsToPlaylistSheetState extends State<_AddSongsToPlaylistSheet> {
     final List<Track> items = query.isNotEmpty
         ? _onlineResults
         : _buildCandidateLibrary(player);
+    final viewInsetsBottom = MediaQuery.viewInsetsOf(context).bottom;
+    final viewPaddingBottom = MediaQuery.viewPaddingOf(context).bottom;
+    final isKeyboardOpen = viewInsetsBottom > 0;
 
     return Padding(
-      padding: EdgeInsets.only(bottom: MediaQuery.viewInsetsOf(context).bottom),
+      padding: EdgeInsets.only(bottom: viewInsetsBottom),
       child: Container(
         height: MediaQuery.sizeOf(context).height * 0.72,
         decoration: BoxDecoration(
@@ -1195,6 +1150,7 @@ class _AddSongsToPlaylistSheetState extends State<_AddSongsToPlaylistSheet> {
         ),
         child: SafeArea(
           top: false,
+          bottom: false,
           child: Column(
             children: [
               Padding(
@@ -1271,8 +1227,14 @@ class _AddSongsToPlaylistSheetState extends State<_AddSongsToPlaylistSheet> {
                             ),
                           )
                         : ListView.builder(
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 14, vertical: 4),
+                            padding: EdgeInsets.fromLTRB(
+                              14,
+                              4,
+                              14,
+                              isKeyboardOpen
+                                  ? 12
+                                  : max(16.0, viewPaddingBottom + 12.0),
+                            ),
                             itemCount: items.length,
                             itemBuilder: (context, idx) {
                               final t = items[idx];

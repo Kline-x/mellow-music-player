@@ -98,12 +98,21 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
   }
 
   void _ensureLyricKeysSynced(Track track) {
-    if (_lastLyricTrackId != track.id ||
-        _lastLyricCount != track.lyrics.length) {
+    final trackChanged = _lastLyricTrackId != track.id;
+    if (trackChanged || _lastLyricCount != track.lyrics.length) {
       _lastLyricTrackId = track.id;
       _lastLyricCount = track.lyrics.length;
       _lastActiveIndex = -1;
       _lyricLineKeys = List.generate(track.lyrics.length, (_) => GlobalKey());
+      if (trackChanged) {
+        _manualScrollLockUntil = null;
+        _cooldownTimer?.cancel();
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (mounted && _lyricScrollController.hasClients) {
+            _lyricScrollController.jumpTo(0);
+          }
+        });
+      }
     }
   }
 
@@ -154,9 +163,9 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
         ({
           Track? track,
           bool isPlaying,
+          bool isLoadingTrack,
           bool isFav,
           PlaybackMode mode,
-          double volume,
           int durationMs,
         })>(
       selector: (_, p) {
@@ -164,9 +173,9 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
         return (
           track: t,
           isPlaying: p.isPlaying,
+          isLoadingTrack: p.isLoadingTrack,
           isFav: t != null && p.isFavorite(t.id),
           mode: p.playbackMode,
-          volume: p.volume,
           durationMs: p.duration.inMilliseconds,
         );
       },
@@ -206,7 +215,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
         }
 
         _ensureLyricKeysSynced(track);
-        _syncTurntableAnimation(snap.isPlaying);
+        _syncTurntableAnimation(snap.isPlaying && !snap.isLoadingTrack);
 
         final overlayStyle = isDark
             ? const SystemUiOverlayStyle(
@@ -331,13 +340,13 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                       ),
                     ),
 
-                    // 中间黑胶与歌词横滑区域（仅内部进度/歌词区局部监听 positionListenable）
+                    // 中间黑胶与歌词横滑区域（换绑低频 currentLyricLineListenable，消除 10Hz 全页重建）
                     Expanded(
-                      child: ValueListenableBuilder<Duration>(
-                        valueListenable: player.positionListenable,
-                        builder: (context, pos, _) {
-                          final activeLineIndex =
-                              _resolveActiveLyricIndex(track, pos);
+                      child: ValueListenableBuilder<String>(
+                        valueListenable: player.currentLyricLineListenable,
+                        builder: (context, lyricLine, _) {
+                          final activeLineIndex = _resolveActiveLyricIndex(
+                              track, player.currentPosition);
                           if (_currentPage == 1 && !_isInManualCooldown) {
                             WidgetsBinding.instance.addPostFrameCallback((_) {
                               if (mounted) {
@@ -363,7 +372,10 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                     WidgetsBinding.instance
                                         .addPostFrameCallback((_) {
                                       if (mounted) {
-                                        _scrollToActiveLine(activeLineIndex,
+                                        final currentIdx =
+                                            _resolveActiveLyricIndex(
+                                                track, player.currentPosition);
+                                        _scrollToActiveLine(currentIdx,
                                             force: true);
                                       }
                                     });
@@ -380,6 +392,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                     spacingBelowDisc: spacingBelowDisc,
                                     maxWidth: constraints.maxWidth,
                                     activeLineIndex: activeLineIndex,
+                                    currentLyricLine: lyricLine,
                                   ),
 
                                   // 1: 全屏双语动效歌词页（GlobalKey + ensureVisible + 4s 冷却）
@@ -517,14 +530,28 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                 onTap: () => player.previous(),
                               ),
                               SoftButton(
-                                icon: snap.isPlaying
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
+                                icon: snap.isLoadingTrack
+                                    ? null
+                                    : (snap.isPlaying
+                                        ? Icons.pause_rounded
+                                        : Icons.play_arrow_rounded),
                                 iconSize: 32,
                                 isActive: true,
                                 isCircle: true,
                                 padding: const EdgeInsets.all(16),
                                 onTap: () => player.togglePlay(),
+                                child: snap.isLoadingTrack
+                                    ? const SizedBox(
+                                        width: 28,
+                                        height: 28,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2.6,
+                                          valueColor:
+                                              AlwaysStoppedAnimation<Color>(
+                                                  Colors.white),
+                                        ),
+                                      )
+                                    : null,
                               ),
                               SoftButton(
                                 icon: Icons.skip_next_rounded,
@@ -549,7 +576,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                           ),
                           const SizedBox(height: 8),
 
-                          // 辅助入口栏 (FittedBox 防窄屏溢出 + 独立监听睡眠倒计时)
+                          // 辅助入口栏 (FittedBox 防窄屏溢出 + 显式绑定 textSecondary + 独立监听睡眠倒计时)
                           FittedBox(
                             fit: BoxFit.scaleDown,
                             child: Row(
@@ -559,7 +586,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                   style: TextButton.styleFrom(
                                     foregroundColor: _currentPage == 1
                                         ? theme.accentColor
-                                        : null,
+                                        : theme.textSecondary,
                                     backgroundColor: _currentPage == 1
                                         ? theme.accentColor
                                             .withValues(alpha: 0.12)
@@ -578,7 +605,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                     size: 16,
                                     color: _currentPage == 1
                                         ? theme.accentColor
-                                        : null,
+                                        : theme.textSecondary,
                                   ),
                                   label: Text(
                                     _currentPage == 0 ? '歌词' : '唱片',
@@ -589,7 +616,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                           : FontWeight.normal,
                                       color: _currentPage == 1
                                           ? theme.accentColor
-                                          : null,
+                                          : theme.textSecondary,
                                     ),
                                   ),
                                   onPressed: () {
@@ -605,13 +632,17 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                 const SizedBox(width: 6),
                                 TextButton.icon(
                                   style: TextButton.styleFrom(
+                                    foregroundColor: theme.textSecondary,
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 8, vertical: 4),
                                     visualDensity: VisualDensity.compact,
                                   ),
-                                  icon: const Icon(Icons.tune_rounded, size: 16),
-                                  label: const Text('EQ',
-                                      style: TextStyle(fontSize: 12)),
+                                  icon: Icon(Icons.tune_rounded,
+                                      size: 16, color: theme.textSecondary),
+                                  label: Text('EQ',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          color: theme.textSecondary)),
                                   onPressed: () {
                                     showDialog(
                                       context: context,
@@ -621,27 +652,24 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                 ),
                                 const SizedBox(width: 6),
                                 TextButton.icon(
+                                  key: const Key('mobile_vinyl_quality_button'),
                                   style: TextButton.styleFrom(
+                                    foregroundColor: theme.textSecondary,
                                     padding: const EdgeInsets.symmetric(
                                         horizontal: 8, vertical: 4),
                                     visualDensity: VisualDensity.compact,
                                   ),
-                                  icon: Icon(
-                                    snap.volume > 0.5
-                                        ? Icons.volume_up_rounded
-                                        : (snap.volume > 0
-                                            ? Icons.volume_down_rounded
-                                            : Icons.volume_off_rounded),
-                                    size: 16,
-                                  ),
-                                  label: Text(
-                                      '音量 ${(snap.volume * 100).toInt()}%',
-                                      style: const TextStyle(fontSize: 12)),
+                                  icon: Icon(Icons.high_quality_rounded,
+                                      size: 16, color: theme.textSecondary),
+                                  label: Text('音质/换源',
+                                      style: TextStyle(
+                                          fontSize: 12,
+                                          color: theme.textSecondary)),
                                   onPressed: () {
                                     showDialog(
                                       context: context,
                                       builder: (_) =>
-                                          const _MobileVolumeDialog(),
+                                          SourceSwitcherModal(track: track),
                                     );
                                   },
                                 ),
@@ -663,7 +691,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                       style: TextButton.styleFrom(
                                         foregroundColor: hasTimer
                                             ? theme.accentColor
-                                            : null,
+                                            : theme.textSecondary,
                                         backgroundColor: hasTimer
                                             ? theme.accentColor
                                                 .withValues(alpha: 0.12)
@@ -682,7 +710,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                         size: 16,
                                         color: hasTimer
                                             ? theme.accentColor
-                                            : null,
+                                            : theme.textSecondary,
                                       ),
                                       label: Text(
                                         timerText,
@@ -693,7 +721,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                               : FontWeight.normal,
                                           color: hasTimer
                                               ? theme.accentColor
-                                              : null,
+                                              : theme.textSecondary,
                                         ),
                                       ),
                                       onPressed: () {
@@ -758,6 +786,7 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
     required double spacingBelowDisc,
     required double maxWidth,
     required int activeLineIndex,
+    required String currentLyricLine,
   }) {
     final isDark = theme.isDarkMode;
     return GestureDetector(
@@ -919,15 +948,19 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                     const SizedBox(width: 6),
                     Flexible(
                       child: Text(
-                        track.lyrics.isNotEmpty
-                            ? track.lyrics[activeLineIndex].text
-                            : '轻触唱片或向左滑动查看歌词',
+                        currentLyricLine.trim().isNotEmpty
+                            ? currentLyricLine.trim()
+                            : (track.lyrics.isNotEmpty
+                                ? track.lyrics[activeLineIndex].text
+                                : '轻触唱片或向左滑动查看歌词'),
                         style: TextStyle(
                           fontSize: 12.5,
-                          fontWeight: track.lyrics.isNotEmpty
+                          fontWeight: track.lyrics.isNotEmpty ||
+                                  currentLyricLine.trim().isNotEmpty
                               ? FontWeight.w500
                               : FontWeight.normal,
-                          color: track.lyrics.isNotEmpty
+                          color: track.lyrics.isNotEmpty ||
+                                  currentLyricLine.trim().isNotEmpty
                               ? theme.textPrimary.withValues(alpha: 0.9)
                               : theme.textSecondary,
                         ),
@@ -1354,126 +1387,6 @@ class _MobileQueueBottomSheetState extends State<MobileQueueBottomSheet> {
           ),
         );
       },
-    );
-  }
-}
-
-/// 移动端音量微调弹层组件
-class _MobileVolumeDialog extends StatelessWidget {
-  const _MobileVolumeDialog();
-
-  @override
-  Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final player = context.read<AudioPlayerService>();
-    final volume = context.select<AudioPlayerService, double>((p) => p.volume);
-    final isDark = theme.isDarkMode;
-
-    return Dialog(
-      backgroundColor: Colors.transparent,
-      insetPadding: const EdgeInsets.symmetric(horizontal: 32),
-      child: Container(
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 18),
-        decoration: BoxDecoration(
-          color: theme.cardColor,
-          borderRadius: BorderRadius.circular(20),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: isDark ? 0.35 : 0.12),
-              blurRadius: 16,
-              offset: const Offset(0, 4),
-            ),
-          ],
-          border: Border.all(
-            color: theme.borderColor.withValues(alpha: 0.6),
-            width: 0.8,
-          ),
-        ),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      volume > 0.5
-                          ? Icons.volume_up_rounded
-                          : (volume > 0
-                              ? Icons.volume_down_rounded
-                              : Icons.volume_off_rounded),
-                      color: theme.accentColor,
-                      size: 20,
-                    ),
-                    const SizedBox(width: 8),
-                    Text(
-                      '软音量微调',
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 15,
-                        color: theme.textPrimary,
-                      ),
-                    ),
-                  ],
-                ),
-                Text(
-                  '${(volume * 100).toInt()}%',
-                  style: TextStyle(
-                    fontWeight: FontWeight.bold,
-                    fontSize: 13,
-                    color: theme.accentColor,
-                  ),
-                ),
-              ],
-            ),
-            const SizedBox(height: 16),
-            SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                activeTrackColor: theme.accentColor,
-                inactiveTrackColor: theme.borderColor.withValues(alpha: 0.4),
-                thumbColor: theme.accentColor,
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
-                trackHeight: 4,
-              ),
-              child: Slider(
-                value: volume.clamp(0.0, 1.0),
-                min: 0.0,
-                max: 1.0,
-                onChanged: (v) => player.setVolume(v),
-              ),
-            ),
-            const SizedBox(height: 6),
-            FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                children: [
-                  TextButton(
-                    onPressed: () => player.setVolume(0.0),
-                    child: const Text('静音', style: TextStyle(fontSize: 12)),
-                  ),
-                  TextButton(
-                    onPressed: () => player.setVolume(0.5),
-                    child: const Text('50%', style: TextStyle(fontSize: 12)),
-                  ),
-                  TextButton(
-                    onPressed: () => player.setVolume(1.0),
-                    child: const Text('100%', style: TextStyle(fontSize: 12)),
-                  ),
-                  TextButton(
-                    onPressed: () => Navigator.of(context).pop(),
-                    child: const Text('完成',
-                        style: TextStyle(
-                            fontSize: 12, fontWeight: FontWeight.bold)),
-                  ),
-                ],
-              ),
-            ),
-          ],
-        ),
-      ),
     );
   }
 }

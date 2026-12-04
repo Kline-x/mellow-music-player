@@ -5,6 +5,7 @@ import '../../../core/audio/track_model.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
+import '../widgets/mobile_confirm_dialog.dart';
 import '../widgets/mobile_track_tile.dart';
 import 'mobile_nav_args.dart';
 
@@ -257,27 +258,18 @@ class MobileHistoryPage extends StatelessWidget {
               icon: Icon(Icons.delete_outline_rounded,
                   color: theme.textMuted, size: 20),
               tooltip: '清空播放历史',
-              onPressed: () {
-                showDialog(
-                  context: context,
-                  builder: (ctx) => AlertDialog(
-                    title: const Text('清空播放历史'),
-                    content: const Text('确定要清空全部播放历史记录吗？'),
-                    actions: [
-                      TextButton(
-                          onPressed: () => Navigator.pop(ctx),
-                          child: const Text('取消')),
-                      TextButton(
-                        onPressed: () {
-                          player.clearHistory();
-                          Navigator.pop(ctx);
-                        },
-                        child: const Text('确定清空',
-                            style: TextStyle(color: Colors.redAccent)),
-                      ),
-                    ],
-                  ),
+              onPressed: () async {
+                final confirmed = await showMobileConfirmDialog(
+                  context,
+                  title: '清空播放历史',
+                  message: '确定要清空全部播放历史记录吗？',
+                  confirmText: '确定清空',
+                  icon: Icons.delete_outline_rounded,
+                  isDestructive: true,
                 );
+                if (confirmed == true) {
+                  player.clearHistory();
+                }
               },
             ),
         ],

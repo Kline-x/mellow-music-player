@@ -5,9 +5,11 @@ import '../../../core/audio/audio_player_service.dart';
 import '../../../core/audio/track_model.dart';
 import '../../../core/sources/daily_recommend_service.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
+import '../../common/modals.dart';
 import '../widgets/mobile_track_tile.dart';
 import 'mobile_nav_args.dart';
 
@@ -23,6 +25,7 @@ class MobilePersonalFMPage extends StatefulWidget {
 class _MobilePersonalFMPageState extends State<MobilePersonalFMPage>
     with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _rotationController;
+  double? _dragPositionMs;
   bool _isForeground = true;
   bool _isTickerEnabled = true;
 
@@ -65,17 +68,21 @@ class _MobilePersonalFMPageState extends State<MobilePersonalFMPage>
     }
   }
 
+  String _formatDurationMs(int ms) {
+    final totalSec = max(0, ms ~/ 1000);
+    final m = (totalSec ~/ 60).toString().padLeft(2, '0');
+    final s = (totalSec % 60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
   Future<void> _handleBlockAndSkip(
       BuildContext context, AudioPlayerService player, Track track) async {
     player.blockTrack(track.id);
     if (!context.mounted) return;
-    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text('已将「${track.title}」加入屏蔽黑名单，后续不再推荐'),
-        duration: const Duration(seconds: 2),
-        behavior: SnackBarBehavior.floating,
-      ),
+    showMellowToast(
+      context,
+      '已将「${track.title}」加入屏蔽黑名单，后续不再推荐',
+      icon: Icons.block_rounded,
     );
   }
 
@@ -86,13 +93,23 @@ class _MobilePersonalFMPageState extends State<MobilePersonalFMPage>
     final hasFloatingIsland =
         MobileShellNavScope.maybeOf(context)?.hasFloatingDynamicIsland ?? false;
 
-    return Selector<AudioPlayerService, ({Track? track, bool isPlaying, bool isFav})>(
+    return Selector<
+        AudioPlayerService,
+        ({
+          Track? track,
+          bool isPlaying,
+          bool isLoadingTrack,
+          bool isFav,
+          int durationMs,
+        })>(
       selector: (_, p) {
         final t = p.currentTrack;
         return (
           track: t,
           isPlaying: p.isPlaying,
+          isLoadingTrack: p.isLoadingTrack,
           isFav: t != null && p.isFavorite(t.id),
+          durationMs: p.duration.inMilliseconds,
         );
       },
       builder: (context, snap, _) {
@@ -164,8 +181,9 @@ class _MobilePersonalFMPageState extends State<MobilePersonalFMPage>
           );
         }
 
-        _syncDiscRotation(snap.isPlaying);
+        _syncDiscRotation(snap.isPlaying && !snap.isLoadingTrack);
         final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+        final isDark = theme.isDarkMode;
 
         return Scaffold(
           backgroundColor: theme.canvasColor,
@@ -186,6 +204,28 @@ class _MobilePersonalFMPageState extends State<MobilePersonalFMPage>
               ),
             ),
             centerTitle: !hasFloatingIsland,
+            actions: [
+              IconButton(
+                key: const Key('fm_switch_source_button'),
+                tooltip: '切换音源 (${AudioPlayerService.formatSourceDisplayName(track.source)})',
+                icon: Icon(Icons.swap_calls_rounded,
+                    color: theme.textPrimary, size: 21),
+                onPressed: () => showDialog(
+                  context: context,
+                  builder: (_) => SourceSwitcherModal(track: track),
+                ),
+              ),
+              IconButton(
+                key: const Key('fm_add_to_playlist_button'),
+                tooltip: '收藏至歌单',
+                icon: Icon(Icons.bookmark_add_outlined,
+                    color: theme.textPrimary, size: 21),
+                onPressed: () => showDialog(
+                  context: context,
+                  builder: (_) => AddToPlaylistModal(track: track),
+                ),
+              ),
+            ],
           ),
           body: LayoutBuilder(
             builder: (context, constraints) {
@@ -307,7 +347,81 @@ class _MobilePersonalFMPageState extends State<MobilePersonalFMPage>
                           );
                         },
                       ),
-                      const SizedBox(height: 28),
+                      const SizedBox(height: 16),
+
+                      // 基于 positionListenable 的局部实时进度条与时间展示
+                      ValueListenableBuilder<Duration>(
+                        valueListenable: player.positionListenable,
+                        builder: (context, pos, _) {
+                          final totalMs = max(1, snap.durationMs);
+                          final currentMs = (_dragPositionMs ??
+                                  pos.inMilliseconds.toDouble())
+                              .clamp(0.0, totalMs.toDouble());
+                          return Column(
+                            children: [
+                              SliderTheme(
+                                data: SliderTheme.of(context).copyWith(
+                                  trackHeight: 3.6,
+                                  activeTrackColor: theme.accentColor,
+                                  inactiveTrackColor: isDark
+                                      ? Colors.white12
+                                      : Colors.black12,
+                                  thumbColor: theme.accentColor,
+                                  thumbShape: const RoundSliderThumbShape(
+                                      enabledThumbRadius: 5.5),
+                                  overlayShape: const RoundSliderOverlayShape(
+                                      overlayRadius: 12),
+                                ),
+                                child: Slider(
+                                  key: const Key('fm_progress_slider'),
+                                  value: currentMs,
+                                  max: totalMs.toDouble(),
+                                  onChanged: (val) =>
+                                      setState(() => _dragPositionMs = val),
+                                  onChangeEnd: (val) {
+                                    player.seek(
+                                        Duration(milliseconds: val.toInt()));
+                                    setState(() => _dragPositionMs = null);
+                                  },
+                                ),
+                              ),
+                              Padding(
+                                padding:
+                                    const EdgeInsets.symmetric(horizontal: 10),
+                                child: Row(
+                                  mainAxisAlignment:
+                                      MainAxisAlignment.spaceBetween,
+                                  children: [
+                                    Text(
+                                      _formatDurationMs(currentMs.toInt()),
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: theme.textMuted,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures()
+                                        ],
+                                      ),
+                                    ),
+                                    Text(
+                                      snap.durationMs > 0
+                                          ? _formatDurationMs(snap.durationMs)
+                                          : track.formattedDuration,
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: theme.textMuted,
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures()
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                      const SizedBox(height: 18),
 
                       // FM 核心四维控制（窄屏自适应 0 溢出）：屏蔽拉黑 / 喜欢收藏 / 播放暂停 / Next 漫游
                       FittedBox(
@@ -343,15 +457,31 @@ class _MobilePersonalFMPageState extends State<MobilePersonalFMPage>
                             const SizedBox(width: 18),
                             SoftButton(
                               key: const Key('fm_play_pause_button'),
-                              icon: snap.isPlaying
-                                  ? Icons.pause_rounded
-                                  : Icons.play_arrow_rounded,
-                              tooltip: snap.isPlaying ? '暂停' : '恢复播放',
+                              icon: snap.isLoadingTrack
+                                  ? null
+                                  : (snap.isPlaying
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded),
+                              tooltip: snap.isLoadingTrack
+                                  ? '加载中'
+                                  : (snap.isPlaying ? '暂停' : '恢复播放'),
                               iconSize: 30,
                               isCircle: true,
                               isActive: true,
                               padding: const EdgeInsets.all(18),
                               onTap: () => player.togglePlay(),
+                              child: snap.isLoadingTrack
+                                  ? const SizedBox(
+                                      width: 26,
+                                      height: 26,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2.4,
+                                        valueColor:
+                                            AlwaysStoppedAnimation<Color>(
+                                                Colors.white),
+                                      ),
+                                    )
+                                  : null,
                             ),
                             const SizedBox(width: 18),
                             SoftButton(
