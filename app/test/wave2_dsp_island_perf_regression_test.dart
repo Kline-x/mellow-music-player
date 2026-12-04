@@ -542,7 +542,8 @@ void main() {
         // 2. 灵动岛应用内开关与系统超级岛检测入口
         expect(find.byKey(const Key('profile_dynamic_island_switch')), findsOneWidget);
         expect(find.byKey(const Key('profile_system_island_card')), findsOneWidget);
-        expect(find.text('系统通知权限未开启（超级岛受限）'), findsOneWidget);
+        expect(find.text('系统媒体超级岛已就绪（锁屏/退后台可上岛）'), findsOneWidget);
+        expect(find.text('开启通知权限可额外启用状态栏歌词'), findsOneWidget);
 
         // 拨动内置灵动岛开关校验持久化同步
         await tester.tap(find.byKey(const Key('profile_dynamic_island_switch')));
@@ -560,6 +561,10 @@ void main() {
         await tester.tap(reqPermBtn);
         await tester.pumpAndSettle();
         expect(find.text('系统通知与超级岛权限：已授权'), findsOneWidget);
+        expect(
+          find.text('已接入澎湃超级岛 / 原子岛焦点媒体通知，退后台可保活上岛'),
+          findsOneWidget,
+        );
 
         // 3. 向下滚动校验音质/音源/EQ/WebDAV/局域网同步与备份还原入口齐全
         final webDavTile = find.byKey(const Key('profile_webdav_tile'));
@@ -841,7 +846,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 350));
 
       // 1. 进入壳内全网搜索二级页
-      await tester.tap(find.text('搜索歌曲、歌手、专辑、播客...'));
+      await tester.tap(find.text('搜索歌曲、歌手、专辑...'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 350));
 

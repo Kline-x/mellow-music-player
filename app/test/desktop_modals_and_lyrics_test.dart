@@ -110,7 +110,7 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
 
       // 点击展开巨幕全屏歌词
-      final lyricsBtn = find.byTooltip('展开巨幕全屏歌词');
+      final lyricsBtn = find.byTooltip('展开巨幕全屏歌词 (L)');
       expect(lyricsBtn, findsOneWidget);
       await tester.tap(lyricsBtn);
       await tester.pump(const Duration(milliseconds: 400));

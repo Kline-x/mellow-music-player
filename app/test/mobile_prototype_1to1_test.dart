@@ -119,12 +119,12 @@ void main() {
       expect(themeProvider.isDarkMode, isFalse);
 
       // 3. 验证全幅药丸搜索框并确认已净化移除装饰性假麦克风图标
-      expect(find.text('搜索歌曲、歌手、专辑、播客...'), findsOneWidget);
+      expect(find.text('搜索歌曲、歌手、专辑...'), findsOneWidget);
       expect(find.byIcon(Icons.mic_none_rounded), findsNothing);
       expect(find.byIcon(Icons.arrow_forward_ios_rounded), findsOneWidget);
 
       // 4. 点击搜索框进入全屏搜索页面 MobileSearchPage
-      await tester.tap(find.text('搜索歌曲、歌手、专辑、播客...'));
+      await tester.tap(find.text('搜索歌曲、歌手、专辑...'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
       expect(find.byType(MobileSearchPage), findsOneWidget);
