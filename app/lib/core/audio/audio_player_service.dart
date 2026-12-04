@@ -311,6 +311,42 @@ class AudioPlayerService extends ChangeNotifier {
   double _lastNonZeroVolume = 0.8;
   int _playSessionId = 0;
 
+  /// 测试/扩展注入的音源解析覆写钩子（默认走 OnlineMusicService.resolveAudioStream）
+  @visibleForTesting
+  Future<ResolvedAudioStream?> Function(
+    Track track, {
+    bool forceRefresh,
+    CancelToken? cancelToken,
+    Set<String>? excludedSources,
+  })? streamResolverOverride;
+
+  /// 单曲在当前会话内因播放失败或 30s 试听截断而自动排除的音源集合（切歌后按需保留防重复命中）
+  final Map<String, Set<String>> _autoFailoverExcluded = {};
+  bool _isAutoRecoveringTruncated = false;
+
+  Future<ResolvedAudioStream?> _resolveStreamForPlay(
+    Track track, {
+    bool forceRefresh = false,
+    CancelToken? cancelToken,
+    Set<String>? excludedSources,
+  }) {
+    final override = streamResolverOverride;
+    if (override != null) {
+      return override(
+        track,
+        forceRefresh: forceRefresh,
+        cancelToken: cancelToken,
+        excludedSources: excludedSources,
+      );
+    }
+    return OnlineMusicService.resolveAudioStream(
+      track,
+      forceRefresh: forceRefresh,
+      cancelToken: cancelToken,
+      excludedSources: excludedSources,
+    );
+  }
+
   AudioPlayerService({AudioPlayerBackend? backend})
       : _backend = backend ?? AudioPlayerBackendFactory.create() {
     _loadFromStorage();
@@ -553,6 +589,7 @@ class AudioPlayerService extends ChangeNotifier {
         _duration = d;
         _syncNowPlayingMetadata(_isPlaying);
         notifyListeners();
+        unawaited(maybeRecoverTruncatedPreview(d));
       }
     });
 
@@ -629,10 +666,117 @@ class AudioPlayerService extends ChangeNotifier {
     if (_isDisposed) return;
     debugPrint('[AudioPlayerService] 原生播放引擎报告错误: $message');
     if (_transitioningSessionId == null && _isPlaying) {
+      final track = currentTrack;
+      final isOnlineTrack = track != null &&
+          (track.localPath == null || track.localPath!.isEmpty) &&
+          track.source != 'test-fail';
+      if (isOnlineTrack) {
+        final excluded = _autoFailoverExcluded.putIfAbsent(
+          track.id,
+          () => <String>{},
+        );
+        if (excluded.length < 3) {
+          final badSrc = track.source.trim().toLowerCase();
+          if (badSrc.isNotEmpty) {
+            excluded.add(badSrc);
+          }
+          OnlineMusicService.clearUrlCache();
+          _setPlaybackNotice(
+            '当前音源播放异常，正在自动切换其他可用音源…',
+            autoDismissSeconds: isRunningInTest ? 0 : 3,
+          );
+          notifyListeners();
+          unawaited(
+            _executeRealPlay(
+              track,
+              initialExcludedSources: Set<String>.from(excluded),
+            ),
+          );
+          return;
+        }
+      }
       _isPlaying = false;
       _setPlaybackNotice('音频播放异常: $message', autoDismissSeconds: 4);
       _syncNowPlayingMetadata(false);
       notifyListeners();
+    }
+  }
+
+  /// 检测隐式“伪全曲、实为 30~45 秒截断试听片段”并自动拉黑当前源无缝切换完整音源
+  @visibleForTesting
+  Future<bool> maybeRecoverTruncatedPreview(Duration realDuration) async {
+    if (_isDisposed ||
+        !_isPlaying ||
+        _isAutoRecoveringTruncated ||
+        _transitioningSessionId != null) {
+      return false;
+    }
+    final track = currentTrack;
+    if (track == null) return false;
+    if (track.localPath != null && track.localPath!.isNotEmpty) return false;
+    if (track.isPreview) return false;
+
+    final lowerSrc = track.source.trim().toLowerCase();
+    if (lowerSrc.contains('itunes') ||
+        lowerSrc.contains('preset') ||
+        lowerSrc.contains('mellow') ||
+        lowerSrc == 'test-fail') {
+      return false;
+    }
+
+    // 仅当原曲元数据 >= 90s 且实测流时长落在 15s~48s（且不足原曲一半）时判定为截断试听
+    if (track.duration < const Duration(seconds: 90)) return false;
+    if (realDuration < const Duration(seconds: 15) ||
+        realDuration > const Duration(seconds: 48)) {
+      return false;
+    }
+    if (realDuration.inMilliseconds * 2 >= track.duration.inMilliseconds) {
+      return false;
+    }
+
+    final excluded = _autoFailoverExcluded.putIfAbsent(
+      track.id,
+      () => <String>{},
+    );
+    if (excluded.length >= 2) return false;
+
+    if (lowerSrc.isNotEmpty) {
+      excluded.add(lowerSrc);
+    }
+    excluded.add('itunes-preview');
+
+    final session = _playSessionId;
+    _isAutoRecoveringTruncated = true;
+    try {
+      OnlineMusicService.clearUrlCache();
+      final replacement = await _resolveStreamForPlay(
+        track,
+        forceRefresh: true,
+        excludedSources: Set<String>.from(excluded),
+      );
+      if (_isDisposed || session != _playSessionId) return false;
+      if (replacement == null ||
+          replacement.url.isEmpty ||
+          replacement.isPreview ||
+          replacement.url == track.audioUrl) {
+        return false;
+      }
+
+      final switched = await _playResolvedStream(track, replacement, session);
+      if (switched && !_isDisposed && session == _playSessionId) {
+        _setPlaybackNotice(
+          '检测到 ${realDuration.inSeconds} 秒试听片段，已自动切换至「${formatSourceDisplayName(replacement.actualSource)}」完整版',
+          autoDismissSeconds: isRunningInTest ? 0 : 4,
+        );
+        notifyListeners();
+        return true;
+      }
+      return false;
+    } catch (e) {
+      debugPrint('[AudioPlayerService] 截断试听自动换源失败: $e');
+      return false;
+    } finally {
+      _isAutoRecoveringTruncated = false;
     }
   }
 
@@ -1304,16 +1448,28 @@ class AudioPlayerService extends ChangeNotifier {
     return true;
   }
 
-  Future<void> _executeRealPlay(Track track) async {
+  Future<void> _executeRealPlay(
+    Track track, {
+    Set<String>? initialExcludedSources,
+  }) async {
     final session = ++_playSessionId;
     _updateLoadingState(() {
       _transitioningSessionId = session;
     });
     final cancelToken = _resetActiveResolveCancelToken('切换曲目: ${track.id}');
     _autoSkipTimer?.cancel();
+    if (initialExcludedSources == null || initialExcludedSources.isEmpty) {
+      _autoFailoverExcluded.remove(track.id);
+    }
     final bool isInMemoryTestBackend =
-        isRunningInTest && _backend is InMemoryAudioPlayerBackend;
-    bool didFreshResolve = false;
+        isRunningInTest &&
+            _backend is InMemoryAudioPlayerBackend &&
+            streamResolverOverride == null;
+    final excludedSources = <String>{
+      ...?initialExcludedSources?.map((e) => e.trim().toLowerCase()),
+    };
+    final attemptedUrls = <String>{};
+    String? lastAttemptedSource;
     try {
       _playbackNotice = null;
       _actualQuality = null;
@@ -1387,17 +1543,25 @@ class AudioPlayerService extends ChangeNotifier {
         return;
       }
 
+      // 只要曲目自带的是 30 秒试听链接或空链/已知失效代理，均强制先走多源完整流解析，防止 30s 试听抢占完整版
+      final bool isPreviewUrl = track.isPreview ||
+          (playUrl != null &&
+              (playUrl.contains('mzstatic.com') ||
+                  playUrl.contains('apple.com')));
       final bool isUnusableUrl = playUrl == null ||
           playUrl.isEmpty ||
+          isPreviewUrl ||
+          excludedSources.isNotEmpty ||
           OnlineMusicService.isPoisonedAudioUrl(playUrl) ||
           playUrl.contains('music.163.com/song/media/outer/url') ||
           playUrl.contains('soundhelix.com');
 
       if (isUnusableUrl) {
-        didFreshResolve = true;
-        resolvedStream = await OnlineMusicService.resolveAudioStream(
+        resolvedStream = await _resolveStreamForPlay(
           track,
+          forceRefresh: excludedSources.isNotEmpty,
           cancelToken: cancelToken,
+          excludedSources: excludedSources.isEmpty ? null : excludedSources,
         );
         if (_isDisposed || session != _playSessionId) return;
         if ((resolvedStream == null || resolvedStream.url.isEmpty) &&
@@ -1409,28 +1573,29 @@ class AudioPlayerService extends ChangeNotifier {
             actualQuality: LxSourceEngine.instance.preferredQuality,
           );
         }
-      } else if (!isInMemoryTestBackend) {
-        // 正式真机对已有外链轻量展开校验重定向；内存测试驱动免发真实 HTTP
+      } else if (!isInMemoryTestBackend && streamResolverOverride == null) {
+        // 正式真机对已有完整外链轻量展开校验重定向；内存测试驱动免发真实 HTTP
         final unwrapped = await OnlineMusicService.unwrapRedirects(
           playUrl,
           cancelToken: cancelToken,
         );
         if (_isDisposed || session != _playSessionId) return;
-        if (unwrapped.isNotEmpty && !OnlineMusicService.isPoisonedAudioUrl(unwrapped)) {
+        if (unwrapped.isNotEmpty &&
+            !OnlineMusicService.isPoisonedAudioUrl(unwrapped) &&
+            !unwrapped.contains('mzstatic.com') &&
+            !unwrapped.contains('apple.com')) {
           resolvedStream = ResolvedAudioStream(
             url: unwrapped,
             actualSource: _inferSourceFromUrl(unwrapped, track.source),
             actualQuality: _inferQualityFromUrl(unwrapped),
-            isPreview: track.isPreview ||
-                unwrapped.contains('mzstatic.com') ||
-                unwrapped.contains('apple.com'),
+            isPreview: false,
           );
         } else {
-          didFreshResolve = true;
-          resolvedStream = await OnlineMusicService.resolveAudioStream(
+          resolvedStream = await _resolveStreamForPlay(
             track,
             forceRefresh: true,
             cancelToken: cancelToken,
+            excludedSources: excludedSources.isEmpty ? null : excludedSources,
           );
         }
       } else {
@@ -1445,6 +1610,8 @@ class AudioPlayerService extends ChangeNotifier {
       if (_isDisposed || session != _playSessionId) return;
 
       if (resolvedStream != null && resolvedStream.url.isNotEmpty) {
+        lastAttemptedSource = resolvedStream.actualSource;
+        attemptedUrls.add(resolvedStream.url);
         await _playResolvedStream(track, resolvedStream, session);
         return;
       }
@@ -1467,26 +1634,54 @@ class AudioPlayerService extends ChangeNotifier {
         return;
       }
 
-      // 2. 仅当本轮尚未执行全新多源解析（例如已有缓存直链播放报 I/O 错误）时才刷新重查，避免重复拉取空结果
-      if (!didFreshResolve) {
-        try {
-          didFreshResolve = true;
-          final fallbackStream = await OnlineMusicService.resolveAudioStream(
-            track,
-            forceRefresh: true,
-            cancelToken: cancelToken,
-          );
+      // 2. 在线播放失败时，自动将失败音源加入排除集并逐源故障转移重试（最多 3 轮）
+      if (track.source != 'test-fail' && lastAttemptedSource != null) {
+        final badSrc = lastAttemptedSource.trim().toLowerCase();
+        if (badSrc.isNotEmpty) {
+          excludedSources.add(badSrc);
+        }
+        for (int attempt = 0; attempt < 3; attempt++) {
           if (_isDisposed || session != _playSessionId) return;
-          if (fallbackStream != null && fallbackStream.url.isNotEmpty) {
+          try {
+            OnlineMusicService.clearUrlCache();
+            final fallbackStream = await _resolveStreamForPlay(
+              track,
+              forceRefresh: true,
+              cancelToken: cancelToken,
+              excludedSources: Set<String>.from(excludedSources),
+            );
+            if (_isDisposed || session != _playSessionId) return;
+            if (fallbackStream == null || fallbackStream.url.isEmpty) {
+              break;
+            }
+            final nextSrc = fallbackStream.actualSource.trim().toLowerCase();
+            if (attemptedUrls.contains(fallbackStream.url)) {
+              if (nextSrc.isNotEmpty) excludedSources.add(nextSrc);
+              continue;
+            }
+            attemptedUrls.add(fallbackStream.url);
+            lastAttemptedSource = fallbackStream.actualSource;
             _actualQuality = fallbackStream.actualQuality;
             await _playResolvedStream(track, fallbackStream, session);
+            if (!_isDisposed && session == _playSessionId) {
+              _setPlaybackNotice(
+                '原音源暂不可播，已自动切换至「${formatSourceDisplayName(fallbackStream.actualSource)}」',
+                autoDismissSeconds: isRunningInTest ? 0 : 3,
+              );
+              notifyListeners();
+            }
             return;
+          } catch (retryErr) {
+            if (retryErr is DioException &&
+                retryErr.type == DioExceptionType.cancel) {
+              return;
+            }
+            final failedRetrySrc = (lastAttemptedSource ?? '').trim().toLowerCase();
+            if (failedRetrySrc.isNotEmpty) {
+              excludedSources.add(failedRetrySrc);
+            }
+            debugPrint('[AudioPlayerService] 第 ${attempt + 1} 轮自动换源重试异常: $retryErr');
           }
-        } catch (retryErr) {
-          if (retryErr is DioException && retryErr.type == DioExceptionType.cancel) {
-            return;
-          }
-          debugPrint('[AudioPlayerService] 换源重试亦异常: $retryErr');
         }
       }
 

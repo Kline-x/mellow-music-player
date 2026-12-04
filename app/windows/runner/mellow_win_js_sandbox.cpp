@@ -26,6 +26,7 @@ constexpr JsErrorCode kJsNoError = 0;
 
 enum JsRuntimeAttributes : unsigned int {
   JsRuntimeAttributeNone = 0x00000000,
+  JsRuntimeAttributeDisableBackgroundWork = 0x00000004,
 };
 
 enum JsValueType : int {
@@ -703,10 +704,14 @@ void MellowWinJsSandbox::Shutdown() {
   }
 
   {
-    std::lock_guard<std::mutex> lock(chakra_mutex_);
-    void* rt = active_runtime_.load();
-    if (api_ && rt && api_->JsDisableRuntimeExecution) {
-      api_->JsDisableRuntimeExecution(rt);
+    std::lock_guard<std::mutex> chakra_lock(chakra_mutex_);
+    std::lock_guard<std::mutex> rt_lock(active_runtimes_mutex_);
+    if (api_ && api_->JsDisableRuntimeExecution) {
+      for (void* rt : active_runtimes_) {
+        if (rt) {
+          api_->JsDisableRuntimeExecution(rt);
+        }
+      }
     }
   }
 
@@ -871,6 +876,7 @@ void MellowWinJsSandbox::WorkerLoop() {
   struct SessionState {
     std::string source_id;
     uint64_t token = 0;
+    JsRuntimeHandle runtime = nullptr;
     JsContextRef context = nullptr;
     bool init_completed = false;
     std::chrono::steady_clock::time_point init_deadline{};
@@ -898,7 +904,6 @@ void MellowWinJsSandbox::WorkerLoop() {
   struct RuntimeEnv {
     MellowWinJsSandbox* owner = nullptr;
     MellowWinJsSandbox::ChakraApi* api = nullptr;
-    JsRuntimeHandle runtime = nullptr;
     uint64_t next_token = 1;
     uint64_t next_call_seq = 1;
     uintptr_t next_source_ctx = 1;
@@ -915,11 +920,8 @@ void MellowWinJsSandbox::WorkerLoop() {
   RuntimeEnv env;
   env.owner = this;
   env.api = api_.get();
-  if (!env.api ||
-      env.api->JsCreateRuntime(JsRuntimeAttributeNone, nullptr, &env.runtime) !=
-          kJsNoError ||
-      !env.runtime) {
-    // 若运行期创建 Runtime 失败，排空并失败响应所有命令
+  if (!env.api) {
+    // 若运行期符号表缺失，排空并失败响应所有命令
     std::deque<WorkerCommand> pending;
     {
       std::lock_guard<std::mutex> lock(worker_mutex_);
@@ -929,12 +931,11 @@ void MellowWinJsSandbox::WorkerLoop() {
       if (cmd.result) {
         PostUiMethodSuccess(
             std::move(cmd.result),
-            flutter::EncodableValue(BuildErrorMap("创建 Chakra Runtime 失败")));
+            flutter::EncodableValue(BuildErrorMap("Chakra JSRT 接口未就绪")));
       }
     }
     return;
   }
-  active_runtime_.store(env.runtime);
 
   struct CallbackHolder {
     static std::string JsValToUtf8(RuntimeEnv* e, JsValueRef val) {
@@ -1017,11 +1018,18 @@ void MellowWinJsSandbox::WorkerLoop() {
           e->timers.end());
 
       std::deque<PromiseTaskEntry> kept_promises;
+      bool switched_for_release = false;
       while (!e->promise_tasks.empty()) {
         auto pt = e->promise_tasks.front();
         e->promise_tasks.pop_front();
         if (pt.session_token == sess->token) {
-          if (pt.task) e->api->JsRelease(pt.task, nullptr);
+          if (pt.task) {
+            if (!switched_for_release && sess->context) {
+              e->api->JsSetCurrentContext(sess->context);
+              switched_for_release = true;
+            }
+            e->api->JsRelease(pt.task, nullptr);
+          }
         } else {
           kept_promises.push_back(pt);
         }
@@ -1052,6 +1060,21 @@ void MellowWinJsSandbox::WorkerLoop() {
       }
 
       e->api->JsSetCurrentContext(nullptr);
+      if (sess->context) {
+        e->api->JsRelease(sess->context, nullptr);
+        sess->context = nullptr;
+      }
+      if (sess->runtime) {
+        JsRuntimeHandle rt_to_dispose = sess->runtime;
+        sess->runtime = nullptr;
+        {
+          std::lock_guard<std::mutex> rt_lock(e->owner->active_runtimes_mutex_);
+          auto& rts = e->owner->active_runtimes_;
+          rts.erase(std::remove(rts.begin(), rts.end(), rt_to_dispose),
+                    rts.end());
+        }
+        e->api->JsDisposeRuntime(rt_to_dispose);
+      }
     }
 
     static std::pair<RuntimeEnv*, uint64_t> UnpackState(void* state) {
@@ -1386,8 +1409,23 @@ void MellowWinJsSandbox::WorkerLoop() {
       if (cmd.kind == WorkerCommand::Kind::kLoadScript) {
         CallbackHolder::DisposeSessionById(&env, cmd.source_id, "已重新加载新脚本");
 
+        // 每个脚本会话独占隔离 JsRuntimeHandle 并禁用后台工作线程，
+        // 彻底规避 Windows 系统自带 chakra.dll 多上下文并发 JIT/Recycler 访问冲突
+        JsRuntimeHandle rt = nullptr;
+        if (env.api->JsCreateRuntime(JsRuntimeAttributeDisableBackgroundWork,
+                                     nullptr, &rt) != kJsNoError ||
+            !rt) {
+          if (cmd.result) {
+            PostUiMethodSuccess(
+                std::move(cmd.result),
+                flutter::EncodableValue(BuildErrorMap("创建 Chakra Runtime 失败")));
+          }
+          continue;
+        }
+
         JsContextRef ctx = nullptr;
-        if (env.api->JsCreateContext(env.runtime, &ctx) != kJsNoError || !ctx) {
+        if (env.api->JsCreateContext(rt, &ctx) != kJsNoError || !ctx) {
+          env.api->JsDisposeRuntime(rt);
           if (cmd.result) {
             PostUiMethodSuccess(
                 std::move(cmd.result),
@@ -1395,10 +1433,18 @@ void MellowWinJsSandbox::WorkerLoop() {
           }
           continue;
         }
+        // 显式增加上下文引用计数，防止切换上下文后被 Chakra GC 误回收
+        env.api->JsAddRef(ctx, nullptr);
+
+        {
+          std::lock_guard<std::mutex> rt_lock(active_runtimes_mutex_);
+          active_runtimes_.push_back(rt);
+        }
 
         auto sess = std::make_shared<SessionState>();
         sess->source_id = cmd.source_id;
         sess->token = env.next_token++;
+        sess->runtime = rt;
         sess->context = ctx;
         sess->init_completed = false;
         sess->init_deadline =
@@ -1716,14 +1762,14 @@ void MellowWinJsSandbox::WorkerLoop() {
     }
   }
 
-  active_runtime_.store(nullptr);
-  // 安全销毁所有挂起的 Promise Task 引用与上下文，再销毁 Runtime
-  while (!env.promise_tasks.empty()) {
-    auto pt = env.promise_tasks.front();
-    env.promise_tasks.pop_front();
-    if (pt.task) {
-      env.api->JsRelease(pt.task, nullptr);
-    }
+  // 安全销毁全部活跃会话（逐个释放 Promise 引用、Context 引用与独立 Runtime）
+  std::vector<std::string> remaining_ids;
+  remaining_ids.reserve(env.sessions_by_id.size());
+  for (const auto& kv : env.sessions_by_id) {
+    remaining_ids.push_back(kv.first);
+  }
+  for (const auto& id : remaining_ids) {
+    CallbackHolder::DisposeSessionById(&env, id, "沙箱已关闭");
   }
   env.api->JsSetCurrentContext(nullptr);
   env.sessions_by_id.clear();
@@ -1731,8 +1777,4 @@ void MellowWinJsSandbox::WorkerLoop() {
   env.pending_actions.clear();
   env.timers.clear();
   env.request_to_source_id.clear();
-  if (env.runtime) {
-    env.api->JsDisposeRuntime(env.runtime);
-    env.runtime = nullptr;
-  }
 }

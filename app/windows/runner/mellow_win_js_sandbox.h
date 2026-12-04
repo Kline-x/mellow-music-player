@@ -106,7 +106,8 @@ class MellowWinJsSandbox {
   std::deque<WorkerCommand> command_queue_;
   bool worker_started_ = false;
   std::atomic<bool> shutdown_requested_{false};
-  std::atomic<void*> active_runtime_{nullptr};
+  std::mutex active_runtimes_mutex_;
+  std::vector<void*> active_runtimes_;
   std::thread worker_thread_;
 
   std::mutex ui_mutex_;

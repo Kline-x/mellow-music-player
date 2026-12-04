@@ -1029,14 +1029,38 @@ class OnlineMusicService {
     return null;
   }
 
+  static bool _isSourceExcluded(
+    Set<String> excluded,
+    List<String> aliases,
+  ) {
+    if (excluded.isEmpty) return false;
+    for (final raw in aliases) {
+      final key = raw.trim().toLowerCase();
+      if (key.isEmpty) continue;
+      if (excluded.contains(key) ||
+          excluded.contains('lx-$key') ||
+          (key.startsWith('lx-') && excluded.contains(key.substring(3)))) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   /// 强类型高保真音源并发竞速解析（VIP 防截胡 + 四路并发换源 + 熔断保护 + 请求头透传 + iTunes 保底）
   static Future<ResolvedAudioStream?> resolveAudioStream(
     Track track, {
     bool forceRefresh = false,
     CancelToken? cancelToken,
     AudioQuality? preferredQuality,
+    Set<String>? excludedSources,
   }) async {
     if (cancelToken?.isCancelled ?? false) return null;
+
+    final excluded = (excludedSources ?? const <String>{})
+        .map((e) => e.trim().toLowerCase())
+        .where((e) => e.isNotEmpty)
+        .toSet();
+    final hasExclusions = excluded.isNotEmpty;
 
     final cleanTitle = track.title.trim();
     final cleanArtist = track.artist.trim();
@@ -1047,7 +1071,7 @@ class OnlineMusicService {
         ? '$idPart::$cleanTitle::$cleanArtist'
         : '$cleanTitle::$cleanArtist';
 
-    if (!forceRefresh) {
+    if (!forceRefresh && !hasExclusions) {
       final cached = _streamCache.get(cacheKey);
       if (cached != null &&
           cached.url.isNotEmpty &&
@@ -1060,6 +1084,7 @@ class OnlineMusicService {
 
     // 若原有链接为有效外部独立链接且不是已知 404/失效代理，验证并展开重定向
     if (!forceRefresh &&
+        !hasExclusions &&
         defaultUrl != null &&
         defaultUrl.isNotEmpty &&
         !isPoisonedAudioUrl(defaultUrl) &&
@@ -1116,6 +1141,7 @@ class OnlineMusicService {
 
     Future<ResolvedAudioStream?> tryKuwoRace() async {
       if (!enableKuwoSearch ||
+          _isSourceExcluded(excluded, const ['kuwo', 'kuwo-sq', 'kw']) ||
           _circuitBreaker.isOpen('kuwo') ||
           raceCancel.isCancelled) {
         return null;
@@ -1196,6 +1222,7 @@ class OnlineMusicService {
     Future<ResolvedAudioStream?> tryKugouRace() async {
       if (!enableKugouSearch ||
           cleanTitle.isEmpty ||
+          _isSourceExcluded(excluded, const ['kugou', 'kugou-online', 'kg']) ||
           _circuitBreaker.isOpen('kugou') ||
           raceCancel.isCancelled) {
         return null;
@@ -1222,19 +1249,27 @@ class OnlineMusicService {
       if (raceCancel.isCancelled) return null;
       final engine = LxSourceEngine.instance;
       final candidates = <LxCustomScriptDriver>[];
-      final active = engine.activeDriver;
-      if (active is LxCustomScriptDriver &&
-          active.metadata.isEnabled &&
-          !active.isTemplatePlaceholder) {
-        candidates.add(active);
+      void addCandidate(LxSourceDriver? d) {
+        if (d is! LxCustomScriptDriver ||
+            !d.metadata.isEnabled ||
+            d.isTemplatePlaceholder) {
+          return;
+        }
+        if (_isSourceExcluded(excluded, [d.metadata.id])) {
+          return;
+        }
+        if (candidates.any((e) => identical(e, d) || e.metadata.id == d.metadata.id)) {
+          return;
+        }
+        candidates.add(d);
+      }
+
+      addCandidate(engine.activeDriver);
+      for (final id in LxSourceEngine.bundledRealScriptIds) {
+        addCandidate(engine.getDriver(id));
       }
       for (final d in engine.drivers.values) {
-        if (d is LxCustomScriptDriver &&
-            d.metadata.isEnabled &&
-            !d.isTemplatePlaceholder &&
-            !identical(d, active)) {
-          candidates.add(d);
-        }
+        addCandidate(d);
       }
       if (candidates.isEmpty) return null;
 
@@ -1257,61 +1292,81 @@ class OnlineMusicService {
         primaryMid = idPart.substring(3);
       }
 
-      // 已激活的落雪脚本驱动（按优先级轮询）在具备真实平台 ID 时并发参与竞速
-      final activeTargets = <(String platform, String mid, Map<String, dynamic>? extra)>[
-        if (primaryMid.isNotEmpty) (primaryPlatform, primaryMid, null),
-      ];
-      if (activeTargets.isEmpty && enableKuwoSearch) {
+      Future<ResolvedAudioStream?> tryPlatformTarget(
+        String platform,
+        String mid, {
+        Map<String, dynamic>? extra,
+      }) async {
+        if (mid.isEmpty || raceCancel.isCancelled) return null;
+        final lxSong = LxSongInfo(
+          id: idPart.isNotEmpty ? idPart : '${platform}_$mid',
+          songMid: mid,
+          title: cleanTitle,
+          artist: cleanArtist,
+          album: track.album,
+          source: platform,
+          duration: track.duration,
+          extra: extra,
+        );
+        return _resolveViaLxScriptDrivers(
+          lxSong: lxSong,
+          requestedQuality: reqQuality,
+          drivers: candidates,
+          cancelToken: raceCancel,
+        );
+      }
+
+      // 1. 优先尝试曲目自身所属平台 ID
+      if (primaryMid.isNotEmpty) {
+        final primaryRes = await tryPlatformTarget(primaryPlatform, primaryMid);
+        if (primaryRes != null) return primaryRes;
+      }
+
+      // 2. 跨平台自动补盲：当原平台（如网易云无版权曲目）在落雪源池未命中时，
+      // 自动免签检索 QQ 音乐真实 mid 与酷我 mid 再次驱动落雪脚本池解析完整版
+      if (raceCancel.isCancelled || cleanTitle.isEmpty) return null;
+
+      if (primaryPlatform != LxPlatformId.tx &&
+          !_isSourceExcluded(excluded, const ['qq', 'qq-online', 'tx'])) {
         final qqHit = await _lookupQqSongMid(
           cleanTitle,
           cleanArtist,
           cancelToken: raceCancel,
         );
         if (qqHit != null) {
-          activeTargets.add((
+          final txRes = await tryPlatformTarget(
             LxPlatformId.tx,
             qqHit.mid,
-            <String, dynamic>{'strMediaMid': qqHit.mediaMid},
-          ));
-        } else {
-          final kwFallback = await _lookupKuwoOrNeteaseMid(
-            cleanTitle,
-            cleanArtist,
-            preferPlatform: LxPlatformId.kw,
-            cancelToken: raceCancel,
+            extra: <String, dynamic>{'strMediaMid': qqHit.mediaMid},
           );
-          if (kwFallback != null) {
-            activeTargets.add((kwFallback.platform, kwFallback.mid, null));
-          }
+          if (txRes != null) return txRes;
         }
       }
-      if (activeTargets.isEmpty) return null;
 
-      for (final target in activeTargets) {
-        if (raceCancel.isCancelled) return null;
-        final lxSong = LxSongInfo(
-          id: idPart.isNotEmpty ? idPart : '${target.$1}_${target.$2}',
-          songMid: target.$2,
-          title: cleanTitle,
-          artist: cleanArtist,
-          album: track.album,
-          source: target.$1,
-          duration: track.duration,
-          extra: target.$3,
-        );
-        final resolved = await _resolveViaLxScriptDrivers(
-          lxSong: lxSong,
-          requestedQuality: reqQuality,
-          drivers: candidates,
+      if (!raceCancel.isCancelled &&
+          enableKuwoSearch &&
+          primaryPlatform != LxPlatformId.kw &&
+          !_isSourceExcluded(excluded, const ['kuwo', 'kuwo-sq', 'kw'])) {
+        final kwFallback = await _lookupKuwoOrNeteaseMid(
+          cleanTitle,
+          cleanArtist,
+          preferPlatform: LxPlatformId.kw,
           cancelToken: raceCancel,
         );
-        if (resolved != null) return resolved;
+        if (kwFallback != null) {
+          final kwRes =
+              await tryPlatformTarget(kwFallback.platform, kwFallback.mid);
+          if (kwRes != null) return kwRes;
+        }
       }
+
       return null;
     }
 
     Future<ResolvedAudioStream?> tryNeteaseRace() async {
-      if (_circuitBreaker.isOpen('netease') || raceCancel.isCancelled) {
+      if (_isSourceExcluded(excluded, const ['netease', 'netease-online', 'wy']) ||
+          _circuitBreaker.isOpen('netease') ||
+          raceCancel.isCancelled) {
         return null;
       }
       try {
@@ -1422,6 +1477,7 @@ class OnlineMusicService {
     }
 
     if (cleanTitle.isNotEmpty &&
+        !_isSourceExcluded(excluded, const ['itunes', 'itunes-preview']) &&
         !_circuitBreaker.isOpen('itunes') &&
         !(cancelToken?.isCancelled ?? false)) {
       try {
