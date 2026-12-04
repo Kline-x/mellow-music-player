@@ -146,18 +146,47 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                               Container(
                                 width: 44,
                                 height: 44,
+                                padding: EdgeInsets.all(isSelected ? 2.5 : 0),
                                 decoration: BoxDecoration(
-                                  color: type.getColor(isDark),
                                   shape: BoxShape.circle,
-                                  border: Border.all(
-                                    color: isSelected ? Colors.white : Colors.transparent,
-                                    width: 3,
-                                  ),
-                                  boxShadow: [
-                                    BoxShadow(color: type.getColor(isDark).withValues(alpha: 0.4), blurRadius: 10),
-                                  ],
+                                  border: isSelected
+                                      ? Border.all(
+                                          // 亮色模式下外环改用深对比色防止浅底白边隐形
+                                          color: isDark
+                                              ? Colors.white
+                                              : theme.textPrimary
+                                                  .withValues(alpha: 0.78),
+                                          width: 2.2,
+                                        )
+                                      : null,
                                 ),
-                                child: isSelected ? const Icon(Icons.check, color: Colors.white, size: 22) : null,
+                                child: Container(
+                                  decoration: BoxDecoration(
+                                    color: type.getColor(isDark),
+                                    shape: BoxShape.circle,
+                                    border: isSelected && !isDark
+                                        ? Border.all(
+                                            color: Colors.white,
+                                            width: 1.5,
+                                          )
+                                        : null,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: type
+                                            .getColor(isDark)
+                                            .withValues(alpha: 0.4),
+                                        blurRadius: 10,
+                                      ),
+                                    ],
+                                  ),
+                                  child: isSelected
+                                      ? const Icon(
+                                          Icons.check,
+                                          color: Colors.white,
+                                          size: 20,
+                                        )
+                                      : null,
+                                ),
                               ),
                               const SizedBox(height: 6),
                               Text(type.label, style: TextStyle(fontSize: 11.5, color: theme.textSecondary)),

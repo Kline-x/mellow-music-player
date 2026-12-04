@@ -105,16 +105,17 @@ void main() {
       await tester.testTextInput.receiveAction(TextInputAction.search);
       await tester.pump(const Duration(milliseconds: 500));
 
-      // 验证初次加载有结果
-      expect(find.byType(ListView), findsOneWidget);
+      // 验证初次加载有结果（DesktopSearchView 已升级为 CustomScrollView + SliverList.builder 虚拟化）
+      final searchScrollable = find.byType(CustomScrollView);
+      expect(searchScrollable, findsOneWidget);
       expect(find.text('周杰伦经典曲目_0'), findsOneWidget);
 
       // 模拟向下滚动触底
-      await tester.drag(find.byType(ListView), const Offset(0, -1000));
+      await tester.drag(searchScrollable, const Offset(0, -1000));
       await tester.pump(const Duration(milliseconds: 300));
 
       // 验证滚动后列表顺畅可达且无任何异常抛出
-      expect(find.byType(ListView), findsOneWidget);
+      expect(searchScrollable, findsOneWidget);
     });
 
     testWidgets('CHECK-02: 跨页面红心收藏状态实时同步闭环验证 (主视图 -> 我喜欢的音乐)', (tester) async {

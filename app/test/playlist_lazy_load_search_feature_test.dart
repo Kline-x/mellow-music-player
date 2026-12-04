@@ -86,7 +86,7 @@ void main() {
 
     test('TEST-2: 场景预设歌单全量覆盖与国内 CDN 换源验证', () {
       final scenarios = ScenarioPlaylistService.presetScenarios;
-      expect(scenarios.length, equals(12));
+      expect(scenarios.length, equals(13));
       for (final s in scenarios) {
         expect(s.defaultCoverUrl.contains('unsplash.com'), isFalse);
         expect(s.defaultCoverUrl.startsWith('https://'), isTrue);

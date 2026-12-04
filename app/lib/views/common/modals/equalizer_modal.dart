@@ -74,12 +74,16 @@ class EqualizerModal extends StatelessWidget {
           40.0,
     );
 
+    final isCompactScreen = screenSize.width < 520;
+    final horizontalPad = isBottomSheet
+        ? (isCompactScreen ? 14.0 : 18.0)
+        : (isCompactScreen ? 14.0 : 22.0);
     final innerCard = SoftCard(
       padding: EdgeInsets.fromLTRB(
-        isBottomSheet ? 18 : 22,
-        isBottomSheet ? 14 : 22,
-        isBottomSheet ? 18 : 22,
-        isBottomSheet ? 18 : 22,
+        horizontalPad,
+        isBottomSheet ? 14 : (isCompactScreen ? 18 : 22),
+        horizontalPad,
+        isBottomSheet ? 18 : (isCompactScreen ? 18 : 22),
       ),
       borderRadius: isBottomSheet
           ? const BorderRadius.vertical(top: Radius.circular(24))
@@ -194,24 +198,152 @@ class EqualizerModal extends StatelessWidget {
             ),
             const SizedBox(height: 18),
 
-            // 10 频段滑块流 (SingleChildScrollView #2)
+            // 10 频段滑块流 (SingleChildScrollView #2：窄屏一屏完整排布，超极端极窄屏启用平滑滚动与渐隐指示)
             LayoutBuilder(
               builder: (context, constraints) {
                 final isNarrow = constraints.maxWidth < 520;
+                final wellHorizontalPad = isNarrow ? 6.0 : 12.0;
+                final innerAvailableWidth =
+                    math.max(120.0, constraints.maxWidth - wellHorizontalPad * 2);
+                const double extremeMinBandWidth = 24.0;
+                final bool needsHorizontalScroll =
+                    innerAvailableWidth < extremeMinBandWidth * 10;
+                final double effectiveRowWidth = needsHorizontalScroll
+                    ? extremeMinBandWidth * 10
+                    : innerAvailableWidth;
+                final bool isCompactBand = innerAvailableWidth < 400;
+
+                Widget bandsRow = SizedBox(
+                  width: effectiveRowWidth,
+                  child: Theme(
+                    data: Theme.of(context).copyWith(
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                    child: Row(
+                      children: List.generate(10, (index) {
+                        final freq = EqualizerManager.frequencyBands[index];
+                        final gain = eq.bandGains[index];
+
+                        return Expanded(
+                          child: Column(
+                            children: [
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  '${gain > 0 ? '+' : ''}${gain.toStringAsFixed(0)}',
+                                  maxLines: 1,
+                                  style: TextStyle(
+                                    fontSize: isCompactBand ? 10 : 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: gain != 0
+                                        ? theme.accentColor
+                                        : theme.textMuted,
+                                  ),
+                                ),
+                              ),
+                              Expanded(
+                                child: RotatedBox(
+                                  quarterTurns: 3,
+                                  child: SliderTheme(
+                                    data: SliderTheme.of(context).copyWith(
+                                      trackHeight: isCompactBand ? 3.5 : 4.0,
+                                      padding: EdgeInsets.zero,
+                                      activeTrackColor: eq.isEnabled
+                                          ? theme.accentColor
+                                          : theme.textMuted
+                                              .withValues(alpha: 0.5),
+                                      inactiveTrackColor: isDark
+                                          ? Colors.white12
+                                          : Colors.black12,
+                                      thumbColor: eq.isEnabled
+                                          ? theme.accentColor
+                                          : theme.textMuted,
+                                      overlayColor: theme.accentColor
+                                          .withValues(alpha: 0.15),
+                                      thumbShape: RoundSliderThumbShape(
+                                        enabledThumbRadius:
+                                            isCompactBand ? 5.5 : 7.0,
+                                      ),
+                                      overlayShape: RoundSliderOverlayShape(
+                                        overlayRadius:
+                                            isCompactBand ? 10.0 : 16.0,
+                                      ),
+                                    ),
+                                    child: Slider(
+                                      value: gain,
+                                      min: -12.0,
+                                      max: 12.0,
+                                      onChanged: (val) =>
+                                          eq.setBandGain(index, val),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              FittedBox(
+                                fit: BoxFit.scaleDown,
+                                child: Text(
+                                  freq,
+                                  maxLines: 1,
+                                  style: TextStyle(
+                                    fontSize: isCompactBand ? 9.5 : 11,
+                                    color: theme.textSecondary,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      }),
+                    ),
+                  ),
+                );
+
+                Widget scrollBands = SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: needsHorizontalScroll
+                      ? const BouncingScrollPhysics()
+                      : const NeverScrollableScrollPhysics(),
+                  child: bandsRow,
+                );
+
+                if (needsHorizontalScroll) {
+                  scrollBands = ShaderMask(
+                    shaderCallback: (Rect bounds) {
+                      return LinearGradient(
+                        begin: Alignment.centerLeft,
+                        end: Alignment.centerRight,
+                        colors: [
+                          Colors.white,
+                          Colors.white,
+                          Colors.white.withValues(alpha: 0.12),
+                        ],
+                        stops: const [0.0, 0.9, 1.0],
+                      ).createShader(bounds);
+                    },
+                    blendMode: BlendMode.dstIn,
+                    child: Scrollbar(
+                      thumbVisibility: true,
+                      child: scrollBands,
+                    ),
+                  );
+                }
+
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    if (isNarrow)
+                    if (needsHorizontalScroll)
                       Padding(
                         padding: const EdgeInsets.only(bottom: 6, left: 4),
                         child: Row(
                           children: [
-                            Icon(Icons.swipe_left_rounded, size: 14, color: theme.accentColor),
+                            Icon(Icons.swipe_left_rounded,
+                                size: 14, color: theme.accentColor),
                             const SizedBox(width: 4),
                             Flexible(
                               child: Text(
                                 '左右滑动调节 10 频段全部声学参数',
-                                style: TextStyle(fontSize: 11, color: theme.textMuted),
+                                style: TextStyle(
+                                    fontSize: 11, color: theme.textMuted),
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                               ),
@@ -220,69 +352,14 @@ class EqualizerModal extends StatelessWidget {
                         ),
                       ),
                     RecessedWell(
-                      padding: const EdgeInsets.symmetric(vertical: 16, horizontal: 12),
+                      padding: EdgeInsets.symmetric(
+                        vertical: 16,
+                        horizontal: wellHorizontalPad,
+                      ),
                       borderRadius: MellowRadii.borderR20,
                       child: SizedBox(
                         height: 192,
-                        child: SingleChildScrollView(
-                          scrollDirection: Axis.horizontal,
-                          physics: isNarrow
-                              ? const BouncingScrollPhysics()
-                              : const NeverScrollableScrollPhysics(),
-                          child: ConstrainedBox(
-                            constraints: BoxConstraints(
-                              minWidth: constraints.maxWidth,
-                              maxWidth: isNarrow ? 540 : constraints.maxWidth,
-                            ),
-                            child: Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                              children: List.generate(10, (index) {
-                                final freq = EqualizerManager.frequencyBands[index];
-                                final gain = eq.bandGains[index];
-
-                                return Column(
-                                  children: [
-                                    Text(
-                                      '${gain > 0 ? '+' : ''}${gain.toStringAsFixed(0)}',
-                                      style: TextStyle(
-                                        fontSize: 11,
-                                        fontWeight: FontWeight.w600,
-                                        color: gain != 0 ? theme.accentColor : theme.textMuted,
-                                      ),
-                                    ),
-                                    Expanded(
-                                      child: RotatedBox(
-                                        quarterTurns: 3,
-                                        child: SliderTheme(
-                                          data: SliderTheme.of(context).copyWith(
-                                            trackHeight: 4,
-                                            activeTrackColor: eq.isEnabled
-                                                ? theme.accentColor
-                                                : theme.textMuted.withValues(alpha: 0.5),
-                                            inactiveTrackColor: isDark ? Colors.white12 : Colors.black12,
-                                            thumbColor: eq.isEnabled ? theme.accentColor : theme.textMuted,
-                                            overlayColor: theme.accentColor.withValues(alpha: 0.15),
-                                            thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
-                                          ),
-                                          child: Slider(
-                                            value: gain,
-                                            min: -12.0,
-                                            max: 12.0,
-                                            onChanged: (val) => eq.setBandGain(index, val),
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                    Text(
-                                      freq,
-                                      style: TextStyle(fontSize: 11, color: theme.textSecondary),
-                                    ),
-                                  ],
-                                );
-                              }),
-                            ),
-                          ),
-                        ),
+                        child: scrollBands,
                       ),
                     ),
                   ],
@@ -397,7 +474,10 @@ class EqualizerModal extends StatelessWidget {
       child: Dialog(
         backgroundColor: Colors.transparent,
         elevation: 0,
-        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 20),
+        insetPadding: EdgeInsets.symmetric(
+          horizontal: isCompactScreen ? 10 : 16,
+          vertical: isCompactScreen ? 16 : 20,
+        ),
         child: ConstrainedBox(
           constraints: BoxConstraints(
             maxWidth: 740,

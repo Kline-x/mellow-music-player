@@ -290,12 +290,26 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('主动切换播放音源'), findsOneWidget);
-      expect(find.text('六音无损 · 聚合解析源'), findsOneWidget);
-      expect(find.text('Huibq · 全能无损源'), findsOneWidget);
-      expect(find.text('ikun · 高并发加速源'), findsOneWidget);
+      expect(find.text('酷我音乐 · 公开直连源'), findsOneWidget);
+      expect(find.text('网易云音乐 · 在线直连源'), findsOneWidget);
+      expect(find.text('Apple iTunes · 30s 试听通道'), findsOneWidget);
       expect(find.text('落雪官方 · 多平台聚合直连源'), findsNothing);
-      expect(find.text('酷我音乐 · 高保真源'), findsOneWidget);
-      expect(find.text('网易云音乐 · 在线源'), findsOneWidget);
+
+      final switcherScrollable = find
+          .descendant(
+            of: find.byType(SourceSwitcherModal),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.text('ikun · 模板占位源'),
+        180,
+        scrollable: switcherScrollable,
+      );
+      expect(find.text('六音无损 · 模板占位源'), findsOneWidget);
+      expect(find.text('Huibq · 模板占位源'), findsOneWidget);
+      expect(find.text('ikun · 模板占位源'), findsOneWidget);
+      expect(find.text('未配置端点 · 模板'), findsWidgets);
     });
 
     testWidgets('DesktopSearchView 分类 Tab 点击能够平滑切换当前选中态', (tester) async {

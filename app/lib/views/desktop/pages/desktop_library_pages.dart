@@ -1,4 +1,5 @@
 import 'dart:io' show Directory, Platform;
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -14,6 +15,7 @@ import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
 import '../../common/modals.dart';
 import 'desktop_song_table_view.dart';
+import 'desktop_toplist_detail_page.dart';
 
 /// 7. 我喜欢的音乐 (FavoriteView - 单一 CustomScrollView + SliverFixedExtentList 虚拟化)
 class DesktopFavoriteView extends StatelessWidget {
@@ -129,20 +131,235 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
   String _detailFilter = '';
   final TextEditingController _detailSearchCtrl = TextEditingController();
   final FocusNode _detailSearchFocus = FocusNode();
+  final ScrollController _detailScrollCtrl = ScrollController();
+  final Map<String, List<Track>> _hydratedTracksMap = {};
+  final Map<String, int> _hydratedOffsetMap = {};
+  bool _isLoadingMoreDetail = false;
+  int _appendSessionToken = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _detailScrollCtrl.addListener(_onDetailScroll);
+  }
 
   @override
   void dispose() {
+    _appendSessionToken++;
+    _detailScrollCtrl.removeListener(_onDetailScroll);
+    _detailScrollCtrl.dispose();
     _detailSearchCtrl.dispose();
     _detailSearchFocus.dispose();
     super.dispose();
   }
 
+  List<Track> _resolvedDetailTracks(ImportedPlaylist pl) {
+    final hydrated = _hydratedTracksMap[pl.id];
+    if (hydrated == null || hydrated.length < pl.tracks.length) {
+      final merged = List<Track>.from(pl.tracks);
+      if (hydrated != null && hydrated.isNotEmpty) {
+        final existing = merged.map((t) => t.id).toSet();
+        for (final t in hydrated) {
+          if (existing.add(t.id)) merged.add(t);
+        }
+      }
+      _hydratedTracksMap[pl.id] = merged;
+      return merged;
+    }
+    return hydrated;
+  }
+
+  int _resolvedDetailOffset(ImportedPlaylist pl) {
+    return _hydratedOffsetMap.putIfAbsent(
+      pl.id,
+      () => computeInitialLoadedTrackOffset(
+        pl.allTrackIds,
+        _resolvedDetailTracks(pl),
+      ),
+    );
+  }
+
+  bool _hasMoreDetailTracks(ImportedPlaylist pl) {
+    return pl.allTrackIds.isNotEmpty &&
+        _resolvedDetailOffset(pl) < pl.allTrackIds.length;
+  }
+
+  void _onDetailScroll() {
+    if (_openedPlaylistId == null || _isLoadingMoreDetail) return;
+    if (!_detailScrollCtrl.hasClients) return;
+    if (_detailScrollCtrl.position.pixels <
+        _detailScrollCtrl.position.maxScrollExtent - 300) {
+      return;
+    }
+    final player = context.read<AudioPlayerService>();
+    final activePl = player.importedPlaylists
+        .where((p) => p.id == _openedPlaylistId)
+        .firstOrNull;
+    if (activePl != null && _hasMoreDetailTracks(activePl)) {
+      _loadMoreDetailTracks(activePl);
+    }
+  }
+
+  void _checkAndAutoFillDetailViewport(ImportedPlaylist pl) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _openedPlaylistId != pl.id) return;
+      if (_isLoadingMoreDetail || !_hasMoreDetailTracks(pl)) return;
+      if (_detailScrollCtrl.hasClients &&
+          _detailScrollCtrl.position.maxScrollExtent <= 100) {
+        _loadMoreDetailTracks(pl);
+      }
+    });
+  }
+
+  Future<void> _loadMoreDetailTracks(ImportedPlaylist pl) async {
+    if (_isLoadingMoreDetail || !_hasMoreDetailTracks(pl)) return;
+    final start = _resolvedDetailOffset(pl);
+    final end = (start + 50 < pl.allTrackIds.length)
+        ? start + 50
+        : pl.allTrackIds.length;
+    if (start >= end) return;
+    final batchIds = pl.allTrackIds.sublist(start, end);
+    if (batchIds.isEmpty) return;
+
+    setState(() => _isLoadingMoreDetail = true);
+    try {
+      final newTracks = await OnlineMusicService.fetchTracksByIds(
+        batchIds,
+        defaultCover: pl.coverUrl,
+      );
+      if (!mounted) return;
+      _hydratedOffsetMap[pl.id] = start + batchIds.length;
+      final currentList = _resolvedDetailTracks(pl);
+      final existingIds = currentList.map((t) => t.id).toSet();
+      final uniqueNew =
+          newTracks.where((t) => !existingIds.contains(t.id)).toList();
+      setState(() {
+        currentList.addAll(uniqueNew);
+        _isLoadingMoreDetail = false;
+      });
+      if (newTracks.isNotEmpty) {
+        _checkAndAutoFillDetailViewport(pl);
+      }
+    } catch (_) {
+      if (mounted) setState(() => _isLoadingMoreDetail = false);
+    }
+  }
+
+  Future<void> _loadAllRemainingDetailTracks(ImportedPlaylist pl) async {
+    if (_isLoadingMoreDetail || !_hasMoreDetailTracks(pl)) return;
+    setState(() => _isLoadingMoreDetail = true);
+    var offset = _resolvedDetailOffset(pl);
+    try {
+      while (offset < pl.allTrackIds.length && mounted) {
+        final end = (offset + 50 < pl.allTrackIds.length)
+            ? offset + 50
+            : pl.allTrackIds.length;
+        if (offset >= end) break;
+        final batchIds = pl.allTrackIds.sublist(offset, end);
+        if (batchIds.isEmpty) break;
+        offset += batchIds.length;
+        final newTracks = await OnlineMusicService.fetchTracksByIds(
+          batchIds,
+          defaultCover: pl.coverUrl,
+        );
+        if (!mounted) break;
+        _hydratedOffsetMap[pl.id] = offset;
+        if (newTracks.isEmpty) break;
+        final currentList = _resolvedDetailTracks(pl);
+        final existingIds = currentList.map((t) => t.id).toSet();
+        final uniqueNew =
+            newTracks.where((t) => !existingIds.contains(t.id)).toList();
+        if (uniqueNew.isNotEmpty) {
+          setState(() {
+            currentList.addAll(uniqueNew);
+          });
+        }
+      }
+    } catch (_) {}
+    if (mounted) setState(() => _isLoadingMoreDetail = false);
+  }
+
+  void _playPlaylistFullUnclipped(
+    AudioPlayerService player,
+    ImportedPlaylist pl, {
+    int startIndex = 0,
+  }) {
+    final currentList = _resolvedDetailTracks(pl);
+    if (currentList.isEmpty && pl.allTrackIds.isEmpty) return;
+    if (currentList.isNotEmpty) {
+      player.playPlaylist(currentList, startIndex: startIndex);
+    }
+    if (!_hasMoreDetailTracks(pl)) return;
+
+    final token = ++_appendSessionToken;
+    final startOffset = _resolvedDetailOffset(pl);
+    Future.microtask(() async {
+      try {
+        var currentOffset = startOffset;
+        final queuedIds = player.playlist.map((t) => t.id).toSet();
+        var started = currentList.isNotEmpty;
+        while (currentOffset < pl.allTrackIds.length &&
+            token == _appendSessionToken &&
+            !player.isDisposed) {
+          final end = (currentOffset + 50 < pl.allTrackIds.length)
+              ? currentOffset + 50
+              : pl.allTrackIds.length;
+          if (currentOffset >= end) break;
+          final batchIds = pl.allTrackIds.sublist(currentOffset, end);
+          if (batchIds.isEmpty) break;
+          currentOffset += batchIds.length;
+          final newTracks = await OnlineMusicService.fetchTracksByIds(
+            batchIds,
+            defaultCover: pl.coverUrl,
+          );
+          if (token != _appendSessionToken || player.isDisposed) break;
+          if (mounted) {
+            final prevOff = _hydratedOffsetMap[pl.id] ?? 0;
+            if (currentOffset > prevOff) {
+              _hydratedOffsetMap[pl.id] = currentOffset;
+            }
+          }
+          if (newTracks.isEmpty) break;
+          if (!started) {
+            started = true;
+            player.playPlaylist(newTracks, startIndex: 0);
+            queuedIds.addAll(newTracks.map((t) => t.id));
+          } else {
+            final toAppend =
+                newTracks.where((t) => queuedIds.add(t.id)).toList();
+            if (toAppend.isNotEmpty) {
+              player.appendPlaylist(toAppend);
+            }
+          }
+          if (mounted) {
+            final list = _resolvedDetailTracks(pl);
+            final existingIds = list.map((t) => t.id).toSet();
+            final uiNew =
+                newTracks.where((t) => !existingIds.contains(t.id)).toList();
+            if (uiNew.isNotEmpty) {
+              setState(() => list.addAll(uiNew));
+            }
+          }
+        }
+      } catch (_) {}
+    });
+  }
+
   void _openPlaylistDetail(ImportedPlaylist pl) {
     _detailSearchCtrl.clear();
+    _hydratedTracksMap.putIfAbsent(pl.id, () => List<Track>.from(pl.tracks));
+    _hydratedOffsetMap.putIfAbsent(
+      pl.id,
+      () => computeInitialLoadedTrackOffset(
+        pl.allTrackIds,
+        _hydratedTracksMap[pl.id]!,
+      ),
+    );
     setState(() {
       _openedPlaylistId = pl.id;
       _detailFilter = '';
     });
+    _checkAndAutoFillDetailViewport(pl);
   }
 
   void _closePlaylistDetail() {
@@ -167,113 +384,56 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
     );
   }
 
-  void _showClearConfirmDialog(BuildContext context, ImportedPlaylist pl) {
+  Future<void> _showClearConfirmDialog(
+      BuildContext context, ImportedPlaylist pl) async {
     final player = context.read<AudioPlayerService>();
-    final theme = context.read<ThemeProvider>();
-
-    showDialog(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.transparent,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 380),
-          child: SoftCard(
-            padding: const EdgeInsets.all(22),
-            borderRadius: MellowRadii.borderR24,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('确认清空歌单曲目？', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: theme.textPrimary)),
-                const SizedBox(height: 10),
-                Text(
-                  '将移除「${pl.title}」内的全部 ${pl.tracks.length} 首曲目，歌单壳体保留。',
-                  style: TextStyle(fontSize: 13, color: theme.textMuted),
-                ),
-                const SizedBox(height: 20),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Wrap(
-                    spacing: 10,
-                    runSpacing: 8,
-                    children: [
-                      SoftButton(label: '取消', onTap: () => Navigator.of(ctx).pop()),
-                      SoftButton(
-                        label: '确认清空',
-                        icon: Icons.cleaning_services_rounded,
-                        isActive: true,
-                        onTap: () {
-                          final snapshotTracks = List<Track>.from(pl.tracks);
-                          for (final t in snapshotTracks) {
-                            player.removeTrackFromPlaylist(pl.id, t.id);
-                          }
-                          Navigator.of(ctx).pop();
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('已清空歌单「${pl.title}」全部曲目')),
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
+    final confirmed = await MellowConfirmModal.show(
+      context,
+      title: '确认清空歌单曲目？',
+      message: '将移除「${pl.title}」内的全部 ${pl.tracks.length} 首曲目，歌单壳体保留。',
+      confirmLabel: '确认清空',
+      icon: Icons.cleaning_services_rounded,
+      isDanger: true,
+    );
+    if (!confirmed || !context.mounted) return;
+    final snapshotTracks = List<Track>.from(pl.tracks);
+    for (final t in snapshotTracks) {
+      player.removeTrackFromPlaylist(pl.id, t.id);
+    }
+    _hydratedTracksMap.remove(pl.id);
+    _hydratedOffsetMap.remove(pl.id);
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已清空歌单「${pl.title}」全部曲目'),
+        behavior: SnackBarBehavior.floating,
+        margin: mellowDialogSafeMargin(context),
       ),
     );
   }
 
-  void _showDeleteConfirmDialog(BuildContext context, ImportedPlaylist pl) {
+  Future<void> _showDeleteConfirmDialog(
+      BuildContext context, ImportedPlaylist pl) async {
     final player = context.read<AudioPlayerService>();
-    final theme = context.read<ThemeProvider>();
-
-    showDialog(
-      context: context,
-      builder: (ctx) => Dialog(
-        backgroundColor: Colors.transparent,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 380),
-          child: SoftCard(
-            padding: const EdgeInsets.all(22),
-            borderRadius: MellowRadii.borderR24,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text('确认删除歌单？', style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold, color: theme.textPrimary)),
-                const SizedBox(height: 10),
-                Text('删除歌单「${pl.title}」不会影响歌曲原文件或收藏记录。', style: TextStyle(fontSize: 13, color: theme.textMuted)),
-                const SizedBox(height: 20),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: Wrap(
-                    spacing: 10,
-                    runSpacing: 8,
-                    children: [
-                      SoftButton(label: '取消', onTap: () => Navigator.of(ctx).pop()),
-                      SoftButton(
-                        label: '确认删除',
-                        icon: Icons.delete_outline_rounded,
-                        isActive: true,
-                        onTap: () {
-                          player.deletePlaylist(pl.id);
-                          if (_openedPlaylistId == pl.id) {
-                            _closePlaylistDetail();
-                          }
-                          Navigator.of(ctx).pop();
-                          ScaffoldMessenger.of(context).showSnackBar(
-                            SnackBar(content: Text('已删除歌单「${pl.title}」')),
-                          );
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ],
-            ),
-          ),
-        ),
+    final confirmed = await MellowConfirmModal.show(
+      context,
+      title: '确认删除歌单？',
+      message: '删除歌单「${pl.title}」不会影响歌曲原文件或收藏记录。',
+      confirmLabel: '确认删除',
+      icon: Icons.delete_outline_rounded,
+      isDanger: true,
+    );
+    if (!confirmed || !context.mounted) return;
+    player.deletePlaylist(pl.id);
+    _hydratedTracksMap.remove(pl.id);
+    _hydratedOffsetMap.remove(pl.id);
+    if (_openedPlaylistId == pl.id) {
+      _closePlaylistDetail();
+    }
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text('已删除歌单「${pl.title}」'),
+        behavior: SnackBarBehavior.floating,
+        margin: mellowDialogSafeMargin(context),
       ),
     );
   }
@@ -283,7 +443,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
     final theme = context.watch<ThemeProvider>();
     final player = context.read<AudioPlayerService>();
 
-    return Selector<AudioPlayerService, List<({String id, String title, String desc, int count, List<String> trackIds})>>(
+    return Selector<AudioPlayerService, List<({String id, String title, String desc, int count, int allIdsLen, List<String> trackIds})>>(
       selector: (_, p) => p.importedPlaylists
           .map(
             (pl) => (
@@ -291,6 +451,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
               title: pl.title,
               desc: pl.description,
               count: pl.trackCount,
+              allIdsLen: pl.allTrackIds.length,
               trackIds: pl.tracks.map((t) => t.id).toList(growable: false),
             ),
           )
@@ -304,6 +465,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
               a.title != b.title ||
               a.desc != b.desc ||
               a.count != b.count ||
+              a.allIdsLen != b.allIdsLen ||
               !listEquals(a.trackIds, b.trackIds)) {
             return true;
           }
@@ -519,7 +681,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
                     ),
                     const SizedBox(height: 4),
                     Text(
-                      '包含 ${pl.trackCount} 首完整音轨 · ${pl.description}',
+                      '包含 ${math.max(pl.trackCount, math.max(pl.allTrackIds.length, pl.tracks.length))} 首完整音轨 · ${pl.description}',
                       style: TextStyle(fontSize: 12.5, color: theme.textMuted),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
@@ -543,7 +705,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
                     icon: Icons.play_arrow_rounded,
                     isActive: true,
                     isPill: true,
-                    onTap: () => player.playPlaylist(pl.tracks),
+                    onTap: () => _playPlaylistFullUnclipped(player, pl),
                   ),
                   const SizedBox(width: 8),
                   PopupMenuButton<String>(
@@ -660,14 +822,14 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
                 ),
               ),
             ),
-          if (pl.tracks.length > 5) ...[
+          if (math.max(pl.trackCount, math.max(pl.allTrackIds.length, pl.tracks.length)) > 5) ...[
             const SizedBox(height: 6),
             Padding(
               padding: const EdgeInsets.only(left: 8),
               child: InkWell(
                 onTap: () => _openPlaylistDetail(pl),
                 child: Text(
-                  '还有 ${pl.tracks.length - 5} 首曲目 · 点击进入完整歌单详情页管理全部曲目 >',
+                  '还有 ${math.max(pl.trackCount, math.max(pl.allTrackIds.length, pl.tracks.length)) - 5} 首曲目 · 点击进入完整歌单详情页管理全部曲目 >',
                   style: TextStyle(fontSize: 11.5, color: theme.accentColor, fontWeight: FontWeight.w500),
                 ),
               ),
@@ -678,7 +840,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
     );
   }
 
-  /// 桌面端自建/导入歌单完整详情页（支持整单播放、改名、单曲移出、加歌、清空与虚拟化长列表）
+  /// 桌面端自建/导入歌单完整详情页（支持整单播放、大型外部歌单 allTrackIds 滚动懒加载、改名、单曲移出、加歌、清空与虚拟化长列表）
   Widget _buildPlaylistDetailView(
     BuildContext context,
     ThemeProvider theme,
@@ -686,9 +848,17 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
     ImportedPlaylist pl,
   ) {
     final isDark = theme.isDarkMode;
+    final allTracks = _resolvedDetailTracks(pl);
+    final totalDisplay = math.max(
+      pl.trackCount,
+      math.max(pl.allTrackIds.length, allTracks.length),
+    );
+    final hasMore = _hasMoreDetailTracks(pl);
+    final loadedOffset = _resolvedDetailOffset(pl);
+
     final filteredTracks = _detailFilter.trim().isEmpty
-        ? pl.tracks
-        : pl.tracks.where((t) {
+        ? allTracks
+        : allTracks.where((t) {
             final q = _detailFilter.trim().toLowerCase();
             return t.title.toLowerCase().contains(q) ||
                 t.artist.toLowerCase().contains(q) ||
@@ -698,19 +868,29 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
     return Material(
       color: Colors.transparent,
       child: DesktopSongTableView(
+        scrollController: _detailScrollCtrl,
         tracks: filteredTracks,
         padding: const EdgeInsets.fromLTRB(32, 20, 32, 128),
         emptyMessage: _detailFilter.isNotEmpty
             ? '未筛选到匹配的曲目'
             : '当前歌单为空，点击上方“添加歌曲”即可收入您喜爱的音乐',
         onIndexTap: (idx) {
-          player.playPlaylist(filteredTracks, startIndex: idx);
+          if (_detailFilter.trim().isEmpty && hasMore) {
+            _playPlaylistFullUnclipped(player, pl, startIndex: idx);
+          } else {
+            player.playPlaylist(filteredTracks, startIndex: idx);
+          }
         },
         onRemoveTrack: (track, _) {
+          _hydratedTracksMap[pl.id]?.removeWhere((t) => t.id == track.id);
           player.removeTrackFromPlaylist(pl.id, track.id);
           ScaffoldMessenger.of(context).hideCurrentSnackBar();
           ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(content: Text('已从歌单「${pl.title}」移出「${track.title}」')),
+            SnackBar(
+              content: Text('已从歌单「${pl.title}」移出「${track.title}」'),
+              behavior: SnackBarBehavior.floating,
+              margin: mellowDialogSafeMargin(context),
+            ),
           );
         },
         headerSlivers: [
@@ -778,7 +958,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
                                   ),
                                 ),
                                 Text(
-                                  '共 ${pl.tracks.length} 首曲目',
+                                  '共 $totalDisplay 首曲目',
                                   style: TextStyle(fontSize: 12, color: theme.textMuted),
                                 ),
                               ],
@@ -807,11 +987,13 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
                               runSpacing: 8,
                               children: [
                                 SoftButton(
-                                  label: '播放全部 (${pl.tracks.length}首)',
+                                  label: '播放全部 ($totalDisplay首)',
                                   icon: Icons.play_arrow_rounded,
                                   isActive: true,
                                   isPill: true,
-                                  onTap: pl.tracks.isEmpty ? null : () => player.playPlaylist(pl.tracks),
+                                  onTap: (allTracks.isEmpty && pl.allTrackIds.isEmpty)
+                                      ? null
+                                      : () => _playPlaylistFullUnclipped(player, pl),
                                 ),
                                 SoftButton(
                                   label: '添加歌曲',
@@ -829,7 +1011,7 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
                                   label: '清空歌单',
                                   icon: Icons.cleaning_services_rounded,
                                   isPill: true,
-                                  onTap: pl.tracks.isEmpty ? null : () => _showClearConfirmDialog(context, pl),
+                                  onTap: allTracks.isEmpty ? null : () => _showClearConfirmDialog(context, pl),
                                 ),
                               ],
                             ),
@@ -847,7 +1029,9 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
                     Expanded(
                       child: Text(
                         _detailFilter.isEmpty
-                            ? '歌单曲目列表 (${pl.tracks.length})'
+                            ? (hasMore
+                                ? '歌单曲目列表 (已呈现 ${allTracks.length} 首 · 共 $totalDisplay 首)'
+                                : '歌单曲目列表 (${allTracks.length})')
                             : '筛选结果 (${filteredTracks.length})',
                         style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold, color: theme.textPrimary),
                         maxLines: 1,
@@ -906,6 +1090,71 @@ class _DesktopImportedPlaylistsViewState extends State<DesktopImportedPlaylistsV
               ],
             ),
           ),
+        ],
+        footerSlivers: [
+          if (_isLoadingMoreDetail)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 22),
+                child: Center(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                            strokeWidth: 2, color: theme.accentColor),
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        '正在懒加载歌单曲目... (已呈现 ${allTracks.length} / $totalDisplay 首)',
+                        style: TextStyle(fontSize: 12, color: theme.textMuted),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else if (hasMore)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 20),
+                child: Center(
+                  child: Wrap(
+                    spacing: 14,
+                    runSpacing: 8,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    children: [
+                      Text(
+                        '已加载 ${allTracks.length} 首 · 还有 ${pl.allTrackIds.length - loadedOffset} 首待加载',
+                        style: TextStyle(fontSize: 12, color: theme.textMuted),
+                      ),
+                      SoftButton(
+                        label: '立即加载全部',
+                        icon: Icons.download_rounded,
+                        isPill: true,
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 14, vertical: 7),
+                        onTap: () => _loadAllRemainingDetailTracks(pl),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            )
+          else if (pl.allTrackIds.isNotEmpty && allTracks.isNotEmpty)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 24),
+                child: Center(
+                  child: Text(
+                    '已完整加载全部 ${allTracks.length} 首曲目',
+                    style: TextStyle(fontSize: 12, color: theme.textMuted),
+                  ),
+                ),
+              ),
+            ),
         ],
       ),
     );
@@ -1345,15 +1594,25 @@ class _LocalTrackRow extends StatelessWidget {
                         ),
                 ),
                 const SizedBox(width: 8),
-                ClipRRect(
-                  borderRadius: BorderRadius.circular(8),
-                  child: Container(
-                    width: 44,
-                    height: 44,
-                    color: theme.accentColor.withValues(alpha: 0.1),
-                    child: const Icon(Icons.music_note_rounded, color: Colors.white70),
-                  ),
-                ),
+                track.coverUrl.trim().isNotEmpty
+                    ? MellowImage(
+                        url: track.coverUrl,
+                        width: 44,
+                        height: 44,
+                        borderRadius: BorderRadius.circular(8),
+                      )
+                    : ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: Container(
+                          width: 44,
+                          height: 44,
+                          color: theme.accentColor.withValues(alpha: 0.12),
+                          child: Icon(
+                            Icons.music_note_rounded,
+                            color: theme.accentColor,
+                          ),
+                        ),
+                      ),
                 const SizedBox(width: 14),
                 Expanded(
                   flex: 3,

@@ -25,7 +25,14 @@ class DesktopSourceManagerView extends StatelessWidget {
         final allSources = engine.sources.where((s) => s.id != 'mellow' && s.id != 'lx_official_builtin').toList();
         final builtinSources = allSources.where((s) => s.isBuiltIn).toList();
         final customSources = allSources.where((s) => !s.isBuiltIn).toList();
-        final enabledCount = allSources.where((s) => s.isEnabled).length;
+        final readyCount = allSources.where((s) {
+          if (!s.isEnabled) return false;
+          final drv = engine.getDriver(s.id);
+          if (drv is LxCustomScriptDriver) {
+            return !drv.isTemplatePlaceholder;
+          }
+          return !s.isTemplatePlaceholder;
+        }).length;
         final effectiveDriver = (engine.activeSourceId != 'mellow' && engine.activeSourceId != 'lx_official_builtin')
             ? engine.drivers[engine.activeSourceId]
             : engine.drivers['lx_sixyin'];
@@ -174,7 +181,7 @@ class DesktopSourceManagerView extends StatelessWidget {
                                     const SizedBox(width: 8),
                                     const Flexible(
                                       child: Text(
-                                        '脚本静态安全校验已启用',
+                                        'JS 沙箱与安全代理已启用',
                                         style: TextStyle(
                                           fontSize: 13,
                                           fontWeight: FontWeight.bold,
@@ -187,7 +194,7 @@ class DesktopSourceManagerView extends StatelessWidget {
                                 ),
                                 const SizedBox(height: 8),
                                 Text(
-                                  '支持落雪规范脚本与 Alger 声明式音源配置，自动解析 API 端点进行全网音频流调度。',
+                                  '支持 ${LxCustomScriptDriver.executionModeLabel} 与 Alger 声明式配置；未配置端点的示例模板将明确标注占位状态。',
                                   style: TextStyle(fontSize: 11.5, color: theme.textMuted),
                                 ),
                                 const Divider(height: 18),
@@ -209,9 +216,9 @@ class DesktopSourceManagerView extends StatelessWidget {
                                 Row(
                                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                   children: [
-                                    Text('音源就绪状态:', style: TextStyle(fontSize: 12, color: theme.textSecondary)),
+                                    Text('真实可用主源:', style: TextStyle(fontSize: 12, color: theme.textSecondary)),
                                     Text(
-                                      '$enabledCount / ${allSources.length} 就绪',
+                                      '$readyCount / ${allSources.length} 真就绪',
                                       style: TextStyle(fontSize: 12, fontWeight: FontWeight.bold, color: theme.textPrimary),
                                     ),
                                   ],
@@ -261,7 +268,7 @@ class DesktopSourceManagerView extends StatelessWidget {
                           ),
                         ),
                         Text(
-                          '落雪社区 API 协议驱动 · 原生沙箱安全调度',
+                          LxCustomScriptDriver.executionModeLabel,
                           style: TextStyle(fontSize: 12, color: theme.textMuted),
                         ),
                       ],
@@ -376,6 +383,12 @@ class DesktopSourceManagerView extends StatelessWidget {
   }) {
     final isActive = engine.activeSourceId == meta.id;
     final isEnabled = meta.isEnabled;
+    final driver = engine.getDriver(meta.id);
+    final customDriver = driver is LxCustomScriptDriver ? driver : null;
+    final isPlaceholder = meta.isTemplatePlaceholder ||
+        (customDriver?.isTemplatePlaceholder ?? false);
+    final isSandboxActive = customDriver?.isSandboxInited ?? false;
+    final canActivateAsPrimary = isEnabled && !isPlaceholder;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -448,16 +461,39 @@ class DesktopSourceManagerView extends StatelessWidget {
                             ],
                           ),
                         ),
-                      if (isCustom)
+                      if (isPlaceholder)
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
                           decoration: BoxDecoration(
-                            color: Colors.green.withValues(alpha: 0.12),
+                            color: Colors.orange.withValues(alpha: 0.14),
                             borderRadius: MellowRadii.borderPill,
                           ),
-                          child: const Text(
-                            '原生协议驱动',
-                            style: TextStyle(fontSize: 10.5, color: Colors.green, fontWeight: FontWeight.bold),
+                          child: Text(
+                            '未配端点 · 模板占位',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: Colors.orange.shade800,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        )
+                      else if (isCustom)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: (isSandboxActive ? Colors.green : Colors.teal)
+                                .withValues(alpha: 0.12),
+                            borderRadius: MellowRadii.borderPill,
+                          ),
+                          child: Text(
+                            isSandboxActive
+                                ? 'globalThis.lx JS 沙箱'
+                                : '端点 / 声明式驱动',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              color: isSandboxActive ? Colors.green : Colors.teal,
+                              fontWeight: FontWeight.bold,
+                            ),
                           ),
                         )
                       else
@@ -481,6 +517,17 @@ class DesktopSourceManagerView extends StatelessWidget {
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(fontSize: 12, color: theme.textSecondary),
                   ),
+                  if (isPlaceholder) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '尚未配置真实 API 端点，仅作模板占位示例；请导入社区真实脚本后再参与解析。',
+                      style: TextStyle(
+                        fontSize: 11,
+                        color: Colors.orange.shade800,
+                        fontWeight: FontWeight.w500,
+                      ),
+                    ),
+                  ],
                   const SizedBox(height: 6),
                   Wrap(
                     spacing: 6,
@@ -525,8 +572,12 @@ class DesktopSourceManagerView extends StatelessWidget {
                         SnackBar(
                           content: Text(ok
                               ? '「${meta.name}」连通正常，响应耗时: ${sw.elapsedMilliseconds}ms'
-                              : '「${meta.name}」检测超时或端点未就绪'),
+                              : (isPlaceholder
+                                  ? '「${meta.name}」未配置有效端点（模板占位不可用）'
+                                  : '「${meta.name}」检测超时或端点未就绪')),
                           backgroundColor: ok ? Colors.teal.shade700 : Colors.redAccent.shade400,
+                          behavior: SnackBarBehavior.floating,
+                          margin: mellowDialogSafeMargin(context),
                         ),
                       );
                     }
@@ -535,19 +586,29 @@ class DesktopSourceManagerView extends StatelessWidget {
                 if (!isActive) ...[
                   const SizedBox(width: 8),
                   SoftButton(
-                    label: '设为主源',
-                    icon: Icons.star_border_rounded,
+                    label: isPlaceholder ? '未配端点' : '设为主源',
+                    icon: isPlaceholder
+                        ? Icons.block_rounded
+                        : Icons.star_border_rounded,
                     isPill: true,
-                    onTap: isEnabled
+                    onTap: canActivateAsPrimary
                         ? () {
                             try {
                               engine.setActiveSource(meta.id);
                               ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('主音源已切换为「${meta.name}」')),
+                                SnackBar(
+                                  content: Text('主音源已切换为「${meta.name}」'),
+                                  behavior: SnackBarBehavior.floating,
+                                  margin: mellowDialogSafeMargin(context),
+                                ),
                               );
                             } catch (e) {
                               ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(content: Text('切换失败: $e')),
+                                SnackBar(
+                                  content: Text('切换失败: $e'),
+                                  behavior: SnackBarBehavior.floating,
+                                  margin: mellowDialogSafeMargin(context),
+                                ),
                               );
                             }
                           }
@@ -611,30 +672,24 @@ class DesktopSourceManagerView extends StatelessWidget {
     LxSourceMetadata meta,
     LxSourceEngine engine,
   ) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (ctx) => AlertDialog(
-        title: const Text('卸载自定义音源'),
-        content: Text('确定要卸载并移除外部音源脚本「${meta.name}」吗？此操作无法撤销。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(ctx).pop(false),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: Colors.redAccent),
-            onPressed: () => Navigator.of(ctx).pop(true),
-            child: const Text('确认卸载'),
-          ),
-        ],
-      ),
+    final confirmed = await MellowConfirmModal.show(
+      context,
+      title: '卸载自定义音源',
+      message: '确定要卸载并移除外部音源脚本「${meta.name}」吗？此操作无法撤销。',
+      confirmLabel: '确认卸载',
+      isDanger: true,
+      icon: Icons.delete_outline_rounded,
     );
 
-    if (confirmed == true) {
+    if (confirmed) {
       engine.unregisterDriver(meta.id);
       if (context.mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(content: Text('已成功卸载音源「${meta.name}」')),
+          SnackBar(
+            content: Text('已成功卸载音源「${meta.name}」'),
+            behavior: SnackBarBehavior.floating,
+            margin: mellowDialogSafeMargin(context),
+          ),
         );
       }
     }

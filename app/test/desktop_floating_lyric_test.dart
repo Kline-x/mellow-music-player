@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
 import 'package:mellow_music/core/audio/player_backend.dart';
+import 'package:mellow_music/core/audio/track_model.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/core/window/desktop_floating_lyric_service.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
@@ -125,7 +126,20 @@ void main() {
     testWidgets('悬浮歌词独立渲染与双行歌词随进度动态演算', (tester) async {
       final backend = InMemoryAudioPlayerBackend();
       final player = AudioPlayerService(backend: backend);
+      addTearDown(player.dispose);
       final theme = ThemeProvider();
+
+      // 预设曲库已剥离模拟歌词，使用独立测试 ID 构造带真实时间轴歌词的曲目
+      final injectedTrack = mockPresetTracks.first.copyWith(
+        id: 'test_floating_lyric_track_001',
+        audioUrl: 'https://music.126.net/mock/floating_lyric.mp3',
+        lyrics: const [
+          LyricLine(time: Duration.zero, text: '测试主歌词 · 第一行春风拂面'),
+          LyricLine(time: Duration(seconds: 12), text: '测试主歌词 · 第二行夜色温柔'),
+          LyricLine(time: Duration(seconds: 24), text: '测试主歌词 · 第三行余音袅袅'),
+        ],
+      );
+      player.playPlaylist([injectedTrack, mockPresetTracks[1]]);
 
       bool closed = false;
 
@@ -147,7 +161,7 @@ void main() {
 
       await tester.pumpAndSettle();
 
-      // 1. 验证默认第一行歌词正确显示
+      // 1. 验证注入曲目的双行歌词正确显示
       final track = player.currentTrack!;
       expect(track.lyrics.isNotEmpty, isTrue);
       expect(find.text(track.lyrics[0].text), findsOneWidget);
@@ -159,6 +173,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text(track.lyrics[1].text), findsOneWidget);
+      expect(find.text(track.lyrics[2].text), findsOneWidget);
 
       // 3. 验证关闭回调未被触发
       expect(closed, isFalse);
@@ -167,6 +182,7 @@ void main() {
     testWidgets('悬浮歌词控制栏按钮 (播放/切歌/置顶/锁定/字号) 交互联动', (tester) async {
       final backend = InMemoryAudioPlayerBackend();
       final player = AudioPlayerService(backend: backend);
+      addTearDown(player.dispose);
       final theme = ThemeProvider();
 
       bool closed = false;

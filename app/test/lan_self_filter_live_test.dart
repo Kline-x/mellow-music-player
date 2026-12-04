@@ -1,8 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/core/sync/lan_sync_service.dart';
 
 void main() {
   test('局域网协同扫描真实网卡与 IP 集合剔除验证', () async {
+    SharedPreferences.setMockInitialValues({});
+    await StorageService.instance.init();
+
     final ip = await LanSyncService.getLocalIPv4();
     final allLocalIps = await LanSyncService.getAllLocalIPv4s();
     expect(allLocalIps.contains('127.0.0.1'), isTrue);
@@ -10,7 +15,19 @@ void main() {
     expect(allLocalIps.contains(ip), isTrue);
 
     final service = LanSyncService.instance;
-    expect(service.server.deviceId.startsWith('mellow-'), isTrue);
+    final uuidV4Pattern = RegExp(
+      r'^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$',
+    );
+    expect(service.server.deviceId, isNotEmpty);
+    expect(
+      uuidV4Pattern.hasMatch(service.server.deviceId) ||
+          service.server.deviceId.startsWith('mellow-'),
+      isTrue,
+    );
+    // 验证 StorageService 持久化提供的设备 ID 非空且多次读取稳定一致
+    final persistedId = StorageService.instance.getDeviceId();
+    expect(persistedId, matches(uuidV4Pattern));
+    expect(StorageService.instance.getDeviceId(), equals(persistedId));
 
     // 模拟构造发现设备列表（含本机多个 IP 与远端机器）
     final mockDevices = [

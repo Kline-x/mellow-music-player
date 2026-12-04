@@ -13,18 +13,6 @@ import '../../core/audio/audio_player_service.dart';
 import '../../core/audio/track_model.dart';
 import '../common/modals.dart';
 
-ValueListenable<Duration>? _resolveLyricPositionListenable(
-    AudioPlayerService player) {
-  try {
-    final dynamic dyn = player;
-    final dynamic candidate = dyn.positionListenable;
-    if (candidate is ValueListenable<Duration>) {
-      return candidate;
-    }
-  } catch (_) {}
-  return null;
-}
-
 /// 桌面端巨幕沉浸动效大屏歌词 (MusicFull)
 class DesktopFullscreenLyricsView extends StatefulWidget {
   final VoidCallback onClose;
@@ -494,8 +482,12 @@ class _DesktopFullscreenLyricsViewState
     ThemeProvider theme,
     bool isDark,
   ) {
-    return Row(
-      mainAxisAlignment: MainAxisAlignment.center,
+    final isPreview = mellowIsPreviewTrack(track);
+    return Wrap(
+      alignment: WrapAlignment.center,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      spacing: 8,
+      runSpacing: 6,
       children: [
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
@@ -516,7 +508,6 @@ class _DesktopFullscreenLyricsViewState
             ),
           ),
         ),
-        const SizedBox(width: 8),
         Container(
           padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
           decoration: BoxDecoration(
@@ -544,6 +535,11 @@ class _DesktopFullscreenLyricsViewState
             ),
           ),
         ),
+        if (isPreview)
+          const MellowPreviewBadge(
+            padding: EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+            fontSize: 11,
+          ),
       ],
     );
   }
@@ -637,15 +633,8 @@ class _FullscreenProgressRowState extends State<_FullscreenProgressRow> {
   @override
   Widget build(BuildContext context) {
     final player = context.read<AudioPlayerService>();
-    final posListenable = _resolveLyricPositionListenable(player);
-    if (posListenable != null) {
-      return ValueListenableBuilder<Duration>(
-        valueListenable: posListenable,
-        builder: (context, pos, _) => _buildRow(context, player, pos),
-      );
-    }
-    return Selector<AudioPlayerService, Duration>(
-      selector: (_, p) => p.currentPosition,
+    return ValueListenableBuilder<Duration>(
+      valueListenable: player.positionListenable,
       builder: (context, pos, _) => _buildRow(context, player, pos),
     );
   }
@@ -678,16 +667,27 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
   int _lastLyricLength = 0;
 
   @override
+  void initState() {
+    super.initState();
+    _lastTrackId = widget.track?.id;
+    _lastLyricLength = widget.track?.lyrics.length ?? 0;
+  }
+
+  @override
   void didUpdateWidget(covariant _FullscreenLyricList oldWidget) {
     super.didUpdateWidget(oldWidget);
     final newId = widget.track?.id;
     final newLen = widget.track?.lyrics.length ?? 0;
-    if (newId != _lastTrackId || newLen != _lastLyricLength) {
+    final trackChanged = newId != _lastTrackId;
+    if (trackChanged || newLen != _lastLyricLength) {
       _lastTrackId = newId;
       _lastLyricLength = newLen;
       _lineKeys.clear();
       _lastActiveIndex = -1;
       _lastManualScrollTime = null;
+      if (trackChanged && widget.scrollController.hasClients) {
+        widget.scrollController.jumpTo(0);
+      }
     }
   }
 
@@ -866,15 +866,8 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
   @override
   Widget build(BuildContext context) {
     final player = context.read<AudioPlayerService>();
-    final posListenable = _resolveLyricPositionListenable(player);
-    if (posListenable != null) {
-      return ValueListenableBuilder<Duration>(
-        valueListenable: posListenable,
-        builder: (context, pos, _) => _buildLyricView(pos),
-      );
-    }
-    return Selector<AudioPlayerService, Duration>(
-      selector: (_, p) => p.currentPosition,
+    return ValueListenableBuilder<Duration>(
+      valueListenable: player.positionListenable,
       builder: (context, pos, _) => _buildLyricView(pos),
     );
   }

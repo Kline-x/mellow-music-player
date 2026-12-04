@@ -74,8 +74,12 @@ class _DesktopSyncViewState extends State<DesktopSyncView> {
         ScaffoldMessenger.of(context).hideCurrentSnackBar();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('收到局域网设备无线快照！已智能合并 ${merged.favorites.length} 首红心、${merged.playlists.length} 个歌单'),
+            content: Text(
+              '收到局域网设备无线快照！已智能合并 ${merged.activeFavoritesCount} 首红心、${merged.activePlaylistsCount} 个歌单',
+            ),
             backgroundColor: Colors.teal.shade700,
+            behavior: SnackBarBehavior.floating,
+            margin: mellowDialogSafeMargin(context),
           ),
         );
         setState(() {});
@@ -124,33 +128,28 @@ class _DesktopSyncViewState extends State<DesktopSyncView> {
 
   Future<void> _pushToLanDevice(LanDevice device) async {
     setState(() => _pushingDeviceId = device.id);
+    final messenger = ScaffoldMessenger.of(context);
+    final safeMargin = mellowDialogSafeMargin(context);
     try {
       final player = context.read<AudioPlayerService>();
       final eq = EqualizerManager.instance;
       final snap = SyncSnapshot.createFromAppState(player: player, eqManager: eq);
-      final ok = await _lanService.pushToDevice(
-        device,
-        snap,
-        authKey: device.authKey,
+      final res = await pushSnapshotToLanDeviceWithPairing(
+        context,
+        lanService: _lanService,
+        device: device,
+        snapshot: snap,
       );
-      if (mounted) {
-        ScaffoldMessenger.of(context).hideCurrentSnackBar();
-        if (ok) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('成功向「${device.name}」(${device.ip}) 投送当前曲库快照！'),
-              backgroundColor: Colors.teal.shade700,
-            ),
-          );
-        } else {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text('投送失败，请确认对端设备处于前台并保持在同一局域网'),
-              backgroundColor: Colors.redAccent,
-            ),
-          );
-        }
-      }
+      if (!mounted || res.cancelled) return;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(res.message),
+          backgroundColor: res.success ? Colors.teal.shade700 : Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+          margin: safeMargin,
+        ),
+      );
     } finally {
       if (mounted) {
         setState(() => _pushingDeviceId = null);
@@ -183,7 +182,11 @@ class _DesktopSyncViewState extends State<DesktopSyncView> {
     if (_config == null || !_config!.isConfigured) {
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('请先配置 WebDAV 私有云盘服务器参数')),
+        SnackBar(
+          content: const Text('请先配置 WebDAV 私有云盘服务器参数'),
+          behavior: SnackBarBehavior.floating,
+          margin: mellowDialogSafeMargin(context),
+        ),
       );
       _openWebDavConfig();
       return;
@@ -191,41 +194,139 @@ class _DesktopSyncViewState extends State<DesktopSyncView> {
 
     setState(() {
       _isSyncing = true;
-      _statusMessage = '正在采集本地数据快照并上传云端...';
+      _statusMessage = '正在执行双向安全同步（拉取合并 -> 上传云端）...';
     });
 
     final player = context.read<AudioPlayerService>();
     final eq = EqualizerManager.instance;
-    final snapshot = SyncSnapshot.createFromAppState(player: player, eqManager: eq);
+    final messenger = ScaffoldMessenger.of(context);
+    final safeMargin = mellowDialogSafeMargin(context);
+    final localSnapshot =
+        SyncSnapshot.createFromAppState(player: player, eqManager: eq);
 
-    final result = await WebDavSyncService.uploadSnapshotDirect(_config!, snapshot);
+    final service = WebDavSyncService(config: _config!);
+    late final WebDavSyncResult result;
+    try {
+      result = await service.sync(localSnapshot);
+    } finally {
+      service.dispose();
+    }
 
     if (!mounted) return;
-    setState(() {
-      _isSyncing = false;
-    });
 
     if (result.isSuccess) {
+      final synced = result.snapshot ?? localSnapshot;
+      await SyncSnapshot.applyToAppState(
+        synced,
+        player: player,
+        eqManager: eq,
+      );
+      if (!mounted) return;
       final now = DateTime.now();
       setState(() {
-        _statusMessage = '云端备份完成 (${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')})';
+        _isSyncing = false;
+        _statusMessage =
+            '双向云端同步完成 (${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')})';
       });
-      ScaffoldMessenger.of(context).hideCurrentSnackBar();
-      ScaffoldMessenger.of(context).showSnackBar(
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
         SnackBar(
-          content: Text('云端备份成功！已备份 ${snapshot.favorites.length} 首红心、${snapshot.playlists.length} 个歌单'),
+          content: Text(
+            '双向云端同步成功！现保留 ${synced.activeFavoritesCount} 首红心、${synced.activePlaylistsCount} 个歌单',
+          ),
           backgroundColor: Colors.teal.shade700,
+          behavior: SnackBarBehavior.floating,
+          margin: safeMargin,
         ),
       );
     } else {
       setState(() {
-        _statusMessage = '云端备份失败: ${result.error}';
+        _isSyncing = false;
+        _statusMessage = '云端双向同步失败: ${result.error}';
       });
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('云端同步失败: ${result.error}'),
+          backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+          margin: safeMargin,
+        ),
+      );
+    }
+  }
+
+  Future<void> _triggerForceOverwriteUpload() async {
+    if (_config == null || !_config!.isConfigured) {
       ScaffoldMessenger.of(context).hideCurrentSnackBar();
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('备份失败: ${result.error}'),
+          content: const Text('请先配置 WebDAV 私有云盘服务器参数'),
+          behavior: SnackBarBehavior.floating,
+          margin: mellowDialogSafeMargin(context),
+        ),
+      );
+      _openWebDavConfig();
+      return;
+    }
+
+    final confirmed = await MellowConfirmModal.show(
+      context,
+      title: '危险操作：强制覆盖云端快照？',
+      message:
+          '该高级动作将跳过云端拉取合并，直接以本机当前数据单向强制覆盖 WebDAV 云端备份文件。若其他设备已向云端备份了新红心或歌单，将被直接覆写。是否继续？',
+      confirmLabel: '确认强制覆盖',
+      icon: Icons.warning_amber_rounded,
+      isDanger: true,
+    );
+    if (!confirmed || !mounted) return;
+
+    setState(() {
+      _isSyncing = true;
+      _statusMessage = '正在以本地快照单向强制覆盖云端...';
+    });
+
+    final player = context.read<AudioPlayerService>();
+    final eq = EqualizerManager.instance;
+    final messenger = ScaffoldMessenger.of(context);
+    final safeMargin = mellowDialogSafeMargin(context);
+    final snapshot =
+        SyncSnapshot.createFromAppState(player: player, eqManager: eq);
+
+    final result =
+        await WebDavSyncService.uploadSnapshotDirect(_config!, snapshot);
+
+    if (!mounted) return;
+    setState(() => _isSyncing = false);
+
+    if (result.isSuccess) {
+      final now = DateTime.now();
+      setState(() {
+        _statusMessage =
+            '云端强制覆盖完成 (${now.hour.toString().padLeft(2, '0')}:${now.minute.toString().padLeft(2, '0')}:${now.second.toString().padLeft(2, '0')})';
+      });
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            '已强制覆盖云端备份！(${snapshot.activeFavoritesCount} 首红心、${snapshot.activePlaylistsCount} 个歌单)',
+          ),
+          backgroundColor: Colors.teal.shade700,
+          behavior: SnackBarBehavior.floating,
+          margin: safeMargin,
+        ),
+      );
+    } else {
+      setState(() {
+        _statusMessage = '云端覆盖失败: ${result.error}';
+      });
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text('覆盖失败: ${result.error}'),
           backgroundColor: Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+          margin: safeMargin,
         ),
       );
     }
@@ -283,8 +384,12 @@ class _DesktopSyncViewState extends State<DesktopSyncView> {
     ScaffoldMessenger.of(context).hideCurrentSnackBar();
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
-        content: Text('云端数据恢复完成！现保留 ${mergedSnapshot.favorites.length} 首红心收藏、${mergedSnapshot.playlists.length} 个歌单及 10 频段 EQ 设置'),
+        content: Text(
+          '云端数据恢复完成！现保留 ${mergedSnapshot.activeFavoritesCount} 首红心收藏、${mergedSnapshot.activePlaylistsCount} 个歌单及 10 频段 EQ 设置',
+        ),
         backgroundColor: Colors.teal.shade700,
+        behavior: SnackBarBehavior.floating,
+        margin: mellowDialogSafeMargin(context),
       ),
     );
   }
@@ -619,11 +724,25 @@ class _DesktopSyncViewState extends State<DesktopSyncView> {
                               ),
                             ),
                             const SizedBox(width: 16),
-                            SoftButton(
-                              label: '从云端恢复',
-                              icon: Icons.cloud_download_rounded,
-                              isPill: true,
-                              onTap: _isSyncing ? null : _triggerRestore,
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              children: [
+                                SoftButton(
+                                  label: '从云端恢复',
+                                  icon: Icons.cloud_download_rounded,
+                                  isPill: true,
+                                  onTap: _isSyncing ? null : _triggerRestore,
+                                ),
+                                SoftButton(
+                                  label: '强制覆盖云端',
+                                  icon: Icons.upload_file_rounded,
+                                  tooltip: '高级操作：跳过合并，直接以本地数据单向覆盖云端快照',
+                                  isPill: true,
+                                  onTap: _isSyncing ? null : _triggerForceOverwriteUpload,
+                                ),
+                              ],
                             ),
                           ],
                         ),

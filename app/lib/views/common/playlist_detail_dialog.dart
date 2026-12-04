@@ -10,6 +10,7 @@ import '../../design_system/soft_button.dart';
 import '../../design_system/soft_card.dart';
 import '../../design_system/theme_provider.dart';
 import '../../design_system/tokens.dart';
+import 'modals.dart';
 
 /// 通用歌单曲目明细弹窗与抽屉 (PlaylistDetailDialog)
 class PlaylistDetailDialog extends StatefulWidget {
@@ -213,6 +214,8 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
                                     ScaffoldMessenger.of(context).showSnackBar(
                                       SnackBar(
                                         content: Text('正在播放歌单「${_currentPlaylist.title}」（共 ${_currentPlaylist.tracks.length} 首）'),
+                                        behavior: SnackBarBehavior.floating,
+                                        margin: mellowDialogSafeMargin(context),
                                         duration: const Duration(seconds: 2),
                                       ),
                                     );
@@ -227,6 +230,8 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
                               ScaffoldMessenger.of(context).showSnackBar(
                                 SnackBar(
                                   content: Text('已将歌单「${_currentPlaylist.title}」收藏至资料库！'),
+                                  behavior: SnackBarBehavior.floating,
+                                  margin: mellowDialogSafeMargin(context),
                                   duration: const Duration(seconds: 2),
                                 ),
                               );
@@ -273,7 +278,12 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
                         physics: const BouncingScrollPhysics(),
                         slivers: [
                           SliverPadding(
-                            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                            padding: EdgeInsets.fromLTRB(
+                              16,
+                              10,
+                              16,
+                              10 + (widget.isBottomSheet ? safePadding.bottom : 0),
+                            ),
                             sliver: SliverFixedExtentList(
                               itemExtent: 64.0,
                               delegate: SliverChildBuilderDelegate(
@@ -302,6 +312,8 @@ class _PlaylistDetailDialogState extends State<PlaylistDetailDialog> {
 
     if (widget.isBottomSheet) {
       return SafeArea(
+        top: true,
+        bottom: false,
         child: SizedBox(
           height: size.height * 0.85,
           child: content,
@@ -386,15 +398,25 @@ class _PlaylistDetailTrackRow extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    Text(
-                      track.title,
-                      style: TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: isPlayingThis ? FontWeight.bold : FontWeight.w600,
-                        color: isPlayingThis ? theme.accentColor : theme.textPrimary,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
+                    Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            track.title,
+                            style: TextStyle(
+                              fontSize: 13.5,
+                              fontWeight: isPlayingThis ? FontWeight.bold : FontWeight.w600,
+                              color: isPlayingThis ? theme.accentColor : theme.textPrimary,
+                            ),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                        if (mellowIsPreviewTrack(track)) ...[
+                          const SizedBox(width: 6),
+                          const MellowPreviewBadge(),
+                        ],
+                      ],
                     ),
                     const SizedBox(height: 2),
                     Text(

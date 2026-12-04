@@ -38,18 +38,6 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
         widget.initialPosition ?? _lyricService.position ?? const Offset(360, 60);
   }
 
-  static ValueListenable<Duration>? _resolvePositionListenable(
-      AudioPlayerService player) {
-    try {
-      final dynamic dyn = player;
-      final dynamic candidate = dyn.positionListenable;
-      if (candidate is ValueListenable<Duration>) {
-        return candidate;
-      }
-    } catch (_) {}
-    return null;
-  }
-
   (String currentLine, String nextLine) _computeLines(
       Track? track, Duration position) {
     String currentLine = '♪ Mellow Music · 润音 ♪';
@@ -207,25 +195,9 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
                                 Selector<AudioPlayerService, Track?>(
                                   selector: (_, p) => p.currentTrack,
                                   builder: (context, track, _) {
-                                    final posListenable =
-                                        _resolvePositionListenable(player);
-                                    if (posListenable != null) {
-                                      return ValueListenableBuilder<Duration>(
-                                        valueListenable: posListenable,
-                                        builder: (context, pos, _) =>
-                                            _buildLyricTexts(
-                                          track: track,
-                                          position: pos,
-                                          theme: theme,
-                                          isDark: isDark,
-                                          mainFontSize: mainFontSize,
-                                          subFontSize: subFontSize,
-                                        ),
-                                      );
-                                    }
-                                    return Selector<AudioPlayerService,
-                                        Duration>(
-                                      selector: (_, p) => p.currentPosition,
+                                    return ValueListenableBuilder<Duration>(
+                                      valueListenable:
+                                          player.positionListenable,
                                       builder: (context, pos, _) =>
                                           _buildLyricTexts(
                                         track: track,

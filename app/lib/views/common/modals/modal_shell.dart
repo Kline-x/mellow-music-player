@@ -1,8 +1,80 @@
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../../../core/audio/audio_player_service.dart';
+import '../../../core/audio/track_model.dart';
+import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
+
+/// 判断音轨是否为试听曲目（如 VIP 试听片段或 iTunes 30 秒官方试听）
+bool mellowIsPreviewTrack(Track track) {
+  return track.isPreview || track.source.toLowerCase().contains('itunes');
+}
+
+/// 全站公共 30s 试听清晰徽标（供桌面端表格、歌词大屏及公共弹窗复用）
+class MellowPreviewBadge extends StatelessWidget {
+  final EdgeInsetsGeometry padding;
+  final double fontSize;
+
+  const MellowPreviewBadge({
+    super.key,
+    this.padding = const EdgeInsets.symmetric(horizontal: 5, vertical: 1.5),
+    this.fontSize = 9.5,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      padding: padding,
+      decoration: BoxDecoration(
+        color: const Color(0xFFF59E0B).withValues(alpha: 0.14),
+        borderRadius: BorderRadius.circular(5),
+        border: Border.all(
+          color: const Color(0xFFF59E0B).withValues(alpha: 0.45),
+          width: 0.7,
+        ),
+      ),
+      child: Text(
+        '30s 试听',
+        style: TextStyle(
+          color: const Color(0xFFD97706),
+          fontSize: fontSize,
+          fontWeight: FontWeight.bold,
+          height: 1.1,
+        ),
+      ),
+    );
+  }
+}
+
+/// 计算弹窗与操作提示通用浮动 SnackBar 的底部安全边距，
+/// 自动避让移动端底部导航条/MiniPlayer 与桌面端底栏播放控制条。
+EdgeInsets mellowDialogSafeMargin(
+  BuildContext context, {
+  double horizontal = 16.0,
+}) {
+  final size = MediaQuery.maybeSizeOf(context);
+  final viewPaddingBottom = MediaQuery.maybeViewPaddingOf(context)?.bottom ?? 0.0;
+  bool hasTrack = false;
+  try {
+    hasTrack =
+        Provider.of<AudioPlayerService?>(context, listen: false)?.currentTrack !=
+            null;
+  } catch (_) {}
+
+  final isMobile = (size?.width ?? 1024) < 760;
+  final double baseBottom = isMobile
+      ? (hasTrack ? 152.0 : 84.0)
+      : (hasTrack ? 104.0 : 96.0);
+  return EdgeInsets.fromLTRB(
+    horizontal,
+    0,
+    horizontal,
+    baseBottom + viewPaddingBottom,
+  );
+}
 
 /// 通用响应式防溢出弹窗外壳
 /// 统一处理 SafeArea、软键盘 viewInsets 底部避让、动态最大宽高约束与内部滚动，
@@ -216,6 +288,109 @@ class MellowDialogHeader extends StatelessWidget {
           visualDensity: VisualDensity.compact,
         ),
       ],
+    );
+  }
+}
+
+/// 标准化 Modern Soft UI 确认弹窗，统一替代原生 AlertDialog
+class MellowConfirmModal extends StatelessWidget {
+  final String title;
+  final String message;
+  final String confirmLabel;
+  final String cancelLabel;
+  final IconData icon;
+  final Color? confirmColor;
+  final bool isDanger;
+
+  const MellowConfirmModal({
+    super.key,
+    required this.title,
+    required this.message,
+    this.confirmLabel = '确认',
+    this.cancelLabel = '取消',
+    this.icon = Icons.help_outline_rounded,
+    this.confirmColor,
+    this.isDanger = false,
+  });
+
+  static Future<bool> show(
+    BuildContext context, {
+    required String title,
+    required String message,
+    String confirmLabel = '确认',
+    String cancelLabel = '取消',
+    IconData? icon,
+    Color? confirmColor,
+    bool isDanger = false,
+  }) async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (_) => MellowConfirmModal(
+        title: title,
+        message: message,
+        confirmLabel: confirmLabel,
+        cancelLabel: cancelLabel,
+        icon: icon ??
+            (isDanger
+                ? Icons.warning_amber_rounded
+                : Icons.help_outline_rounded),
+        confirmColor: confirmColor,
+        isDanger: isDanger,
+      ),
+    );
+    return result == true;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final resolvedColor = confirmColor ??
+        (isDanger ? const Color(0xFFEF4444) : theme.accentColor);
+
+    return MellowResponsiveDialogShell(
+      maxWidth: 420,
+      scrollable: false,
+      contentPadding: const EdgeInsets.all(22),
+      child: MellowStickyDialogLayout(
+        spacing: 14,
+        compactSpacing: 10,
+        header: MellowDialogHeader(
+          icon: icon,
+          iconColor: resolvedColor,
+          title: title,
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(false),
+        ),
+        body: Text(
+          message,
+          style: TextStyle(
+            fontSize: 13.5,
+            height: 1.5,
+            color: theme.textSecondary,
+          ),
+        ),
+        footer: Align(
+          alignment: Alignment.centerRight,
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              SoftButton(
+                label: cancelLabel,
+                onTap: () => Navigator.of(context).pop(false),
+              ),
+              SoftButton(
+                label: confirmLabel,
+                isActive: true,
+                activeColor: resolvedColor,
+                isPill: true,
+                onTap: () => Navigator.of(context).pop(true),
+              ),
+            ],
+          ),
+        ),
+      ),
     );
   }
 }

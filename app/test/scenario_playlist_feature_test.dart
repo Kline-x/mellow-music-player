@@ -138,23 +138,49 @@ void main() {
       expect(find.text('场景歌单推荐'), findsOneWidget);
       expect(find.byKey(const Key('scenario_search_input')), findsOneWidget);
 
-      // 2. 验证预置场景大卡片（婚礼庆典、国庆华诞、新春贺岁）
+      // 2. 滚动横向列表定位并验证预置节庆场景大卡片（婚礼庆典、国庆华诞、新春贺岁）
+      final horizontalScrollable = find.descendant(
+        of: find.byWidgetPredicate(
+          (w) => w is ListView && w.scrollDirection == Axis.horizontal,
+        ),
+        matching: find.byType(Scrollable),
+      );
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('scenario_card_wedding')),
+        220,
+        scrollable: horizontalScrollable,
+      );
       expect(find.byKey(const Key('scenario_card_wedding')), findsOneWidget);
+
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('scenario_card_national_day')),
+        220,
+        scrollable: horizontalScrollable,
+      );
       expect(find.byKey(const Key('scenario_card_national_day')), findsOneWidget);
-      expect(find.byKey(const Key('scenario_card_new_year')), findsOneWidget);
 
       // 3. 点击“国庆华诞”大卡片切换场景
+      await tester.ensureVisible(find.byKey(const Key('scenario_card_national_day')));
       await tester.tap(find.byKey(const Key('scenario_card_national_day')));
       await tester.pumpAndSettle();
       expect(find.text('「国庆」精选公开歌单'), findsOneWidget);
 
-      // 4. 点击“新春贺岁”大卡片切换场景
+      // 4. 滚动并点击“新春贺岁”大卡片切换场景
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('scenario_card_new_year')),
+        220,
+        scrollable: horizontalScrollable,
+      );
+      expect(find.byKey(const Key('scenario_card_new_year')), findsOneWidget);
+      await tester.ensureVisible(find.byKey(const Key('scenario_card_new_year')));
       await tester.tap(find.byKey(const Key('scenario_card_new_year')));
       await tester.pumpAndSettle();
       expect(find.text('「新年」精选公开歌单'), findsOneWidget);
 
-      // 5. 自由搜索：输入“自驾”并点击搜索按钮
+      // 5. 自由搜索：滚动回顶部搜索栏并输入“自驾”后点击搜索按钮
       final searchInput = find.byKey(const Key('scenario_search_input'));
+      await tester.ensureVisible(searchInput);
+      await tester.pumpAndSettle();
       await tester.enterText(searchInput, '自驾');
       await tester.tap(find.byKey(const Key('scenario_search_button')));
       await tester.pumpAndSettle();
@@ -205,13 +231,21 @@ void main() {
       expect(find.byKey(const Key('mobile_scenario_tag_national_day')), findsOneWidget);
       expect(find.byKey(const Key('mobile_scenario_tag_new_year')), findsOneWidget);
 
-      // 3. 点击“国庆华诞”切换
+      // 3. 滚动到视口可见区域后点击“国庆华诞”切换
+      await tester.ensureVisible(
+        find.byKey(const Key('mobile_scenario_tag_national_day')),
+      );
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('mobile_scenario_tag_national_day')));
       await tester.pumpAndSettle();
       expect(find.text('「国庆」场景公开歌单'), findsOneWidget);
 
-      // 4. 自由搜索输入并点击搜索
-      await tester.enterText(find.byKey(const Key('mobile_scenario_search_input')), '露营');
+      // 4. 滚回顶部搜索栏并自由搜索输入并点击搜索
+      final mobileSearchInput =
+          find.byKey(const Key('mobile_scenario_search_input'));
+      await tester.ensureVisible(mobileSearchInput);
+      await tester.pumpAndSettle();
+      await tester.enterText(mobileSearchInput, '露营');
       await tester.tap(find.byKey(const Key('mobile_scenario_search_btn')));
       await tester.pumpAndSettle();
       expect(find.text('「露营」场景公开歌单'), findsOneWidget);

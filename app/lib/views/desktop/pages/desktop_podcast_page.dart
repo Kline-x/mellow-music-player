@@ -18,25 +18,35 @@ class DesktopPodcastView extends StatelessWidget {
     final player = context.read<AudioPlayerService>();
     final radios = presetRadioStations;
 
+    RadioStation resolveStation(String stationId, int fallbackIndex) {
+      for (final station in radios) {
+        if (station.id == stationId) return station;
+      }
+      return radios[fallbackIndex % radios.length];
+    }
+
     final soundscapes = [
       {
-        'title': '森林夜雨 · 幽谷独行',
-        'desc': '高保真立体声雨丝与树叶拍击声',
+        'station': radios.isNotEmpty ? resolveStation('radio-2', 0) : null,
+        'title': '森林夜雨 · 纯净白噪音',
+        'desc': '绵绵细雨沉浸式立体声助眠白噪音',
         'tag': '深度睡眠',
         'icon': Icons.water_drop_rounded,
         'color': const Color(0xFF0284C7),
       },
       {
-        'title': '壁炉柴火 · 暖冬微光',
-        'desc': '木柴劈啪声与轻微室内回响',
+        'station': radios.isNotEmpty ? resolveStation('radio-6', 1) : null,
+        'title': '冬夜壁炉 · 林间细雨',
+        'desc': '温暖壁炉柴火劈啪与林间风声细雨',
         'tag': '沉浸阅读',
         'icon': Icons.local_fire_department_rounded,
         'color': const Color(0xFFEA580C),
       },
       {
-        'title': '深海蓝鲸 · 频率律动',
-        'desc': '低频水下空灵声场与心流共振',
-        'tag': '高效专注',
+        'station': radios.isNotEmpty ? resolveStation('radio-5', 2) : null,
+        'title': '海岸潮汐 · 听涛声景',
+        'desc': '海浪拍岸与海鸥伴随的沉浸式专注声场',
+        'tag': '自然专注',
         'icon': Icons.waves_rounded,
         'color': const Color(0xFF4F46E5),
       },
@@ -146,11 +156,12 @@ class DesktopPodcastView extends StatelessWidget {
                   (context, idx) {
                     final sc = soundscapes[idx];
                     final col = sc['color'] as Color;
+                    final station = sc['station'] as RadioStation?;
                     return SoftCard(
                       padding: const EdgeInsets.all(16),
                       onTap: () {
-                        if (radios.isNotEmpty) {
-                          player.playTrack(radios[idx % radios.length].track);
+                        if (station != null) {
+                          player.playTrack(station.track);
                         }
                       },
                       child: Row(

@@ -103,9 +103,15 @@ class _DesktopScenarioPlaylistViewState extends State<DesktopScenarioPlaylistVie
     final player = context.read<AudioPlayerService>();
     final isDark = theme.isDarkMode;
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(32, 24, 32, 128),
-      children: [
+    return CustomScrollView(
+      physics: const BouncingScrollPhysics(),
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(32, 24, 32, 0),
+          sliver: SliverToBoxAdapter(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
         // 1. 顶部 Header 标题与场景自由搜索输入框
         Wrap(
           alignment: WrapAlignment.spaceBetween,
@@ -410,198 +416,215 @@ class _DesktopScenarioPlaylistViewState extends State<DesktopScenarioPlaylistVie
         ),
 
         const SizedBox(height: 16),
+              ],
+            ),
+          ),
+        ),
 
-        // 5. 歌单响应式卡片网格
+        // 5. 歌单响应式卡片网格（SliverGrid 虚拟化渲染，彻底告别 shrinkWrap 全量构建）
         if (_isLoading)
-          const Padding(
-            padding: EdgeInsets.symmetric(vertical: 60),
-            child: Center(child: CircularProgressIndicator(strokeWidth: 2.2)),
+          const SliverPadding(
+            padding: EdgeInsets.fromLTRB(32, 60, 32, 128),
+            sliver: SliverToBoxAdapter(
+              child: Center(child: CircularProgressIndicator(strokeWidth: 2.2)),
+            ),
           )
         else if (_playlists.isEmpty)
-          SoftCard(
-            padding: const EdgeInsets.all(40),
-            borderRadius: MellowRadii.borderR24,
-            child: Column(
-              children: [
-                Icon(Icons.queue_music_rounded, size: 54, color: theme.textMuted),
-                const SizedBox(height: 14),
-                Text(
-                  '未找到「$_activeKeyword」相关场景歌单',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: theme.textPrimary),
-                ),
-                const SizedBox(height: 6),
-                Text(
-                  '可以尝试搜索：结婚、国庆、新年、咖啡、助眠、自驾、聚会等热门场景词。',
-                  style: TextStyle(fontSize: 12.5, color: theme.textMuted),
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 18),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+            sliver: SliverToBoxAdapter(
+              child: SoftCard(
+                padding: const EdgeInsets.all(40),
+                borderRadius: MellowRadii.borderR24,
+                child: Column(
                   children: [
-                    SoftButton(
-                      label: '婚礼庆典',
-                      icon: Icons.favorite_rounded,
-                      onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[0]),
+                    Icon(Icons.queue_music_rounded, size: 54, color: theme.textMuted),
+                    const SizedBox(height: 14),
+                    Text(
+                      '未找到「$_activeKeyword」相关场景歌单',
+                      style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: theme.textPrimary),
                     ),
-                    SoftButton(
-                      label: '国庆华诞',
-                      icon: Icons.flag_rounded,
-                      onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[1]),
+                    const SizedBox(height: 6),
+                    Text(
+                      '可以尝试搜索：结婚、国庆、新年、咖啡、助眠、自驾、聚会等热门场景词。',
+                      style: TextStyle(fontSize: 12.5, color: theme.textMuted),
+                      textAlign: TextAlign.center,
                     ),
-                    SoftButton(
-                      label: '新春贺岁',
-                      icon: Icons.celebration_rounded,
-                      onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[2]),
-                    ),
-                    SoftButton(
-                      label: '午后咖啡',
-                      icon: Icons.local_cafe_rounded,
-                      onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[3]),
-                    ),
-                    SoftButton(
-                      label: '晚安助眠',
-                      icon: Icons.bedtime_rounded,
-                      onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[4]),
-                    ),
-                    SoftButton(
-                      label: '公路自驾',
-                      icon: Icons.directions_car_rounded,
-                      onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[7]),
+                    const SizedBox(height: 18),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        SoftButton(
+                          label: '婚礼庆典',
+                          icon: Icons.favorite_rounded,
+                          onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[10]),
+                        ),
+                        SoftButton(
+                          label: '国庆华诞',
+                          icon: Icons.flag_rounded,
+                          onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[11]),
+                        ),
+                        SoftButton(
+                          label: '新春贺岁',
+                          icon: Icons.celebration_rounded,
+                          onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[12]),
+                        ),
+                        SoftButton(
+                          label: '午后咖啡',
+                          icon: Icons.local_cafe_rounded,
+                          onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[2]),
+                        ),
+                        SoftButton(
+                          label: '晚安助眠',
+                          icon: Icons.bedtime_rounded,
+                          onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[4]),
+                        ),
+                        SoftButton(
+                          label: '公路自驾',
+                          icon: Icons.directions_car_rounded,
+                          onTap: () => _onSelectScenario(ScenarioPlaylistService.presetScenarios[3]),
+                        ),
+                      ],
                     ),
                   ],
                 ),
-              ],
+              ),
             ),
           )
         else
-          GridView.builder(
-            shrinkWrap: true,
-            physics: const NeverScrollableScrollPhysics(),
-            gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
-              maxCrossAxisExtent: 220,
-              crossAxisSpacing: 16,
-              mainAxisSpacing: 16,
-              childAspectRatio: 0.78,
-            ),
-            itemCount: _playlists.length,
-            itemBuilder: (context, index) {
-              final pl = _playlists[index];
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+            sliver: SliverGrid(
+              gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+                maxCrossAxisExtent: 220,
+                crossAxisSpacing: 16,
+                mainAxisSpacing: 16,
+                childAspectRatio: 0.78,
+              ),
+              delegate: SliverChildBuilderDelegate(
+                (context, index) {
+                  final pl = _playlists[index];
 
-              return SoftCard(
-                key: Key('scenario_playlist_card_$index'),
-                padding: const EdgeInsets.all(12),
-                borderRadius: MellowRadii.borderR16,
-                onTap: () {
-                  widget.onNavigate(
-                    'playlist_detail',
-                    'playlist:::${pl.id}:::${pl.title}:::${pl.coverUrl}:::${pl.description}:::scenarios',
+                  return SoftCard(
+                    key: Key('scenario_playlist_card_$index'),
+                    padding: const EdgeInsets.all(12),
+                    borderRadius: MellowRadii.borderR16,
+                    onTap: () {
+                      widget.onNavigate(
+                        'playlist_detail',
+                        'playlist:::${pl.id}:::${pl.title}:::${pl.coverUrl}:::${pl.description}:::scenarios',
+                      );
+                    },
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Expanded(
+                          child: Stack(
+                            children: [
+                              Positioned.fill(
+                                child: ClipRRect(
+                                  borderRadius: MellowRadii.borderR16,
+                                  child: MellowImage(
+                                    url: pl.coverUrl,
+                                    width: double.infinity,
+                                    height: double.infinity,
+                                    fit: BoxFit.cover,
+                                  ),
+                                ),
+                              ),
+
+                              // 播放量/歌曲数微标签
+                              Positioned(
+                                top: 8,
+                                right: 8,
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                                  decoration: BoxDecoration(
+                                    color: Colors.black.withValues(alpha: 0.6),
+                                    borderRadius: MellowRadii.borderPill,
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.music_note_rounded, color: Colors.white, size: 11),
+                                      const SizedBox(width: 2),
+                                      Text(
+                                        '${pl.trackCount}首',
+                                        style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
+
+                              // 悬浮快速播放按钮
+                              Positioned(
+                                bottom: 8,
+                                right: 8,
+                                child: GestureDetector(
+                                  onTap: () async {
+                                    final messenger = ScaffoldMessenger.of(context);
+                                    messenger.showSnackBar(
+                                      SnackBar(
+                                        content: Text('正在解析场景歌单「${pl.title}」...'),
+                                        duration: const Duration(seconds: 1),
+                                      ),
+                                    );
+                                    final detail = await ScenarioPlaylistService.instance.getScenarioPlaylistDetail(pl.id);
+                                    if (detail != null && detail.tracks.isNotEmpty) {
+                                      player.playPlaylist(detail.tracks, startIndex: 0);
+                                      messenger.showSnackBar(
+                                        SnackBar(content: Text('已开始播放场景歌单「${pl.title}」（共 ${detail.tracks.length} 首）')),
+                                      );
+                                    }
+                                  },
+                                  child: Container(
+                                    width: 36,
+                                    height: 36,
+                                    decoration: BoxDecoration(
+                                      color: theme.accentColor,
+                                      shape: BoxShape.circle,
+                                      boxShadow: [
+                                        BoxShadow(
+                                          color: theme.accentColor.withValues(alpha: 0.4),
+                                          blurRadius: 8,
+                                          offset: const Offset(0, 2),
+                                        ),
+                                      ],
+                                    ),
+                                    child: const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 22),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          pl.title,
+                          style: TextStyle(
+                            fontWeight: FontWeight.bold,
+                            fontSize: 13.5,
+                            color: theme.textPrimary,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          pl.description.isNotEmpty ? pl.description : '精选场景公开推荐歌单',
+                          style: TextStyle(fontSize: 11, color: theme.textMuted),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
                   );
                 },
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: Stack(
-                        children: [
-                          Positioned.fill(
-                            child: ClipRRect(
-                              borderRadius: MellowRadii.borderR16,
-                              child: MellowImage(
-                                url: pl.coverUrl,
-                                width: double.infinity,
-                                height: double.infinity,
-                                fit: BoxFit.cover,
-                              ),
-                            ),
-                          ),
-
-                          // 播放量/歌曲数微标签
-                          Positioned(
-                            top: 8,
-                            right: 8,
-                            child: Container(
-                              padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
-                              decoration: BoxDecoration(
-                                color: Colors.black.withValues(alpha: 0.6),
-                                borderRadius: MellowRadii.borderPill,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(Icons.music_note_rounded, color: Colors.white, size: 11),
-                                  const SizedBox(width: 2),
-                                  Text(
-                                    '${pl.trackCount}首',
-                                    style: const TextStyle(color: Colors.white, fontSize: 10, fontWeight: FontWeight.bold),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-
-                          // 悬浮快速播放按钮
-                          Positioned(
-                            bottom: 8,
-                            right: 8,
-                            child: GestureDetector(
-                              onTap: () async {
-                                final messenger = ScaffoldMessenger.of(context);
-                                messenger.showSnackBar(
-                                  SnackBar(content: Text('正在解析场景歌单「${pl.title}」...'), duration: const Duration(seconds: 1)),
-                                );
-                                final detail = await ScenarioPlaylistService.instance.getScenarioPlaylistDetail(pl.id);
-                                if (detail != null && detail.tracks.isNotEmpty) {
-                                  player.playPlaylist(detail.tracks, startIndex: 0);
-                                  messenger.showSnackBar(
-                                    SnackBar(content: Text('已开始播放场景歌单「${pl.title}」（共 ${detail.tracks.length} 首）')),
-                                  );
-                                }
-                              },
-                              child: Container(
-                                width: 36,
-                                height: 36,
-                                decoration: BoxDecoration(
-                                  color: theme.accentColor,
-                                  shape: BoxShape.circle,
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: theme.accentColor.withValues(alpha: 0.4),
-                                      blurRadius: 8,
-                                      offset: const Offset(0, 2),
-                                    ),
-                                  ],
-                                ),
-                                child: const Icon(Icons.play_arrow_rounded, color: Colors.white, size: 22),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 10),
-                    Text(
-                      pl.title,
-                      style: TextStyle(
-                        fontWeight: FontWeight.bold,
-                        fontSize: 13.5,
-                        color: theme.textPrimary,
-                      ),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 3),
-                    Text(
-                      pl.description.isNotEmpty ? pl.description : '精选场景公开推荐歌单',
-                      style: TextStyle(fontSize: 11, color: theme.textMuted),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              );
-            },
+                childCount: _playlists.length,
+              ),
+            ),
           ),
       ],
     );

@@ -192,12 +192,25 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 4. 验证音源弹窗中的主流及落雪音源列表正常呈现
+      // 4. 验证音源弹窗诚实区分真实公开可用通道与未配置端点的模板占位源
       expect(find.text('主动切换播放音源'), findsOneWidget);
       expect(find.textContaining('布拉格广场'), findsWidgets);
-      expect(find.text('六音无损 · 聚合解析源'), findsOneWidget);
-      expect(find.text('网易云音乐 · 在线源'), findsOneWidget);
-      expect(find.text('QQ音乐 · 在线源'), findsOneWidget);
+      expect(find.text('酷我音乐 · 公开直连源'), findsOneWidget);
+      expect(find.text('网易云音乐 · 在线直连源'), findsOneWidget);
+      expect(find.text('Apple iTunes · 30s 试听通道'), findsOneWidget);
+      final switcherScrollable = find
+          .descendant(
+            of: find.byType(SourceSwitcherModal),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.text('六音无损 · 模板占位源'),
+        180,
+        scrollable: switcherScrollable,
+      );
+      expect(find.text('六音无损 · 模板占位源'), findsOneWidget);
+      expect(find.text('未配置端点 · 模板'), findsWidgets);
 
       // 5. 妥善停止并释放 timer
       await tester.pumpWidget(const SizedBox());

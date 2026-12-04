@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/audio/audio_player_service.dart';
@@ -8,8 +9,35 @@ import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
+import '../../common/modals.dart';
 import 'desktop_song_table_view.dart';
 import 'desktop_toplist_page.dart';
+
+/// 根据全量 ID 列表与首屏已解析曲目列表计算准确的已加载游标位置
+int computeInitialLoadedTrackOffset(
+  List<String> allTrackIds,
+  List<Track> loadedTracks,
+) {
+  if (allTrackIds.isEmpty || loadedTracks.isEmpty) return 0;
+  int maxIdx = -1;
+  for (int i = loadedTracks.length - 1; i >= 0; i--) {
+    final rawId = loadedTracks[i].id;
+    final pureId = rawId.replaceFirst('netease_', '');
+    final idx = allTrackIds.indexOf(pureId);
+    if (idx != -1) {
+      maxIdx = idx;
+      break;
+    }
+    final rawIdx = allTrackIds.indexOf(rawId);
+    if (rawIdx != -1) {
+      maxIdx = rawIdx;
+      break;
+    }
+  }
+  final fallback = loadedTracks.length.clamp(0, allTrackIds.length);
+  if (maxIdx == -1) return fallback;
+  return math.max(fallback, (maxIdx + 1).clamp(0, allTrackIds.length));
+}
 
 /// 3.5. 巅峰排行榜 / 歌单详情页 (DesktopToplistDetailView)
 /// 通过 DesktopSongTableView(headerSlivers/footerSlivers) 合并为单一 CustomScrollView + SliverFixedExtentList 惰性虚拟化渲染
@@ -39,15 +67,21 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
   IconData? _iconData;
   List<Track> _tracks = [];
   List<String> _allTrackIds = [];
+  int _loadedIdOffset = 0;
   int _totalCount = 0;
   bool _isLoading = false;
   bool _isLoadingMore = false;
+  int _appendSessionToken = 0;
   String _searchFilter = '';
   final TextEditingController _searchController = TextEditingController();
   final ScrollController _scrollController = ScrollController();
 
+  bool get _hasMoreTracks =>
+      _allTrackIds.isNotEmpty && _loadedIdOffset < _allTrackIds.length;
+
   @override
   void dispose() {
+    _appendSessionToken++;
     _searchController.dispose();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -63,9 +97,9 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
 
   void _onScroll() {
     if (!_scrollController.hasClients) return;
-    if (_isLoading || _isLoadingMore) return;
-    if (_allTrackIds.isEmpty || _tracks.length >= _allTrackIds.length) return;
-    if (_scrollController.position.pixels >= _scrollController.position.maxScrollExtent - 300) {
+    if (_isLoading || _isLoadingMore || !_hasMoreTracks) return;
+    if (_scrollController.position.pixels >=
+        _scrollController.position.maxScrollExtent - 300) {
       _loadMoreTracks();
     }
   }
@@ -73,8 +107,7 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
   void _checkAndAutoFillViewport() {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      if (_allTrackIds.isEmpty || _tracks.length >= _allTrackIds.length) return;
-      if (_isLoading || _isLoadingMore) return;
+      if (_isLoading || _isLoadingMore || !_hasMoreTracks) return;
       if (_scrollController.hasClients &&
           _scrollController.position.maxScrollExtent <= 100) {
         _loadMoreTracks();
@@ -83,21 +116,32 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
   }
 
   Future<void> _loadMoreTracks() async {
-    if (_isLoadingMore) return;
-    final start = _tracks.length;
-    final end = (start + 50 < _allTrackIds.length) ? start + 50 : _allTrackIds.length;
+    if (_isLoadingMore || !_hasMoreTracks) return;
+    final start = _loadedIdOffset;
+    final end = (start + 50 < _allTrackIds.length)
+        ? start + 50
+        : _allTrackIds.length;
     if (start >= end) return;
+    final batchIds = _allTrackIds.sublist(start, end);
+    if (batchIds.isEmpty) return;
+
     setState(() => _isLoadingMore = true);
     try {
-      final batchIds = _allTrackIds.sublist(start, end);
-      final newTracks = await OnlineMusicService.fetchTracksByIds(batchIds, defaultCover: _coverUrl);
-      if (mounted) {
-        final existingIds = _tracks.map((t) => t.id).toSet();
-        final uniqueNew = newTracks.where((t) => !existingIds.contains(t.id)).toList();
-        setState(() {
-          _tracks.addAll(uniqueNew);
-          _isLoadingMore = false;
-        });
+      final newTracks = await OnlineMusicService.fetchTracksByIds(
+        batchIds,
+        defaultCover: _coverUrl,
+      );
+      if (!mounted) return;
+      // 引入独立游标并严格按请求 batchIds.length 递增，防下架灰歌引起回退或死循环
+      _loadedIdOffset = start + batchIds.length;
+      final existingIds = _tracks.map((t) => t.id).toSet();
+      final uniqueNew =
+          newTracks.where((t) => !existingIds.contains(t.id)).toList();
+      setState(() {
+        _tracks.addAll(uniqueNew);
+        _isLoadingMore = false;
+      });
+      if (newTracks.isNotEmpty) {
         _checkAndAutoFillViewport();
       }
     } catch (_) {
@@ -106,46 +150,80 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
   }
 
   Future<void> _loadAllRemainingTracks() async {
-    if (_isLoadingMore || _tracks.length >= _allTrackIds.length) return;
+    if (_isLoadingMore || !_hasMoreTracks) return;
     setState(() => _isLoadingMore = true);
+    var offset = _loadedIdOffset;
     try {
-      while (_tracks.length < _allTrackIds.length && mounted) {
-        final start = _tracks.length;
-        final end = (start + 50 < _allTrackIds.length) ? start + 50 : _allTrackIds.length;
-        if (start >= end) break;
-        final batchIds = _allTrackIds.sublist(start, end);
-        final newTracks = await OnlineMusicService.fetchTracksByIds(batchIds, defaultCover: _coverUrl);
+      while (offset < _allTrackIds.length && mounted) {
+        final end = (offset + 50 < _allTrackIds.length)
+            ? offset + 50
+            : _allTrackIds.length;
+        if (offset >= end) break;
+        final batchIds = _allTrackIds.sublist(offset, end);
+        if (batchIds.isEmpty) break;
+        offset += batchIds.length;
+        final newTracks = await OnlineMusicService.fetchTracksByIds(
+          batchIds,
+          defaultCover: _coverUrl,
+        );
         if (!mounted) break;
+        _loadedIdOffset = offset;
+        if (newTracks.isEmpty) {
+          // 空批次立即中断，防止全灰歌或服务端无数据返回时无效轮询
+          break;
+        }
         final existingIds = _tracks.map((t) => t.id).toSet();
-        final uniqueNew = newTracks.where((t) => !existingIds.contains(t.id)).toList();
-        setState(() {
-          _tracks.addAll(uniqueNew);
-        });
+        final uniqueNew =
+            newTracks.where((t) => !existingIds.contains(t.id)).toList();
+        if (uniqueNew.isNotEmpty) {
+          setState(() {
+            _tracks.addAll(uniqueNew);
+          });
+        }
       }
     } catch (_) {}
     if (mounted) setState(() => _isLoadingMore = false);
   }
 
   void _loadAllRemainingTracksToPlayer(AudioPlayerService player) {
+    final token = ++_appendSessionToken;
+    final startOffset = _loadedIdOffset;
     Future.microtask(() async {
       try {
-        var currentOffset = _tracks.length;
-        while (currentOffset < _allTrackIds.length) {
-          final end = (currentOffset + 50 < _allTrackIds.length) ? currentOffset + 50 : _allTrackIds.length;
+        var currentOffset = startOffset;
+        final queuedIds = player.playlist.map((t) => t.id).toSet();
+        while (currentOffset < _allTrackIds.length &&
+            token == _appendSessionToken &&
+            !player.isDisposed) {
+          final end = (currentOffset + 50 < _allTrackIds.length)
+              ? currentOffset + 50
+              : _allTrackIds.length;
+          if (currentOffset >= end) break;
           final batchIds = _allTrackIds.sublist(currentOffset, end);
-          final newTracks = await OnlineMusicService.fetchTracksByIds(batchIds, defaultCover: _coverUrl);
-          if (newTracks.isNotEmpty) {
-            player.appendPlaylist(newTracks);
-            currentOffset += newTracks.length;
-            if (mounted) {
-              final existingIds = _tracks.map((t) => t.id).toSet();
-              final uniqueNew = newTracks.where((t) => !existingIds.contains(t.id)).toList();
-              if (uniqueNew.isNotEmpty) {
-                setState(() => _tracks.addAll(uniqueNew));
-              }
-            }
-          } else {
+          if (batchIds.isEmpty) break;
+          currentOffset += batchIds.length;
+          final newTracks = await OnlineMusicService.fetchTracksByIds(
+            batchIds,
+            defaultCover: _coverUrl,
+          );
+          if (token != _appendSessionToken || player.isDisposed) break;
+          if (mounted && currentOffset > _loadedIdOffset) {
+            _loadedIdOffset = currentOffset;
+          }
+          if (newTracks.isEmpty) {
             break;
+          }
+          final toAppend = newTracks.where((t) => queuedIds.add(t.id)).toList();
+          if (toAppend.isNotEmpty) {
+            player.appendPlaylist(toAppend);
+          }
+          if (mounted) {
+            final existingIds = _tracks.map((t) => t.id).toSet();
+            final uniqueNew =
+                newTracks.where((t) => !existingIds.contains(t.id)).toList();
+            if (uniqueNew.isNotEmpty) {
+              setState(() => _tracks.addAll(uniqueNew));
+            }
           }
         }
       } catch (_) {}
@@ -161,6 +239,10 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
   }
 
   void _parseParamsAndLoad() {
+    _appendSessionToken++;
+    _allTrackIds = [];
+    _loadedIdOffset = 0;
+    _isLoadingMore = false;
     final raw = widget.chartName;
     if (raw.startsWith('playlist:::')) {
       final parts = raw.split(':::');
@@ -232,6 +314,8 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
           if (imported.description.isNotEmpty) _playlistDesc = imported.description;
           _tracks = uniqueTracks;
           _allTrackIds = List.from(imported.allTrackIds);
+          _loadedIdOffset =
+              computeInitialLoadedTrackOffset(_allTrackIds, _tracks);
           _totalCount = imported.trackCount > 0
               ? imported.trackCount
               : (_allTrackIds.isNotEmpty ? _allTrackIds.length : _tracks.length);
@@ -271,6 +355,8 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
         setState(() {
           _tracks = List.from(pl.tracks);
           _allTrackIds = List.from(pl.allTrackIds);
+          _loadedIdOffset =
+              computeInitialLoadedTrackOffset(_allTrackIds, _tracks);
           _totalCount = pl.trackCount > 0
               ? pl.trackCount
               : (_allTrackIds.isNotEmpty ? _allTrackIds.length : _tracks.length);
@@ -493,7 +579,7 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
                                   onTap: () {
                                     if (_tracks.isNotEmpty) {
                                       player.playPlaylist(_tracks, startIndex: 0);
-                                      if (_allTrackIds.isNotEmpty && _tracks.length < _allTrackIds.length) {
+                                      if (_hasMoreTracks) {
                                         _loadAllRemainingTracksToPlayer(player);
                                       }
                                     }
@@ -507,19 +593,49 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
                                   onTap: () {
                                     if (_tracks.isNotEmpty) {
                                       player.appendPlaylist(_tracks);
-                                      if (_allTrackIds.isNotEmpty && _tracks.length < _allTrackIds.length) {
+                                      if (_hasMoreTracks) {
                                         _loadAllRemainingTracksToPlayer(player);
                                       }
                                       ScaffoldMessenger.maybeOf(context)?.showSnackBar(
                                         SnackBar(
-                                          content: Text('已添加 ${_tracks.length} 首歌曲到播放列表'),
+                                          content: Text('已添加 $_totalCount 首歌单曲目到播放列表'),
                                           behavior: SnackBarBehavior.floating,
+                                          margin: mellowDialogSafeMargin(context),
                                           duration: const Duration(seconds: 2),
                                         ),
                                       );
                                     }
                                   },
                                 ),
+                                if (_isPlaylist)
+                                  SoftButton(
+                                    label: '收藏到我的歌单',
+                                    icon: Icons.bookmark_add_rounded,
+                                    isPill: true,
+                                    padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 12),
+                                    onTap: () {
+                                      final targetId = _chartId.isNotEmpty ? _chartId : _chartTitle;
+                                      player.addImportedPlaylist(
+                                        ImportedPlaylist(
+                                          id: targetId,
+                                          title: _chartTitle,
+                                          coverUrl: _coverUrl,
+                                          description: _playlistDesc,
+                                          trackCount: totalDisplay,
+                                          tracks: List.of(_tracks),
+                                          allTrackIds: List.of(_allTrackIds),
+                                        ),
+                                      );
+                                      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                                        SnackBar(
+                                          content: Text('已将「$_chartTitle」(共 $totalDisplay 首) 完整收藏至资料库！'),
+                                          behavior: SnackBarBehavior.floating,
+                                          margin: mellowDialogSafeMargin(context),
+                                          duration: const Duration(seconds: 2),
+                                        ),
+                                      );
+                                    },
+                                  ),
                                 if (_isLoading)
                                   const Padding(
                                     padding: EdgeInsets.symmetric(horizontal: 8, vertical: 8),
@@ -629,7 +745,7 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
                 ),
               ),
             )
-          else if (!_isLoadingMore && _tracks.isNotEmpty && _tracks.length < totalDisplay)
+          else if (!_isLoadingMore && _tracks.isNotEmpty && _hasMoreTracks)
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 20),
@@ -640,7 +756,7 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
                     crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
                       Text(
-                        '已加载 ${_tracks.length} 首 · 剩余 ${totalDisplay - _tracks.length} 首未呈现',
+                        '已加载 ${_tracks.length} 首 · 还有 ${_allTrackIds.length - _loadedIdOffset} 首待加载',
                         style: TextStyle(fontSize: 12, color: theme.textMuted),
                       ),
                       SoftButton(
@@ -655,13 +771,15 @@ class _DesktopToplistDetailViewState extends State<DesktopToplistDetailView> {
                 ),
               ),
             )
-          else if (_tracks.isNotEmpty && _tracks.length >= totalDisplay)
+          else if (_tracks.isNotEmpty && !_hasMoreTracks)
             SliverToBoxAdapter(
               child: Padding(
                 padding: const EdgeInsets.symmetric(vertical: 28),
                 child: Center(
                   child: Text(
-                    '已加载全部 $totalDisplay 首曲目',
+                    _tracks.length >= totalDisplay
+                        ? '已加载全部 $totalDisplay 首曲目'
+                        : '已加载全部 ${_tracks.length} 首可播曲目（共 $totalDisplay 首）',
                     style: TextStyle(fontSize: 12, color: theme.textMuted),
                   ),
                 ),
