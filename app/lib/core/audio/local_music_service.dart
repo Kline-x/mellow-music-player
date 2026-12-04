@@ -2,9 +2,273 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'track_model.dart';
 import '../storage/storage_service.dart';
+
+/// 本地音频后缀筛选模式
+enum LocalExtensionFilterMode {
+  /// 仅包含已选/自定义后缀
+  whitelist,
+
+  /// 排除已选/自定义后缀（从支持的音频格式中剔除）
+  blacklist,
+}
+
+/// 本地音频深度扫描过滤规则配置
+class LocalScanFilterConfig {
+  final LocalExtensionFilterMode mode;
+  final Set<String> selectedExtensions;
+  final List<String> customExtensions;
+  final int minBytes;
+  final int minDurationSec;
+
+  const LocalScanFilterConfig({
+    this.mode = LocalExtensionFilterMode.whitelist,
+    Set<String>? selectedExtensions,
+    this.customExtensions = const [],
+    this.minBytes = LocalMusicService.minValidAudioFileBytes,
+    this.minDurationSec = 5,
+  }) : selectedExtensions =
+            selectedExtensions ?? LocalMusicService.defaultSelectedExtensions;
+
+  factory LocalScanFilterConfig.defaults() => const LocalScanFilterConfig();
+
+  /// 将任意用户输入后缀规范化为带前导点号的小写格式（如 `FLAC` -> `.flac`）
+  static String normalizeExtension(String raw) {
+    final trimmed = raw.trim().toLowerCase();
+    if (trimmed.isEmpty) return '';
+    return trimmed.startsWith('.') ? trimmed : '.$trimmed';
+  }
+
+  /// 解析逗号/空格/分号分隔的自定义后缀字符串
+  static List<String> parseCustomExtensions(String rawInput) {
+    final tokens = rawInput.split(RegExp(r'[\s,;，；]+'));
+    final seen = <String>{};
+    final result = <String>[];
+    for (final token in tokens) {
+      final normalized = normalizeExtension(token);
+      if (normalized.length <= 1) continue;
+      if (seen.add(normalized)) {
+        result.add(normalized);
+      }
+    }
+    return result;
+  }
+
+  /// 当前规则生效的后缀集合（selectedExtensions ∪ customExtensions）
+  Set<String> get effectiveExtensions {
+    final set = <String>{};
+    for (final ext in selectedExtensions) {
+      final norm = normalizeExtension(ext);
+      if (norm.length > 1) set.add(norm);
+    }
+    for (final ext in customExtensions) {
+      final norm = normalizeExtension(ext);
+      if (norm.length > 1) set.add(norm);
+    }
+    return set;
+  }
+
+  /// 判断指定后缀是否通过当前白名单/黑名单过滤规则
+  bool matchesExtension(String rawExtension) {
+    final ext = normalizeExtension(rawExtension);
+    if (ext.length <= 1) return false;
+    final configured = effectiveExtensions;
+
+    switch (mode) {
+      case LocalExtensionFilterMode.whitelist:
+        return configured.contains(ext);
+      case LocalExtensionFilterMode.blacklist:
+        // 黑名单模式仅针对支持的音频格式（避免非音频杂文件误入）
+        if (!LocalMusicService.supportedExtensions.contains(ext)) {
+          return false;
+        }
+        return !configured.contains(ext);
+    }
+  }
+
+  /// 综合后缀、最小体积与最短时长判定文件是否满足扫描筛选条件
+  bool matchesCriteria({
+    required String extension,
+    required int sizeBytes,
+    int durationMs = 0,
+  }) {
+    if (!matchesExtension(extension)) return false;
+    if (minBytes > 0 && sizeBytes < minBytes) return false;
+    if (minDurationSec > 0 &&
+        durationMs > 0 &&
+        durationMs < minDurationSec * 1000) {
+      return false;
+    }
+    return true;
+  }
+
+  /// 切换白名单/黑名单模式时保持预设集合语义直观反演
+  LocalScanFilterConfig switchMode(LocalExtensionFilterMode nextMode) {
+    if (nextMode == mode) return this;
+    final normalizedSelected =
+        selectedExtensions.map(normalizeExtension).where((e) => e.length > 1).toSet();
+    final inverted = LocalMusicService.supportedExtensions
+        .where((ext) => !normalizedSelected.contains(ext))
+        .toSet();
+    return copyWith(
+      mode: nextMode,
+      selectedExtensions: inverted,
+    );
+  }
+
+  LocalScanFilterConfig copyWith({
+    LocalExtensionFilterMode? mode,
+    Set<String>? selectedExtensions,
+    List<String>? customExtensions,
+    int? minBytes,
+    int? minDurationSec,
+  }) {
+    return LocalScanFilterConfig(
+      mode: mode ?? this.mode,
+      selectedExtensions: selectedExtensions ?? this.selectedExtensions,
+      customExtensions: customExtensions ?? this.customExtensions,
+      minBytes: minBytes ?? this.minBytes,
+      minDurationSec: minDurationSec ?? this.minDurationSec,
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    final sortedSelected = selectedExtensions
+        .map(normalizeExtension)
+        .where((e) => e.length > 1)
+        .toSet()
+        .toList()
+      ..sort();
+    final cleanCustom = customExtensions
+        .map(normalizeExtension)
+        .where((e) => e.length > 1)
+        .toSet()
+        .toList();
+    return <String, dynamic>{
+      'mode': mode.name,
+      'selectedExtensions': sortedSelected,
+      'customExtensions': cleanCustom,
+      'minBytes': minBytes,
+      'minDurationSec': minDurationSec,
+      // 兼容 StorageService 默认字段键名
+      'enabled': minBytes > 0 || minDurationSec > 0,
+      'minSizeKb': minBytes ~/ 1024,
+      'minDurationSeconds': minDurationSec,
+    };
+  }
+
+  factory LocalScanFilterConfig.fromJson(Map<String, dynamic> json) {
+    final rawMode = json['mode']?.toString().trim().toLowerCase();
+    final mode = rawMode == LocalExtensionFilterMode.blacklist.name
+        ? LocalExtensionFilterMode.blacklist
+        : LocalExtensionFilterMode.whitelist;
+
+    Set<String> selectedExtensions;
+    final rawSelected = json['selectedExtensions'];
+    if (rawSelected is List) {
+      selectedExtensions = rawSelected
+          .map((e) => normalizeExtension(e.toString()))
+          .where((e) => e.length > 1)
+          .toSet();
+    } else {
+      selectedExtensions = mode == LocalExtensionFilterMode.whitelist
+          ? Set<String>.from(LocalMusicService.supportedExtensions)
+          : <String>{};
+    }
+
+    final customExtensions = <String>[];
+    final rawCustom = json['customExtensions'];
+    if (rawCustom is List) {
+      final seen = <String>{};
+      for (final item in rawCustom) {
+        final norm = normalizeExtension(item.toString());
+        if (norm.length > 1 && seen.add(norm)) {
+          customExtensions.add(norm);
+        }
+      }
+    }
+
+    int minBytes;
+    if (json['minBytes'] is num) {
+      minBytes = (json['minBytes'] as num).toInt().clamp(0, 1 << 30);
+    } else if (json['minSizeKb'] is num) {
+      minBytes =
+          ((json['minSizeKb'] as num).toInt().clamp(0, 1 << 20)) * 1024;
+    } else if (json['enabled'] == false) {
+      minBytes = 0;
+    } else {
+      minBytes = LocalMusicService.minValidAudioFileBytes;
+    }
+
+    int minDurationSec;
+    if (json['minDurationSec'] is num) {
+      minDurationSec = (json['minDurationSec'] as num).toInt().clamp(0, 86400);
+    } else if (json['minDurationSeconds'] is num) {
+      minDurationSec =
+          (json['minDurationSeconds'] as num).toInt().clamp(0, 86400);
+    } else if (json['enabled'] == false) {
+      minDurationSec = 0;
+    } else {
+      minDurationSec = 5;
+    }
+
+    return LocalScanFilterConfig(
+      mode: mode,
+      selectedExtensions: selectedExtensions,
+      customExtensions: customExtensions,
+      minBytes: minBytes,
+      minDurationSec: minDurationSec,
+    );
+  }
+}
+
+/// 扫描向导候选音频条目模型
+class LocalScanCandidate {
+  final Track track;
+  final String filePath;
+  final String folderPath;
+  final String extension;
+  final int sizeBytes;
+  final bool isLossless;
+  bool selected;
+  final bool alreadyInLibrary;
+
+  LocalScanCandidate({
+    required this.track,
+    required this.filePath,
+    required this.folderPath,
+    required this.extension,
+    required this.sizeBytes,
+    required this.isLossless,
+    this.selected = true,
+    this.alreadyInLibrary = false,
+  });
+
+  LocalScanCandidate copyWith({
+    Track? track,
+    String? filePath,
+    String? folderPath,
+    String? extension,
+    int? sizeBytes,
+    bool? isLossless,
+    bool? selected,
+    bool? alreadyInLibrary,
+  }) {
+    return LocalScanCandidate(
+      track: track ?? this.track,
+      filePath: filePath ?? this.filePath,
+      folderPath: folderPath ?? this.folderPath,
+      extension: extension ?? this.extension,
+      sizeBytes: sizeBytes ?? this.sizeBytes,
+      isLossless: isLossless ?? this.isLossless,
+      selected: selected ?? this.selected,
+      alreadyInLibrary: alreadyInLibrary ?? this.alreadyInLibrary,
+    );
+  }
+}
 
 /// 本地音频文件基础元数据解析结果
 class _AudioHeaderMetadata {
@@ -22,27 +286,144 @@ class _AudioHeaderMetadata {
 }
 
 /// 本地音频文件扫描与曲库管理引擎
-class LocalMusicService {
+class LocalMusicService extends ChangeNotifier {
   static final LocalMusicService instance = LocalMusicService._internal();
+
+  static const MethodChannel _windowChannel =
+      MethodChannel('com.kline.mellow_music/window');
+  static const MethodChannel _androidAudioChannel =
+      MethodChannel('com.kline.mellow_music/android_audio');
 
   LocalMusicService._internal() {
     loadFromStorage();
   }
 
   static const List<String> supportedExtensions = [
-    '.flac',
     '.mp3',
+    '.flac',
     '.wav',
     '.ogg',
     '.m4a',
     '.aac',
+    '.ape',
+    '.opus',
+    '.wma',
+    '.alac',
+    '.aiff',
+    '.aif',
+    '.dsf',
+    '.dff',
+    '.amr',
+    '.mid',
   ];
+
+  static const Set<String> defaultSelectedExtensions = {
+    '.mp3',
+    '.flac',
+    '.wav',
+    '.ogg',
+    '.m4a',
+    '.aac',
+    '.ape',
+    '.opus',
+    '.wma',
+    '.alac',
+    '.aiff',
+    '.aif',
+    '.dsf',
+    '.dff',
+    '.amr',
+    '.mid',
+  };
+
+  static const Set<String> losslessExtensions = {
+    '.flac',
+    '.wav',
+    '.ape',
+    '.alac',
+    '.aiff',
+    '.aif',
+    '.dsf',
+    '.dff',
+  };
+
+  static const List<String> _androidCommonDirectories = [
+    '/storage/emulated/0/Music',
+    '/storage/emulated/0/Download',
+    '/storage/emulated/0/Downloads',
+    '/storage/emulated/0/Podcasts',
+    '/storage/emulated/0/Documents',
+    '/storage/emulated/0/netease/cloudmusic/Music',
+    '/storage/emulated/0/KuwoMusic/music',
+    '/storage/emulated/0/kgmusic/download',
+    '/storage/emulated/0/QQMusic/song',
+    '/sdcard/Music',
+    '/sdcard/Download',
+  ];
+
+  @visibleForTesting
+  bool? debugForceAndroidOverride;
+
+  @visibleForTesting
+  bool? debugForceDesktopOverride;
+
+  @visibleForTesting
+  String? debugHomeOverride;
 
   final List<Track> _localTracks = [];
   final List<String> _scannedDirectories = [];
 
   List<Track> get localTracks => List.unmodifiable(_localTracks);
   List<String> get scannedDirectories => List.unmodifiable(_scannedDirectories);
+
+  bool get _isAndroidRuntime {
+    if (kIsWeb) return false;
+    if (debugForceAndroidOverride != null) return debugForceAndroidOverride!;
+    return Platform.isAndroid;
+  }
+
+  bool get _isDesktopRuntime {
+    if (kIsWeb) return false;
+    if (debugForceDesktopOverride != null) return debugForceDesktopOverride!;
+    if (debugForceAndroidOverride == true) return false;
+    return Platform.isMacOS || Platform.isWindows || Platform.isLinux;
+  }
+
+  /// 判断指定后缀是否为无损或高解析度音频格式
+  static bool isLosslessExtension(String rawExtension) {
+    return losslessExtensions.contains(
+      LocalScanFilterConfig.normalizeExtension(rawExtension),
+    );
+  }
+
+  /// 从曲目中提取标准化后缀名（例如 `.flac`）
+  static String extractTrackExtension(Track track) {
+    final path = track.localPath;
+    if (path != null && path.trim().isNotEmpty) {
+      final ext = p.extension(path.trim()).toLowerCase();
+      if (ext.isNotEmpty) return ext;
+    }
+    final upperAlbum = track.album.toUpperCase();
+    for (final ext in supportedExtensions) {
+      final token = ext.substring(1).toUpperCase();
+      if (upperAlbum.contains('本地 $token')) {
+        return ext;
+      }
+    }
+    return '.other';
+  }
+
+  /// 格式化文件大小标签（供扫描向导与曲库页共用）
+  static String formatBytesLabel(int bytes) {
+    if (bytes <= 0) return '0 B';
+    if (bytes < 1024) return '$bytes B';
+    final kb = bytes / 1024;
+    if (kb < 1024) return '${kb.toStringAsFixed(0)} KB';
+    final mb = kb / 1024;
+    if (mb < 1024) return '${mb.toStringAsFixed(1)} MB';
+    final gb = mb / 1024;
+    return '${gb.toStringAsFixed(2)} GB';
+  }
 
   /// 规范化路径（消除 `..` / 冗余斜杠，Windows 下小写归一化）
   static String normalizeTrackPath(String rawPath) {
@@ -60,6 +441,20 @@ class LocalMusicService {
     return 'local_$digest';
   }
 
+  /// 读取本地扫描过滤配置
+  LocalScanFilterConfig getFilterConfig() {
+    final raw = StorageService.instance.getLocalScanFilterConfig();
+    return LocalScanFilterConfig.fromJson(raw);
+  }
+
+  /// 持久化本地扫描过滤配置
+  Future<bool> saveFilterConfig(LocalScanFilterConfig config) async {
+    final ok =
+        await StorageService.instance.saveLocalScanFilterConfig(config.toJson());
+    notifyListeners();
+    return ok;
+  }
+
   /// 从持久化中读取本地曲库
   void loadFromStorage() {
     final savedTracks = StorageService.instance.getLocalTracks();
@@ -73,10 +468,368 @@ class LocalMusicService {
       _scannedDirectories.clear();
       _scannedDirectories.addAll(savedDirs);
     }
+    notifyListeners();
   }
 
   static const int minValidAudioFileBytes = 64 * 1024;
   static const Duration minValidAudioDuration = Duration(seconds: 5);
+
+  /// 新增用户扫描目录并持久化（按规范化路径去重）
+  Future<bool> addScanDirectory(String dirPath) async {
+    final clean = dirPath.trim();
+    if (clean.isEmpty) return false;
+    final norm = normalizeTrackPath(clean);
+    if (_scannedDirectories.any((d) => normalizeTrackPath(d) == norm)) {
+      return false;
+    }
+    _scannedDirectories.add(clean);
+    await StorageService.instance.saveLocalDirectories(_scannedDirectories);
+    notifyListeners();
+    return true;
+  }
+
+  /// 移除用户扫描目录并持久化
+  Future<bool> removeScanDirectory(String dirPath) async {
+    final norm = normalizeTrackPath(dirPath.trim());
+    final before = _scannedDirectories.length;
+    _scannedDirectories.removeWhere((d) => normalizeTrackPath(d) == norm);
+    if (_scannedDirectories.length == before) return false;
+    await StorageService.instance.saveLocalDirectories(_scannedDirectories);
+    notifyListeners();
+    return true;
+  }
+
+  /// 调起原生系统目录选择器（macOS NSOpenPanel / Windows IFileOpenDialog / Android SAF）
+  Future<String?> pickMusicDirectory() async {
+    if (kIsWeb) return null;
+    if (!(_isDesktopRuntime || _isAndroidRuntime)) {
+      return null;
+    }
+    try {
+      final selectedPath =
+          await _windowChannel.invokeMethod<String>('pickMusicDirectory');
+      if (selectedPath != null && selectedPath.trim().isNotEmpty) {
+        return selectedPath.trim();
+      }
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    } catch (e) {
+      debugPrint('[LocalMusicService] 调起原生目录选择器异常: $e');
+      return null;
+    }
+    return null;
+  }
+
+  /// 申请系统音频读取权限（Android 13+ READ_MEDIA_AUDIO / 旧版 READ_EXTERNAL_STORAGE）
+  Future<bool> ensureAudioPermission() async {
+    if (kIsWeb) return false;
+    if (!_isAndroidRuntime) return true;
+    try {
+      final hasPerm =
+          await _androidAudioChannel.invokeMethod<bool>('hasAudioPermission');
+      if (hasPerm == true) return true;
+      final granted = await _androidAudioChannel
+          .invokeMethod<bool>('requestAudioPermission');
+      return granted == true;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException catch (e) {
+      debugPrint('[LocalMusicService] 音频权限申请异常: $e');
+      return false;
+    } catch (e) {
+      debugPrint('[LocalMusicService] 音频权限检测异常: $e');
+      return false;
+    }
+  }
+
+  /// 收集平台自动探测的本地扫描目录列表（按规范化路径去重）
+  List<String> resolveScanDirectories({
+    List<String>? customDirectories,
+    bool? includeSystemDirectories,
+  }) {
+    if (kIsWeb) return const [];
+    final dirs = <String>[];
+    final seenNorm = <String>{};
+
+    void addDir(String raw) {
+      final clean = raw.trim();
+      if (clean.isEmpty) return;
+      final norm = normalizeTrackPath(clean);
+      if (seenNorm.add(norm)) {
+        dirs.add(clean);
+      }
+    }
+
+    for (final d in customDirectories ?? _scannedDirectories) {
+      addDir(d);
+    }
+
+    final isFlutterTest = !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
+    final shouldIncludeSystem = includeSystemDirectories ??
+        (debugHomeOverride != null ||
+            debugForceAndroidOverride == true ||
+            !isFlutterTest);
+
+    if (!shouldIncludeSystem) {
+      return dirs;
+    }
+
+    if (_isAndroidRuntime) {
+      for (final d in _androidCommonDirectories) {
+        addDir(d);
+      }
+    } else if (_isDesktopRuntime) {
+      final home = debugHomeOverride ??
+          Platform.environment['HOME'] ??
+          Platform.environment['USERPROFILE'] ??
+          '';
+      if (home.trim().isNotEmpty) {
+        addDir(p.join(home, 'Music'));
+        addDir(p.join(home, 'Downloads'));
+        addDir(p.join(home, 'Desktop'));
+      }
+    }
+    return dirs;
+  }
+
+  /// 深度扫描本地音频候选列表（Android MediaStore + 多目录扫描，严格按过滤规则筛选）
+  Future<List<LocalScanCandidate>> scanCandidates({
+    LocalScanFilterConfig? config,
+    List<String>? directories,
+    bool? includeSystemDirectories,
+    void Function(int count, String currentDir)? onProgress,
+  }) async {
+    if (kIsWeb) return const [];
+
+    final effectiveConfig = config ?? getFilterConfig();
+    final candidateByNormPath = <String, LocalScanCandidate>{};
+    final existingLibraryNorms = <String>{
+      for (final t in _localTracks)
+        if (t.localPath != null && t.localPath!.isNotEmpty)
+          normalizeTrackPath(t.localPath!),
+    };
+
+    // 1. Android 端优先申请 READ_MEDIA_AUDIO 权限并查询 MediaStore 全机音频库
+    if (_isAndroidRuntime) {
+      await ensureAudioPermission();
+      onProgress?.call(0, 'Android MediaStore 全机音频库');
+      try {
+        final rawItems = await _windowChannel
+            .invokeMethod<List<dynamic>>('queryMediaStoreAudio');
+        if (rawItems != null) {
+          for (final rawItem in rawItems) {
+            if (rawItem is! Map) continue;
+            final path = rawItem['path']?.toString().trim() ?? '';
+            if (path.isEmpty) continue;
+
+            final ext = p.extension(path).toLowerCase();
+            int sizeBytes = (rawItem['sizeBytes'] as num?)?.toInt() ?? 0;
+            if (sizeBytes <= 0) {
+              try {
+                final f = File(path);
+                if (await f.exists()) {
+                  sizeBytes = await f.length();
+                }
+              } catch (_) {}
+            }
+            final durationMs = (rawItem['durationMs'] as num?)?.toInt() ?? 0;
+
+            if (!effectiveConfig.matchesCriteria(
+              extension: ext,
+              sizeBytes: sizeBytes,
+              durationMs: durationMs,
+            )) {
+              continue;
+            }
+
+            final normPath = normalizeTrackPath(path);
+            if (candidateByNormPath.containsKey(normPath)) continue;
+
+            final fallbackMeta = _parseFileNameAndAlbum(path);
+            final rawTitle = rawItem['title']?.toString().trim() ?? '';
+            final rawArtist = rawItem['artist']?.toString().trim() ?? '';
+            final rawAlbum = rawItem['album']?.toString().trim() ?? '';
+
+            final title = rawTitle.isNotEmpty ? rawTitle : fallbackMeta.title;
+            final artist =
+                rawArtist.isNotEmpty ? rawArtist : fallbackMeta.artist;
+            final album = rawAlbum.isNotEmpty ? rawAlbum : fallbackMeta.album;
+            final lrcLyrics = await _readSiblingLrcFile(File(path));
+
+            final track = Track(
+              id: buildStableTrackId(path),
+              title: title,
+              artist: artist,
+              album: album,
+              duration: Duration(milliseconds: durationMs > 0 ? durationMs : 0),
+              coverUrl: '',
+              source: 'local',
+              localPath: path,
+              audioUrl: null,
+              lyrics: lrcLyrics.isNotEmpty
+                  ? lrcLyrics
+                  : _defaultLocalLyrics(title, artist),
+            );
+
+            final folderPath = p.dirname(path);
+            candidateByNormPath[normPath] = LocalScanCandidate(
+              track: track,
+              filePath: path,
+              folderPath: folderPath,
+              extension: ext,
+              sizeBytes: sizeBytes,
+              isLossless: isLosslessExtension(ext),
+              selected: true,
+              alreadyInLibrary: existingLibraryNorms.contains(normPath),
+            );
+            onProgress?.call(candidateByNormPath.length, folderPath);
+          }
+        }
+      } on MissingPluginException {
+        debugPrint('[LocalMusicService] queryMediaStoreAudio 通道未注册，回退目录扫描');
+      } on PlatformException catch (e) {
+        debugPrint('[LocalMusicService] queryMediaStoreAudio 调用失败: $e');
+      } catch (e) {
+        debugPrint('[LocalMusicService] MediaStore 扫描异常: $e');
+      }
+    }
+
+    // 2. 叠加平台常见目录与用户配置目录扫描（逐目录独立 try/catch 防沙箱无权限中断）
+    final scanDirs = resolveScanDirectories(
+      customDirectories: directories,
+      includeSystemDirectories: includeSystemDirectories,
+    );
+
+    for (final dirPath in scanDirs) {
+      onProgress?.call(candidateByNormPath.length, dirPath);
+      try {
+        final dir = Directory(dirPath);
+        if (!await dir.exists()) continue;
+
+        await for (final entity in dir
+            .list(recursive: true, followLinks: false)
+            .handleError((Object error) {
+          debugPrint('[LocalMusicService] 扫描子目录受限跳过($dirPath): $error');
+        })) {
+          if (entity is! File) continue;
+          final filePath = entity.path;
+          final normPath = normalizeTrackPath(filePath);
+          if (candidateByNormPath.containsKey(normPath)) continue;
+
+          final ext = p.extension(filePath).toLowerCase();
+          if (!effectiveConfig.matchesExtension(ext)) continue;
+
+          int sizeBytes = 0;
+          try {
+            sizeBytes = await entity.length();
+          } catch (_) {
+            continue;
+          }
+          if (effectiveConfig.minBytes > 0 &&
+              sizeBytes < effectiveConfig.minBytes) {
+            continue;
+          }
+
+          Track track;
+          try {
+            track = await parseAudioFileAsync(entity);
+          } catch (e) {
+            debugPrint('[LocalMusicService] 解析候选音频失败($filePath): $e');
+            continue;
+          }
+
+          if (!effectiveConfig.matchesCriteria(
+            extension: ext,
+            sizeBytes: sizeBytes,
+            durationMs: track.duration.inMilliseconds,
+          )) {
+            continue;
+          }
+
+          final folderPath = p.dirname(filePath);
+          candidateByNormPath[normPath] = LocalScanCandidate(
+            track: track,
+            filePath: filePath,
+            folderPath: folderPath,
+            extension: ext,
+            sizeBytes: sizeBytes,
+            isLossless: isLosslessExtension(ext),
+            selected: true,
+            alreadyInLibrary: existingLibraryNorms.contains(normPath),
+          );
+          onProgress?.call(candidateByNormPath.length, dirPath);
+        }
+      } catch (e) {
+        debugPrint('[LocalMusicService] 目录受限或扫描异常已跳过($dirPath): $e');
+      }
+    }
+
+    final results = candidateByNormPath.values.toList()
+      ..sort((a, b) => a.filePath.compareTo(b.filePath));
+    return results;
+  }
+
+  /// 批量将勾选的扫描候选曲目去重入库并持久化
+  Future<int> importCandidates(List<LocalScanCandidate> selected) async {
+    final existingIds = <String>{for (final t in _localTracks) t.id};
+    final existingPaths = <String>{
+      for (final t in _localTracks)
+        if (t.localPath != null && t.localPath!.isNotEmpty)
+          normalizeTrackPath(t.localPath!),
+    };
+
+    int addedCount = 0;
+    for (final candidate in selected) {
+      if (!candidate.selected) continue;
+      final track = candidate.track;
+      final normPath = normalizeTrackPath(candidate.filePath);
+      if (existingIds.contains(track.id) || existingPaths.contains(normPath)) {
+        continue;
+      }
+      existingIds.add(track.id);
+      existingPaths.add(normPath);
+      _localTracks.add(track);
+      addedCount++;
+    }
+
+    if (addedCount > 0) {
+      await StorageService.instance.saveLocalTracks(_localTracks);
+      notifyListeners();
+    }
+    return addedCount;
+  }
+
+  /// 批量移除指定 ID 的本地曲目并持久化
+  Future<int> removeLocalTracksByIds(Set<String> trackIds) async {
+    if (trackIds.isEmpty) return 0;
+    final before = _localTracks.length;
+    _localTracks.removeWhere((t) => trackIds.contains(t.id));
+    final removedCount = before - _localTracks.length;
+    if (removedCount > 0) {
+      await StorageService.instance.saveLocalTracks(_localTracks);
+      notifyListeners();
+    }
+    return removedCount;
+  }
+
+  /// 扫描全部已配置的本地目录（向后兼容接口）
+  Future<int> scanAllConfiguredDirectories({
+    bool recursive = true,
+    bool? filterFragments,
+  }) async {
+    if (kIsWeb) return 0;
+    int totalAdded = 0;
+    for (final dirPath in List<String>.of(_scannedDirectories)) {
+      totalAdded += await scanDirectory(
+        dirPath,
+        recursive: recursive,
+        filterFragments: filterFragments,
+      );
+    }
+    return totalAdded;
+  }
 
   /// 异步流式扫描指定本地目录（避免同步 listSync 阻塞主线程；真机默认过滤 <64KB 或 <5s 提示音碎片）
   Future<int> scanDirectory(
@@ -84,6 +837,7 @@ class LocalMusicService {
     bool recursive = true,
     bool? filterFragments,
   }) async {
+    if (kIsWeb) return 0;
     final dir = Directory(dirPath);
     if (!await dir.exists()) {
       debugPrint('[LocalMusicService] 目录不存在: $dirPath');
@@ -95,8 +849,8 @@ class LocalMusicService {
       await StorageService.instance.saveLocalDirectories(_scannedDirectories);
     }
 
-    final shouldFilter =
-        filterFragments ?? !Platform.environment.containsKey('FLUTTER_TEST');
+    final shouldFilter = filterFragments ??
+        (!kIsWeb && !Platform.environment.containsKey('FLUTTER_TEST'));
 
     final existingNormalizedPaths = <String>{
       for (final t in _localTracks)
@@ -155,6 +909,7 @@ class LocalMusicService {
 
     if (addedCount > 0) {
       await StorageService.instance.saveLocalTracks(_localTracks);
+      notifyListeners();
     }
     return addedCount;
   }
@@ -705,13 +1460,18 @@ class LocalMusicService {
             normalizeTrackPath(t.localPath!) == normPath))) {
       _localTracks.insert(0, track);
       StorageService.instance.saveLocalTracks(_localTracks);
+      notifyListeners();
     }
   }
 
   /// 移除单首本地曲目
   void removeLocalTrack(String trackId) {
+    final before = _localTracks.length;
     _localTracks.removeWhere((t) => t.id == trackId);
-    StorageService.instance.saveLocalTracks(_localTracks);
+    if (_localTracks.length != before) {
+      StorageService.instance.saveLocalTracks(_localTracks);
+      notifyListeners();
+    }
   }
 
   /// 清空本地曲库
@@ -720,5 +1480,6 @@ class LocalMusicService {
     _scannedDirectories.clear();
     StorageService.instance.saveLocalTracks(_localTracks);
     StorageService.instance.saveLocalDirectories(_scannedDirectories);
+    notifyListeners();
   }
 }
