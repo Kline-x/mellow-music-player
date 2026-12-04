@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io' show Platform;
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart' show AssetBundle, rootBundle;
 import 'package:http/http.dart' as http;
 import '../storage/storage_service.dart';
 import 'lx_js_bridge.dart';
@@ -1175,6 +1176,22 @@ class LxSourceEngine extends ChangeNotifier {
     'lx_ikun',
   };
 
+  /// 默认随包内置的真实可用落雪社区音源脚本资产清单（app/assets/lx_sources/**）
+  static const List<({String id, String assetPath})> bundledRealScriptAssets = [
+    (id: 'lx_xinghai', assetPath: 'assets/lx_sources/lx_xinghai.js'),
+    (id: 'lx_changqing', assetPath: 'assets/lx_sources/lx_changqing.js'),
+    (id: 'lx_qingliang', assetPath: 'assets/lx_sources/lx_qingliang.js'),
+    (id: 'lx_huanyin', assetPath: 'assets/lx_sources/lx_huanyin.js'),
+  ];
+
+  /// 随包内置真实落雪脚本 ID 集合
+  static const Set<String> bundledRealScriptIds = {
+    'lx_xinghai',
+    'lx_changqing',
+    'lx_qingliang',
+    'lx_huanyin',
+  };
+
   final Map<String, LxSourceDriver> _drivers = {};
   String _activeSourceId = LxPlatformId.mellow;
   AudioQuality _preferredQuality = AudioQuality.flac;
@@ -1195,8 +1212,11 @@ class LxSourceEngine extends ChangeNotifier {
     _initializeDefaultDrivers();
   }
 
-  /// 从本地持久化存储恢复配置与已导入的脚本
-  Future<void> initFromStorage() async {
+  /// 从本地持久化存储恢复配置与已导入的脚本，并按需加载随包内置的真实落雪社区音源
+  Future<void> initFromStorage({
+    bool loadBundledAssets = true,
+    AssetBundle? bundle,
+  }) async {
     _initializedFromStorage = true;
     final storage = StorageService.instance;
 
@@ -1215,6 +1235,7 @@ class LxSourceEngine extends ChangeNotifier {
           final customDriver = LxCustomScriptDriver.fromScript(script);
           final isLegacyBuiltin =
               _builtinPlaceholderIds.contains(customDriver.metadata.id) ||
+                  bundledRealScriptIds.contains(customDriver.metadata.id) ||
                   customDriver.metadata.author.contains('Mellow Community') ||
                   customDriver.metadata.author == 'MellowLxCommunity';
           if (isLegacyBuiltin) {
@@ -1273,6 +1294,11 @@ class LxSourceEngine extends ChangeNotifier {
       _drivers['lx_official_builtin'] = LxOfficialSourceDriver();
     }
 
+    // 默认自动加载随包内置的真实落雪社区音源脚本（真实客户端冷启动即激活）
+    if (loadBundledAssets && !LxCustomScriptDriver._isRunningInTest) {
+      await loadBundledRealScripts(bundle: bundle);
+    }
+
     // 若检测到覆盖升级遗留的旧内置死链模板污染，立即覆写净化本地持久化
     if (hadLegacyBuiltinPollution) {
       _persistCustomScripts();
@@ -1296,11 +1322,66 @@ class LxSourceEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 加载随包内置的真实落雪社区音源脚本（星海/长青/轻量/幻音）并在可用原生 JS 沙箱中激活
+  Future<void> loadBundledRealScripts({AssetBundle? bundle}) async {
+    final loader = bundle ?? rootBundle;
+    final driversToInit = <LxCustomScriptDriver>[];
+
+    for (final item in bundledRealScriptAssets) {
+      final existing = _drivers[item.id];
+      if (existing is LxCustomScriptDriver && !existing.isTemplatePlaceholder) {
+        if (!existing.isSandboxInited &&
+            LxScriptRunner.hasSandboxEventHandlers(
+              existing.metadata.scriptContent ?? '',
+            )) {
+          driversToInit.add(existing);
+        }
+        continue;
+      }
+      try {
+        final script = await loader.loadString(item.assetPath);
+        if (script.trim().isEmpty) continue;
+        final driver = LxCustomScriptDriver.fromScript(
+          script,
+          customId: item.id,
+        );
+        _drivers[item.id] = driver;
+        if (!driver.isTemplatePlaceholder &&
+            LxScriptRunner.hasSandboxEventHandlers(script)) {
+          driversToInit.add(driver);
+        }
+      } catch (e) {
+        debugPrint('[LxSourceEngine] 加载内置落雪脚本失败 (${item.id}): $e');
+      }
+    }
+
+    if (driversToInit.isNotEmpty) {
+      try {
+        if (await LxJsBridge.instance.isAvailable()) {
+          await Future.wait(
+            driversToInit.map(
+              (drv) => drv
+                  .initialize()
+                  .then((_) => notifyListeners())
+                  .catchError((_) {}),
+            ),
+          ).timeout(
+            const Duration(milliseconds: 1800),
+            onTimeout: () => <dynamic>[],
+          );
+        }
+      } catch (_) {}
+    }
+
+    notifyListeners();
+  }
+
   void _persistCustomScripts() {
     final scripts = <String>[];
     for (final driver in _drivers.values) {
       if (driver is LxCustomScriptDriver &&
           !_builtinPlaceholderIds.contains(driver.metadata.id) &&
+          !bundledRealScriptIds.contains(driver.metadata.id) &&
           driver.metadata.scriptContent != null &&
           driver.metadata.scriptContent!.isNotEmpty) {
         scripts.add(driver.metadata.scriptContent!);
@@ -1337,8 +1418,14 @@ class LxSourceEngine extends ChangeNotifier {
 
   List<LxSourceMetadata> get sources => registeredSources;
 
-  /// 用户可见的音源元数据列表（过滤单测 Mock 驱动 mellow 与处于空壳占位态的 lx_default_aggregate，并将真实可用落雪官方内置音源置顶）
+  /// 用户可见的音源元数据列表（过滤单测 Mock 驱动 mellow 与空壳占位，且当内置真实落雪源存在时自动隐藏失效占位源）
   List<LxSourceMetadata> get visibleSources {
+    final hasRealBundled = _drivers.values.any(
+      (d) =>
+          bundledRealScriptIds.contains(d.metadata.id) &&
+          d is LxCustomScriptDriver &&
+          !d.isTemplatePlaceholder,
+    );
     final list = _drivers.values
         .where((d) {
           if (d.metadata.id == LxPlatformId.mellow) return false;
@@ -1347,17 +1434,27 @@ class LxSourceEngine extends ChangeNotifier {
               d.isTemplatePlaceholder) {
             return false;
           }
+          if (hasRealBundled &&
+              _builtinPlaceholderIds.contains(d.metadata.id) &&
+              d is LxCustomScriptDriver &&
+              d.isTemplatePlaceholder) {
+            return false;
+          }
           return true;
         })
         .map((d) => d.metadata)
         .toList();
-    final officialIndex =
-        list.indexWhere((m) => m.id == 'lx_official_builtin');
-    if (officialIndex > 0) {
-      final official = list.removeAt(officialIndex);
-      list.insert(0, official);
+    // 排序：落雪官方内置 -> 内置真实落雪实源 -> 用户自导入脚本 -> 基础平台
+    final orderedFront = <LxSourceMetadata>[];
+    void pullById(String id) {
+      final idx = list.indexWhere((m) => m.id == id);
+      if (idx != -1) orderedFront.add(list.removeAt(idx));
     }
-    return list;
+    pullById('lx_official_builtin');
+    for (final item in bundledRealScriptAssets) {
+      pullById(item.id);
+    }
+    return [...orderedFront, ...list];
   }
 
   /// 所有音源驱动映射
@@ -1366,17 +1463,26 @@ class LxSourceEngine extends ChangeNotifier {
   /// 是否有任何已启用的音源驱动
   bool get isAnySourceLoaded => _drivers.values.any((d) => d.metadata.isEnabled);
 
-  /// 是否有用户自定义或第三方的真实外部脚本音源（严格排除内置空壳占位脚本）
+  /// 是否存在任意已完成沙箱或端点激活的可用落雪脚本驱动（含随包内置落雪实源与外部导入脚本）
+  bool get hasActiveLxScriptDriver => _drivers.values.any((d) {
+        if (!d.metadata.isEnabled || d is! LxCustomScriptDriver) return false;
+        if (d.isTemplatePlaceholder) return false;
+        return d.isSandboxInited || d.endpoint != null || d.config != null;
+      });
+
+  /// 是否有用户自定义或随包激活的真实落雪脚本音源（严格排除内置未激活的空壳占位脚本）
   bool get hasExternalCustomSource => _drivers.values.any((d) {
         if (!d.metadata.isEnabled || d.metadata.isBuiltIn) return false;
         if (d is LxCustomScriptDriver) {
           if (d.isTemplatePlaceholder) return false;
-          if (_builtinPlaceholderIds.contains(d.metadata.id)) {
+          if (_builtinPlaceholderIds.contains(d.metadata.id) ||
+              bundledRealScriptIds.contains(d.metadata.id)) {
             return d.isSandboxInited || d.endpoint != null || d.config != null;
           }
           return true;
         }
-        return !_builtinPlaceholderIds.contains(d.metadata.id);
+        return !_builtinPlaceholderIds.contains(d.metadata.id) &&
+            !bundledRealScriptIds.contains(d.metadata.id);
       });
 
   /// 获取指定音源驱动

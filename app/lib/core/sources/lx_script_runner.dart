@@ -184,12 +184,25 @@ class LxScriptRunner {
   /// 判定脚本文本是否实质性注册了落雪 `inited` / `request` 事件（区别于空壳占位模板）
   static bool hasSandboxEventHandlers(String scriptContent) {
     final hasOnRequest = RegExp(
-      r'''(?:\blx\s*\.\s*on|\bon)\s*\(\s*(?:EVENT_NAMES\.request|['"]request['"])''',
+      r'''(?:\b(?:globalThis|window)\s*\.\s*)?(?:\blx\s*\.\s*on|\bon)\s*\(\s*(?:(?:(?:globalThis|window)\s*\.\s*)?(?:lx\s*\.\s*)?EVENT_NAMES\s*\.\s*request|['"]request['"])''',
     ).hasMatch(scriptContent);
     final hasSendInited = RegExp(
-      r'''(?:\blx\s*\.\s*send|\bsend)\s*\(\s*(?:EVENT_NAMES\.inited|['"]inited['"])''',
+      r'''(?:\b(?:globalThis|window)\s*\.\s*)?(?:\blx\s*\.\s*send|\bsend)\s*\(\s*(?:(?:(?:globalThis|window)\s*\.\s*)?(?:lx\s*\.\s*)?EVENT_NAMES\s*\.\s*inited|['"]inited['"])''',
     ).hasMatch(scriptContent);
-    return hasOnRequest || hasSendInited;
+    if (hasOnRequest || hasSendInited) return true;
+
+    // 兼容混淆/压缩脚本中对 EVENT_NAMES 做 ES6 解构重命名（如 `const { EVENT_NAMES: _e } = globalThis.lx`）
+    final aliasMatch = RegExp(
+      r'\bEVENT_NAMES\s*:\s*([A-Za-z_$][\w$]*)',
+    ).firstMatch(scriptContent);
+    final evAlias = aliasMatch?.group(1);
+    if (evAlias != null && evAlias.isNotEmpty) {
+      final usedEventProp = RegExp(
+        RegExp.escape(evAlias) + r'\s*(?:\.\s*(?:request|inited)|\[)',
+      ).hasMatch(scriptContent);
+      if (usedEventProp) return true;
+    }
+    return false;
   }
 
   /// 优先尝试在跨端隔离 JS 沙箱中加载自定义脚本并捕获 `inited` 声明的真实音源列表

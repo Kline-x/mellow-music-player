@@ -484,8 +484,11 @@ class _MobileSourceManagerSheet extends StatelessWidget {
                     final isPlaceholder = driver is LxCustomScriptDriver
                         ? driver.isTemplatePlaceholder
                         : src.isTemplatePlaceholder;
+                    final isBundledReal =
+                        LxSourceEngine.bundledRealScriptIds.contains(src.id);
                     final isCustom = !src.isBuiltIn &&
-                        !builtinPlaceholderIds.contains(src.id);
+                        !builtinPlaceholderIds.contains(src.id) &&
+                        !isBundledReal;
                     final isSandboxActive = driver is LxCustomScriptDriver &&
                         !isPlaceholder &&
                         (driver.isSandboxInited ||
@@ -505,6 +508,12 @@ class _MobileSourceManagerSheet extends StatelessWidget {
                       badgeText = '官方直连';
                       badgeBg = theme.accentColor.withValues(alpha: 0.14);
                       badgeFg = theme.accentColor;
+                    } else if (isBundledReal) {
+                      badgeText = isSandboxActive ? '内置 · JS 沙箱' : '内置落雪源';
+                      badgeBg = const Color(0xFF10B981).withValues(alpha: 0.14);
+                      badgeFg = theme.isDarkMode
+                          ? const Color(0xFF34D399)
+                          : const Color(0xFF059669);
                     } else if (isCustom) {
                       badgeText = isSandboxActive ? 'JS 沙箱' : '自定义';
                       badgeBg = theme.accentColor.withValues(alpha: 0.14);

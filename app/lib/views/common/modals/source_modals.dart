@@ -1050,290 +1050,308 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
     final player = context.read<AudioPlayerService>();
     final screenH = MediaQuery.sizeOf(context).height;
     final engine = LxSourceEngine.instance;
-    final hasRealCustom = engine.hasExternalCustomSource;
 
-    return Selector<
-        AudioPlayerService,
-        ({
-          Track? track,
-          String? trackId,
-          int lyricsLength,
-          bool isLoadingLyrics,
-          String? source,
-          bool isPreview,
-          String qualityLabel,
-        })>(
-      selector: (_, p) {
-        final t = p.currentTrack;
-        return (
-          track: t,
-          trackId: t?.id,
-          lyricsLength: t?.lyrics.length ?? 0,
-          isLoadingLyrics: p.isLoadingLyrics,
-          source: t?.source,
-          isPreview: t?.isPreview ?? false,
-          qualityLabel: p.actualQualityLabel,
-        );
-      },
-      builder: (context, snap, _) {
-        final isPlayingCurrentTrack =
-            snap.track != null && snap.track!.id == widget.track.id;
-        final activeTrack =
-            isPlayingCurrentTrack ? snap.track! : widget.track;
-        final currentSource = activeTrack.source;
+    return ListenableBuilder(
+      listenable: engine,
+      builder: (context, _) {
+        final hasRealCustom =
+            engine.hasActiveLxScriptDriver || engine.hasExternalCustomSource;
 
-    bool isDriverAvailable(String id) {
-      final d = engine.getDriver(id);
-      if (d == null) return false;
-      if (d is LxCustomScriptDriver) {
-        return d.metadata.isEnabled && !d.isTemplatePlaceholder;
-      }
-      return d.metadata.isEnabled && !d.metadata.isTemplatePlaceholder;
-    }
+        return Selector<
+            AudioPlayerService,
+            ({
+              Track? track,
+              String? trackId,
+              int lyricsLength,
+              bool isLoadingLyrics,
+              String? source,
+              bool isPreview,
+              String qualityLabel,
+            })>(
+          selector: (_, p) {
+            final t = p.currentTrack;
+            return (
+              track: t,
+              trackId: t?.id,
+              lyricsLength: t?.lyrics.length ?? 0,
+              isLoadingLyrics: p.isLoadingLyrics,
+              source: t?.source,
+              isPreview: t?.isPreview ?? false,
+              qualityLabel: p.actualQualityLabel,
+            );
+          },
+          builder: (context, snap, _) {
+            final isPlayingCurrentTrack =
+                snap.track != null && snap.track!.id == widget.track.id;
+            final activeTrack =
+                isPlayingCurrentTrack ? snap.track! : widget.track;
+            final currentSource = activeTrack.source;
 
-    final customScripts = engine.sources
-        .where((s) =>
-            !s.isBuiltIn &&
-            s.id != 'lx_sixyin' &&
-            s.id != 'lx_huibq' &&
-            s.id != 'lx_ikun' &&
-            s.id != 'lx_default_aggregate')
-        .toList();
+            bool isDriverAvailable(String id) {
+              final d = engine.getDriver(id);
+              if (d == null) return false;
+              if (d is LxCustomScriptDriver) {
+                return d.metadata.isEnabled && !d.isTemplatePlaceholder;
+              }
+              return d.metadata.isEnabled && !d.metadata.isTemplatePlaceholder;
+            }
 
-    final sixyinReady = isDriverAvailable('lx_sixyin');
-    final huibqReady = isDriverAvailable('lx_huibq');
-    final ikunReady = isDriverAvailable('lx_ikun');
+            final customScripts = engine.sources
+                .where((s) =>
+                    !s.isBuiltIn &&
+                    s.id != 'lx_sixyin' &&
+                    s.id != 'lx_huibq' &&
+                    s.id != 'lx_ikun' &&
+                    s.id != 'lx_default_aggregate')
+                .toList();
 
-    final allSources = <Map<String, dynamic>>[
-      // 1. 用户已导入且真实激活的落雪 JS 沙箱 / 声明式外部脚本源置顶展示
-      for (final cs in customScripts)
-        () {
-          final ready = isDriverAvailable(cs.id);
-          return <String, dynamic>{
-            'id': 'lx-${cs.id}',
-            'name': ready ? '${cs.name} · 真实落雪脚本源' : '${cs.name} · 占位模板源',
-            'badge': ready ? '可用 · JS 沙箱' : '未配端点 · 占位',
-            'desc': ready
-                ? (cs.description.isNotEmpty
-                    ? cs.description
-                    : '已在 globalThis.lx 隔离沙箱激活，支持直链解析')
-                : '未检测到有效 API 端点或事件处理器，请在音源管理导入真脚本',
-            'icon': Icons.code_rounded,
-            'color': ready ? const Color(0xFFEC4899) : theme.textMuted,
-            'available': ready,
-          };
-        }(),
-      // 2. 真实公开可直连通道与官方 30s 试听通道
-      {
-        'id': 'kuwo-sq',
-        'name': '酷我音乐 · 公开直连源',
-        'badge': '可用 · 公开通道',
-        'desc': '主打高保真音质，公开直连搜索与音频流通道',
-        'icon': Icons.album_rounded,
-        'color': const Color(0xFF10B981),
-        'available': true,
-      },
-      {
-        'id': 'netease-online',
-        'name': '网易云音乐 · 在线直连源',
-        'badge': '可用 · 官方通道',
-        'desc': '主流开放曲库直连通道，支持完整音轨与试听片段精准识别',
-        'icon': Icons.cloud_queue_rounded,
-        'color': const Color(0xFFEF4444),
-        'available': true,
-      },
-      {
-        'id': 'kugou-online',
-        'name': '酷狗音乐 · 公开直连源',
-        'badge': '可用 · 公开通道',
-        'desc': '收录丰富中文经典与原版伴奏，公开高保真流直连',
-        'icon': Icons.graphic_eq_rounded,
-        'color': const Color(0xFF0EA5E9),
-        'available': true,
-      },
-      {
-        'id': 'itunes-preview',
-        'name': 'Apple iTunes · 30s 试听通道',
-        'badge': '可用 · 30s 试听',
-        'desc': '官方 AAC 高清晰度 30 秒片段保底试听，稳定可播',
-        'icon': Icons.headphones_rounded,
-        'color': const Color(0xFFF59E0B),
-        'available': true,
-      },
-      // 3. 需真实外部落雪脚本方可调度的高阶/占位模板源（未配端点时诚实置灰提示）
-      {
-        'id': 'qq-online',
-        'name': 'QQ音乐 · 脚本调度源',
-        'badge': hasRealCustom ? '可用 · 外部脚本调度' : '未配端点 · 需真脚本',
-        'desc': hasRealCustom
-            ? '由已激活的真实落雪脚本源进行代理调度解析'
-            : '内置占位源不含直链，请在「音源管理」导入真实落雪 JS 脚本后使用',
-        'icon': Icons.music_note_rounded,
-        'color': hasRealCustom ? const Color(0xFF059669) : theme.textMuted,
-        'available': hasRealCustom,
-      },
-      {
-        'id': 'migu-online',
-        'name': '咪咕音乐 · 脚本调度源',
-        'badge': hasRealCustom ? '可用 · 外部脚本调度' : '未配端点 · 需真脚本',
-        'desc': hasRealCustom
-            ? '由已激活的真实落雪脚本源进行代理调度解析'
-            : '内置占位源不含直链，请在「音源管理」导入真实落雪 JS 脚本后使用',
-        'icon': Icons.surround_sound_rounded,
-        'color': hasRealCustom ? const Color(0xFFF59E0B) : theme.textMuted,
-        'available': hasRealCustom,
-      },
-      {
-        'id': 'lx_sixyin',
-        'name': '六音无损 · 模板占位源',
-        'badge': sixyinReady ? '可用 · JS 沙箱' : '未配置端点 · 模板',
-        'desc': sixyinReady
-            ? '已挂载真实落雪脚本端点，支持多平台无损直链解析'
-            : '内置空白规范模板（已清理失效端点），请导入真实六音或第三方脚本',
-        'icon': Icons.bolt_rounded,
-        'color': sixyinReady ? const Color(0xFFEC4899) : theme.textMuted,
-        'available': sixyinReady,
-      },
-      {
-        'id': 'lx_huibq',
-        'name': 'Huibq · 模板占位源',
-        'badge': huibqReady ? '可用 · JS 沙箱' : '未配置端点 · 模板',
-        'desc': huibqReady
-            ? '已挂载真实落雪脚本端点，支持全平台无损解析'
-            : '内置空白规范模板（已清理失效端点），请导入真实脚本激活',
-        'icon': Icons.diamond_rounded,
-        'color': huibqReady ? const Color(0xFFF59E0B) : theme.textMuted,
-        'available': huibqReady,
-      },
-      {
-        'id': 'lx_ikun',
-        'name': 'ikun · 模板占位源',
-        'badge': ikunReady ? '可用 · JS 沙箱' : '未配置端点 · 模板',
-        'desc': ikunReady
-            ? '已挂载真实落雪脚本端点，支持高并发负载均衡解析'
-            : '内置空白规范模板（已清理失效端点），请导入真实脚本激活',
-        'icon': Icons.flash_on_rounded,
-        'color': ikunReady ? const Color(0xFF06B6D4) : theme.textMuted,
-        'available': ikunReady,
-      },
-        ];
+            final sixyinReady = isDriverAvailable('lx_sixyin');
+            final huibqReady = isDriverAvailable('lx_huibq');
+            final ikunReady = isDriverAvailable('lx_ikun');
 
-        final primarySources = allSources
-            .where((s) => s['available'] as bool? ?? true)
-            .toList();
-        final templateSources = allSources
-            .where((s) => !(s['available'] as bool? ?? true))
-            .toList();
+            final allSources = <Map<String, dynamic>>[
+              // 1. 随包内置或用户导入的真实可用落雪 JS 沙箱 / 声明式外部脚本源置顶展示
+              for (final cs in customScripts)
+                () {
+                  final ready = isDriverAvailable(cs.id);
+                  final isBundledReal =
+                      LxSourceEngine.bundledRealScriptIds.contains(cs.id);
+                  return <String, dynamic>{
+                    'id': 'lx-${cs.id}',
+                    'name': ready
+                        ? (isBundledReal ? cs.name : '${cs.name} · 真实落雪脚本源')
+                        : '${cs.name} · 占位模板源',
+                    'badge': ready
+                        ? (isBundledReal ? '可用 · 内置落雪源' : '可用 · JS 沙箱')
+                        : '未配端点 · 占位',
+                    'desc': ready
+                        ? (cs.description.isNotEmpty
+                            ? cs.description
+                            : '已在 globalThis.lx 隔离沙箱激活，支持直链解析')
+                        : '未检测到有效 API 端点或事件处理器，请在音源管理导入真脚本',
+                    'icon': Icons.code_rounded,
+                    'color': ready ? const Color(0xFFEC4899) : theme.textMuted,
+                    'available': ready,
+                  };
+                }(),
+              // 2. 真实公开可直连通道与官方 30s 试听通道
+              {
+                'id': 'kuwo-sq',
+                'name': '酷我音乐 · 公开直连源',
+                'badge': '可用 · 公开通道',
+                'desc': '主打高保真音质，公开直连搜索与音频流通道',
+                'icon': Icons.album_rounded,
+                'color': const Color(0xFF10B981),
+                'available': true,
+              },
+              {
+                'id': 'netease-online',
+                'name': '网易云音乐 · 在线直连源',
+                'badge': '可用 · 官方通道',
+                'desc': '主流开放曲库直连通道，支持完整音轨与试听片段精准识别',
+                'icon': Icons.cloud_queue_rounded,
+                'color': const Color(0xFFEF4444),
+                'available': true,
+              },
+              {
+                'id': 'kugou-online',
+                'name': '酷狗音乐 · 公开直连源',
+                'badge': '可用 · 公开通道',
+                'desc': '收录丰富中文经典与原版伴奏，公开高保真流直连',
+                'icon': Icons.graphic_eq_rounded,
+                'color': const Color(0xFF0EA5E9),
+                'available': true,
+              },
+              {
+                'id': 'itunes-preview',
+                'name': 'Apple iTunes · 30s 试听通道',
+                'badge': '可用 · 30s 试听',
+                'desc': '官方 AAC 高清晰度 30 秒片段保底试听，稳定可播',
+                'icon': Icons.headphones_rounded,
+                'color': const Color(0xFFF59E0B),
+                'available': true,
+              },
+              // 3. 需真实外部落雪脚本方可调度的高阶源 / 离线无脚本态空壳模板源
+              {
+                'id': 'qq-online',
+                'name': 'QQ音乐 · 脚本调度源',
+                'badge': hasRealCustom ? '可用 · 落雪脚本调度' : '未配端点 · 需真脚本',
+                'desc': hasRealCustom
+                    ? '由已激活的真实落雪脚本源进行代理调度解析'
+                    : '内置占位源不含直链，请在「音源管理」导入真实落雪 JS 脚本后使用',
+                'icon': Icons.music_note_rounded,
+                'color': hasRealCustom ? const Color(0xFF059669) : theme.textMuted,
+                'available': hasRealCustom,
+              },
+              {
+                'id': 'migu-online',
+                'name': '咪咕音乐 · 脚本调度源',
+                'badge': hasRealCustom ? '可用 · 落雪脚本调度' : '未配端点 · 需真脚本',
+                'desc': hasRealCustom
+                    ? '由已激活的真实落雪脚本源进行代理调度解析'
+                    : '内置占位源不含直链，请在「音源管理」导入真实落雪 JS 脚本后使用',
+                'icon': Icons.surround_sound_rounded,
+                'color': hasRealCustom ? const Color(0xFFF59E0B) : theme.textMuted,
+                'available': hasRealCustom,
+              },
+              if (!hasRealCustom || sixyinReady)
+                {
+                  'id': 'lx_sixyin',
+                  'name': '六音无损 · 模板占位源',
+                  'badge': sixyinReady ? '可用 · JS 沙箱' : '未配置端点 · 模板',
+                  'desc': sixyinReady
+                      ? '已挂载真实落雪脚本端点，支持多平台无损直链解析'
+                      : '内置空白规范模板（已清理失效端点），请导入真实六音或第三方脚本',
+                  'icon': Icons.bolt_rounded,
+                  'color': sixyinReady ? const Color(0xFFEC4899) : theme.textMuted,
+                  'available': sixyinReady,
+                },
+              if (!hasRealCustom || huibqReady)
+                {
+                  'id': 'lx_huibq',
+                  'name': 'Huibq · 模板占位源',
+                  'badge': huibqReady ? '可用 · JS 沙箱' : '未配置端点 · 模板',
+                  'desc': huibqReady
+                      ? '已挂载真实落雪脚本端点，支持全平台无损解析'
+                      : '内置空白规范模板（已清理失效端点），请导入真实脚本激活',
+                  'icon': Icons.diamond_rounded,
+                  'color': huibqReady ? const Color(0xFFF59E0B) : theme.textMuted,
+                  'available': huibqReady,
+                },
+              if (!hasRealCustom || ikunReady)
+                {
+                  'id': 'lx_ikun',
+                  'name': 'ikun · 模板占位源',
+                  'badge': ikunReady ? '可用 · JS 沙箱' : '未配置端点 · 模板',
+                  'desc': ikunReady
+                      ? '已挂载真实落雪脚本端点，支持高并发负载均衡解析'
+                      : '内置空白规范模板（已清理失效端点），请导入真实脚本激活',
+                  'icon': Icons.flash_on_rounded,
+                  'color': ikunReady ? const Color(0xFF06B6D4) : theme.textMuted,
+                  'available': ikunReady,
+                },
+            ];
 
-        return MellowResponsiveDialogShell(
-          maxWidth: 520,
-          maxHeight: math.min(660, screenH * 0.84),
-          scrollable: false,
-          contentPadding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              MellowDialogHeader(
-                icon: Icons.swap_calls_rounded,
-                title: '主动切换播放音源',
-                subtitle:
-                    '正在播放：「${activeTrack.title}」 - ${activeTrack.artist}',
-                theme: theme,
-                onClose: () => Navigator.of(context).pop(),
-              ),
-              const SizedBox(height: 12),
+            final primarySources = allSources
+                .where((s) => s['available'] as bool? ?? true)
+                .toList();
+            final templateSources = allSources
+                .where((s) => !(s['available'] as bool? ?? true))
+                .toList();
 
-              // 目标音质档位切换栏
-              _buildQualitySelectorBar(
-                context: context,
-                theme: theme,
-                player: player,
-                engine: engine,
-                activeTrack: activeTrack,
-                isPlayingCurrentTrack: isPlayingCurrentTrack,
-                actualQualityLabel: snap.qualityLabel,
-              ),
-              const SizedBox(height: 12),
+            return MellowResponsiveDialogShell(
+              maxWidth: 520,
+              maxHeight: math.min(660, screenH * 0.84),
+              scrollable: false,
+              contentPadding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  MellowDialogHeader(
+                    icon: Icons.swap_calls_rounded,
+                    title: '主动切换播放音源',
+                    subtitle:
+                        '正在播放：「${activeTrack.title}」 - ${activeTrack.artist}',
+                    theme: theme,
+                    onClose: () => Navigator.of(context).pop(),
+                  ),
+                  const SizedBox(height: 12),
 
-              Text(
-                '选择可用播放通道（未配置端点的模板源已收纳至底部折叠栏）：',
-                style: TextStyle(fontSize: 12, color: theme.textMuted),
-              ),
-              const SizedBox(height: 10),
+                  // 目标音质档位切换栏
+                  _buildQualitySelectorBar(
+                    context: context,
+                    theme: theme,
+                    player: player,
+                    engine: engine,
+                    activeTrack: activeTrack,
+                    isPlayingCurrentTrack: isPlayingCurrentTrack,
+                    actualQualityLabel: snap.qualityLabel,
+                  ),
+                  const SizedBox(height: 12),
 
-              Flexible(
-                child: ListView(
-                  controller: _scrollController,
-                  children: [
-                    for (final s in primarySources)
-                      _buildSourceItemCard(
-                        context: context,
-                        theme: theme,
-                        player: player,
-                        activeTrack: activeTrack,
-                        currentSource: currentSource,
-                        sourceMap: s,
-                      ),
-                    if (templateSources.isNotEmpty) ...[
-                      const SizedBox(height: 4),
-                      Theme(
-                        data: Theme.of(context)
-                            .copyWith(dividerColor: Colors.transparent),
-                        child: SoftCard(
-                          padding: EdgeInsets.zero,
-                          borderRadius: MellowRadii.borderR16,
-                          child: Material(
-                            type: MaterialType.transparency,
-                            borderRadius: MellowRadii.borderR16,
-                            clipBehavior: Clip.antiAlias,
-                            child: ExpansionTile(
-                              initiallyExpanded: false,
-                              tilePadding: const EdgeInsets.symmetric(
-                                  horizontal: 14, vertical: 2),
-                              childrenPadding:
-                                  const EdgeInsets.fromLTRB(10, 0, 10, 4),
-                              leading: Icon(
-                                Icons.extension_off_rounded,
-                                size: 20,
-                                color: theme.textMuted,
-                              ),
-                              title: Text(
-                                '高级脚本模板源',
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: theme.textSecondary,
+                  Text(
+                    templateSources.isEmpty
+                        ? '选择可用播放通道（全部直连通道与内置落雪脚本源均已激活）：'
+                        : '选择可用播放通道（未配置端点的模板源已收纳至底部折叠栏）：',
+                    style: TextStyle(fontSize: 12, color: theme.textMuted),
+                  ),
+                  const SizedBox(height: 10),
+
+                  Flexible(
+                    child: ListView(
+                      controller: _scrollController,
+                      children: [
+                        for (final s in primarySources)
+                          _buildSourceItemCard(
+                            context: context,
+                            theme: theme,
+                            player: player,
+                            activeTrack: activeTrack,
+                            currentSource: currentSource,
+                            sourceMap: s,
+                          ),
+                        if (templateSources.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Theme(
+                            data: Theme.of(context)
+                                .copyWith(dividerColor: Colors.transparent),
+                            child: SoftCard(
+                              padding: EdgeInsets.zero,
+                              borderRadius: MellowRadii.borderR16,
+                              child: Material(
+                                type: MaterialType.transparency,
+                                borderRadius: MellowRadii.borderR16,
+                                clipBehavior: Clip.antiAlias,
+                                child: ExpansionTile(
+                                  initiallyExpanded: false,
+                                  tilePadding: const EdgeInsets.symmetric(
+                                      horizontal: 14, vertical: 2),
+                                  childrenPadding:
+                                      const EdgeInsets.fromLTRB(10, 0, 10, 4),
+                                  leading: Icon(
+                                    Icons.extension_off_rounded,
+                                    size: 20,
+                                    color: theme.textMuted,
+                                  ),
+                                  title: Text(
+                                    '高级脚本模板源',
+                                    style: TextStyle(
+                                      fontSize: 13.5,
+                                      fontWeight: FontWeight.w600,
+                                      color: theme.textSecondary,
+                                    ),
+                                  ),
+                                  subtitle: Text(
+                                    '含 ${templateSources.length} 个未配置端点的占位模板 · 导入真实脚本可激活',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                        fontSize: 11, color: theme.textMuted),
+                                  ),
+                                  children: [
+                                    for (final s in templateSources)
+                                      _buildSourceItemCard(
+                                        context: context,
+                                        theme: theme,
+                                        player: player,
+                                        activeTrack: activeTrack,
+                                        currentSource: currentSource,
+                                        sourceMap: s,
+                                      ),
+                                  ],
                                 ),
                               ),
-                              subtitle: Text(
-                                '含 ${templateSources.length} 个未配置端点的占位模板 · 导入真实脚本可激活',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                    fontSize: 11, color: theme.textMuted),
-                              ),
-                              children: [
-                                for (final s in templateSources)
-                                  _buildSourceItemCard(
-                                    context: context,
-                                    theme: theme,
-                                    player: player,
-                                    activeTrack: activeTrack,
-                                    currentSource: currentSource,
-                                    sourceMap: s,
-                                  ),
-                              ],
                             ),
                           ),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ],
               ),
-            ],
-          ),
+            );
+          },
         );
       },
     );

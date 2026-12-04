@@ -393,8 +393,11 @@ class DesktopSourceManagerView extends StatelessWidget {
     final customDriver = driver is LxCustomScriptDriver ? driver : null;
     final isPlaceholder = meta.isTemplatePlaceholder ||
         (customDriver?.isTemplatePlaceholder ?? false);
+    final isBundledReal =
+        LxSourceEngine.bundledRealScriptIds.contains(meta.id);
     final isSandboxActive = customDriver?.isSandboxInited ?? false;
     final canActivateAsPrimary = isEnabled && !isPlaceholder;
+    final canUninstallCustom = isCustom && !isBundledReal;
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -492,9 +495,11 @@ class DesktopSourceManagerView extends StatelessWidget {
                             borderRadius: MellowRadii.borderPill,
                           ),
                           child: Text(
-                            isSandboxActive
-                                ? 'globalThis.lx JS 沙箱'
-                                : '端点 / 声明式驱动',
+                            isBundledReal
+                                ? (isSandboxActive ? '内置 · globalThis.lx JS 沙箱' : '内置落雪脚本源')
+                                : (isSandboxActive
+                                    ? 'globalThis.lx JS 沙箱'
+                                    : '端点 / 声明式驱动'),
                             style: TextStyle(
                               fontSize: 10.5,
                               color: isSandboxActive ? Colors.green : Colors.teal,
@@ -641,7 +646,7 @@ class DesktopSourceManagerView extends StatelessWidget {
                     );
                   },
                 ),
-                if (isCustom) ...[
+                if (canUninstallCustom) ...[
                   const SizedBox(width: 8),
                   SoftButton(
                     icon: Icons.delete_outline_rounded,

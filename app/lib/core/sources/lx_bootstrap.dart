@@ -33,6 +33,23 @@ class LxBootstrap {
   var defaultScriptInfo = $safeInfoJson;
   var defaultSourceId = $safeSourceIdJson;
 
+  // 补齐宿主 console 全套方法（防止 JSC / Chakra 沙箱调用 console.group 等抛出未定义异常）
+  (function ensureConsoleMethods() {
+    var c = global.console;
+    if (!c || typeof c !== 'object') {
+      c = {};
+      try { global.console = c; } catch (_) {}
+    }
+    var baseLog = typeof c.log === 'function' ? function() { return c.log.apply(c, arguments); } : function() {};
+    var methods = ['log', 'info', 'debug', 'warn', 'error', 'group', 'groupCollapsed', 'groupEnd', 'table', 'trace'];
+    for (var ci = 0; ci < methods.length; ci++) {
+      var mName = methods[ci];
+      if (typeof c[mName] !== 'function') {
+        c[mName] = (mName === 'groupEnd' || mName === 'table' || mName === 'trace') ? function() {} : baseLog;
+      }
+    }
+  })();
+
   if (!global.__mellowSourceId && defaultSourceId) {
     global.__mellowSourceId = defaultSourceId;
   }
@@ -900,7 +917,9 @@ class LxBootstrap {
         if (!_pendingRequests[reqId]) return;
         delete _pendingRequests[reqId];
         if (state.cancelled) return;
-        state.callback(new Error('Request timeout (' + timeoutMs + 'ms)'), null, null);
+        try {
+          state.callback(new Error('Request timeout (' + timeoutMs + 'ms)'), null, null);
+        } catch (_) {}
       }, timeoutMs + 2000);
     }
 
@@ -923,7 +942,9 @@ class LxBootstrap {
         }
         delete _pendingRequests[reqId];
         if (!state.cancelled) {
-          state.callback(new Error('HTTP bridge is unavailable in sandbox'), null, null);
+          try {
+            state.callback(new Error('HTTP bridge is unavailable in sandbox'), null, null);
+          } catch (_) {}
         }
       }
     } catch (err) {
@@ -932,7 +953,9 @@ class LxBootstrap {
       }
       delete _pendingRequests[reqId];
       if (!state.cancelled) {
-        state.callback(err instanceof Error ? err : new Error(String(err)), null, null);
+        try {
+          state.callback(err instanceof Error ? err : new Error(String(err)), null, null);
+        } catch (_) {}
       }
     }
 
@@ -965,7 +988,9 @@ class LxBootstrap {
     if (state.cancelled) return;
 
     if (respObj.error) {
-      state.callback(new Error(String(respObj.error)), null, null);
+      try {
+        state.callback(new Error(String(respObj.error)), null, null);
+      } catch (_) {}
       return;
     }
 
@@ -989,7 +1014,9 @@ class LxBootstrap {
       body: parsedBody,
       raw: rawBody
     };
-    state.callback(null, response, parsedBody);
+    try {
+      state.callback(null, response, parsedBody);
+    } catch (_) {}
   };
   global.__mellowOnHttpResponse = global.__mellowDeliverHttpResponse;
 

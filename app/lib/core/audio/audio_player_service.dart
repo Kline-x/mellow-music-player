@@ -1649,9 +1649,12 @@ class AudioPlayerService extends ChangeNotifier {
     };
     final lookupId = source.startsWith('lx-') ? source.substring(3) : source;
     final drv = LxSourceEngine.instance.getDriver(lookupId);
+    final isPlaceholderDrv =
+        drv is LxCustomScriptDriver && drv.isTemplatePlaceholder;
     if (drv != null &&
         !drv.metadata.isBuiltIn &&
         !builtinPlaceholderIds.contains(drv.metadata.id) &&
+        !isPlaceholderDrv &&
         drv.metadata.name.trim().isNotEmpty) {
       return drv.metadata.name;
     }
