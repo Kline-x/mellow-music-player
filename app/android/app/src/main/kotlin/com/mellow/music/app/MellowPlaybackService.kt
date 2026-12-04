@@ -71,6 +71,9 @@ class MellowPlaybackService : Service() {
         fun onMediaButton(action: String)
         fun onSeekTo(positionMs: Long)
         fun onPlaybackError(code: String, message: String)
+        fun onFloatingLyricPositionChanged(x: Double, y: Double)
+        fun onFloatingLyricClickThroughChanged(clickThrough: Boolean)
+        fun onFloatingLyricAction(action: String)
     }
 
     inner class LocalBinder : Binder() {
@@ -85,6 +88,7 @@ class MellowPlaybackService : Service() {
         const val ACTION_PLAY_PAUSE = "com.mellow.music.app.action.PLAY_PAUSE"
         const val ACTION_NEXT = "com.mellow.music.app.action.NEXT"
         const val ACTION_STOP = "com.mellow.music.app.action.STOP"
+        const val ACTION_UNLOCK_LYRIC = "com.mellow.music.app.action.UNLOCK_LYRIC"
         const val EXTRA_STARTED_FOREGROUND = "com.mellow.music.app.extra.STARTED_FOREGROUND"
 
         // 国产系统状态栏歌词兼容标志
@@ -166,7 +170,10 @@ class MellowPlaybackService : Service() {
     private var currentPositionMs: Long = 0L
     private var currentIsPlaying: Boolean = false
     private var lastLyricLine: String = ""
+    private var lastNextLyricLine: String = ""
+    private var lockscreenLyricEnabled: Boolean = false
     private var hasActiveNowPlaying: Boolean = false
+    private lateinit var floatingLyricOverlay: MellowFloatingLyricOverlay
 
     private var sessionPlayStartElapsedMs: Long = 0L
     private var lastMediaSessionSyncElapsedMs: Long = 0L
@@ -201,6 +208,9 @@ class MellowPlaybackService : Service() {
                 stopProgressUpdates()
                 releaseWakeLock()
                 currentIsPlaying = false
+                if (::floatingLyricOverlay.isInitialized) {
+                    floatingLyricOverlay.setPlaying(false)
+                }
                 if (currentDurationMs > 0L) {
                     currentPositionMs = currentDurationMs
                 }
@@ -229,6 +239,9 @@ class MellowPlaybackService : Service() {
                 stopProgressUpdates()
                 releaseWakeLock()
                 currentIsPlaying = false
+                if (::floatingLyricOverlay.isInitialized) {
+                    floatingLyricOverlay.setPlaying(false)
+                }
                 callbackRef?.get()?.onPlayingChanged(false)
                 callbackRef?.get()?.onPlaybackError(code, message)
             }
@@ -386,9 +399,70 @@ class MellowPlaybackService : Service() {
 
         ensureNotificationChannel()
         initMediaSession()
+        initFloatingLyricOverlay()
         registerBecomingNoisyReceiver()
         registerAudioDeviceMonitor()
         refreshOutputDeviceProfile()
+    }
+
+    private fun initFloatingLyricOverlay() {
+        floatingLyricOverlay = MellowFloatingLyricOverlay(this).apply {
+            onPositionChanged = { x, y ->
+                mainHandler.post {
+                    callbackRef?.get()?.onFloatingLyricPositionChanged(x, y)
+                }
+            }
+            onOverlayAction = { action ->
+                handleFloatingOverlayAction(action)
+            }
+        }
+    }
+
+    private fun handleFloatingOverlayAction(action: String) {
+        when (action) {
+            MellowFloatingLyricOverlay.ACTION_LOCK -> {
+                setFloatingLyricClickThrough(true)
+                mainHandler.post {
+                    callbackRef?.get()?.onFloatingLyricClickThroughChanged(true)
+                    callbackRef?.get()?.onFloatingLyricAction(action)
+                }
+            }
+            MellowFloatingLyricOverlay.ACTION_CLOSE -> {
+                setFloatingLyricVisible(false)
+                mainHandler.post {
+                    callbackRef?.get()?.onFloatingLyricAction(action)
+                }
+            }
+            MellowFloatingLyricOverlay.ACTION_PREV,
+            MellowFloatingLyricOverlay.ACTION_TOGGLE_PLAY,
+            MellowFloatingLyricOverlay.ACTION_NEXT -> {
+                val cb = callbackRef?.get()
+                if (cb != null) {
+                    mainHandler.post { cb.onFloatingLyricAction(action) }
+                } else {
+                    val mapped = when (action) {
+                        MellowFloatingLyricOverlay.ACTION_PREV -> "previous"
+                        MellowFloatingLyricOverlay.ACTION_TOGGLE_PLAY -> "togglePlay"
+                        MellowFloatingLyricOverlay.ACTION_NEXT -> "next"
+                        else -> action
+                    }
+                    dispatchMediaAction(mapped)
+                }
+            }
+            MellowFloatingLyricOverlay.ACTION_CYCLE_FONT -> {
+                val cb = callbackRef?.get()
+                if (cb != null) {
+                    mainHandler.post { cb.onFloatingLyricAction(action) }
+                } else {
+                    floatingLyricOverlay.cycleFontLevel()
+                }
+            }
+            else -> {
+                mainHandler.post {
+                    callbackRef?.get()?.onFloatingLyricAction(action)
+                }
+            }
+        }
     }
 
     override fun onBind(intent: Intent?): IBinder = binder
@@ -411,6 +485,12 @@ class MellowPlaybackService : Service() {
             ACTION_STOP -> {
                 stop()
                 notifyMediaButton("dismiss")
+            }
+            ACTION_UNLOCK_LYRIC -> {
+                setFloatingLyricClickThrough(false)
+                mainHandler.post {
+                    callbackRef?.get()?.onFloatingLyricClickThroughChanged(false)
+                }
             }
             Intent.ACTION_MEDIA_BUTTON -> {
                 val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -457,6 +537,9 @@ class MellowPlaybackService : Service() {
         abandonAudioFocus()
         releaseActivePlayers()
         releaseWakeLock()
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.destroy()
+        }
         try {
             mediaSession.isActive = false
             mediaSession.release()
@@ -729,6 +812,9 @@ class MellowPlaybackService : Service() {
                     stopProgressUpdates()
                     releaseWakeLock()
                     currentIsPlaying = false
+                    if (::floatingLyricOverlay.isInitialized) {
+                        floatingLyricOverlay.setPlaying(false)
+                    }
                     if (currentDurationMs > 0L) {
                         currentPositionMs = currentDurationMs
                     }
@@ -746,6 +832,9 @@ class MellowPlaybackService : Service() {
                     stopProgressUpdates()
                     releaseWakeLock()
                     currentIsPlaying = false
+                    if (::floatingLyricOverlay.isInitialized) {
+                        floatingLyricOverlay.setPlaying(false)
+                    }
                     callbackRef?.get()?.onPlayingChanged(false)
                     callbackRef?.get()?.onPlaybackError(
                         "MEDIA_ERROR_${what}_$extra",
@@ -829,6 +918,9 @@ class MellowPlaybackService : Service() {
         }
 
         currentIsPlaying = false
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.setPlaying(false)
+        }
         callbackRef?.get()?.onPlayingChanged(false)
         if (hasActiveNowPlaying) {
             syncMediaSessionAndNotification()
@@ -1027,6 +1119,7 @@ class MellowPlaybackService : Service() {
 
         if (trackIdentityChanged) {
             lastLyricLine = ""
+            lastNextLyricLine = ""
         }
         if (trackIdentityChanged || coverChanged) {
             currentCoverUrl = coverUrl
@@ -1037,16 +1130,124 @@ class MellowPlaybackService : Service() {
             }
         }
 
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.setPlaying(currentIsPlaying)
+            if (trackIdentityChanged) {
+                floatingLyricOverlay.updateLyric("", "", currentTitle, currentArtist)
+            }
+        }
+
         syncMediaSessionAndNotification()
     }
 
-    fun updateLyricLine(lyric: String) {
+    @JvmOverloads
+    fun updateLyricLine(
+        lyric: String,
+        nextLyric: String = "",
+        lockscreenEnabled: Boolean? = null,
+        titleOverride: String? = null,
+        artistOverride: String? = null
+    ) {
         val clean = lyric.trim()
-        if (clean == lastLyricLine || !hasActiveNowPlaying) return
+        val cleanNext = nextLyric.trim()
+        val prevLockscreen = lockscreenLyricEnabled
+        if (lockscreenEnabled != null) {
+            lockscreenLyricEnabled = lockscreenEnabled
+        }
+
+        val effectiveTitle = titleOverride?.trim()?.takeIf { it.isNotEmpty() } ?: currentTitle
+        val effectiveArtist = artistOverride?.trim()?.takeIf { it.isNotEmpty() } ?: currentArtist
+
+        val contentChanged =
+            clean != lastLyricLine ||
+                cleanNext != lastNextLyricLine ||
+                prevLockscreen != lockscreenLyricEnabled
         lastLyricLine = clean
+        lastNextLyricLine = cleanNext
+
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.updateLyric(
+                currentLine = clean,
+                nextLine = cleanNext,
+                title = effectiveTitle,
+                artist = effectiveArtist
+            )
+        }
+
+        if (!hasActiveNowPlaying || !contentChanged) return
 
         try {
+            updateMetadata()
             val notification = buildMediaNotification(lyricTicker = clean.ifBlank { null })
+            notificationManager.notify(NOTIFICATION_ID, notification)
+        } catch (_: Throwable) {}
+    }
+
+    fun setLockscreenLyricEnabled(enabled: Boolean) {
+        if (lockscreenLyricEnabled == enabled) return
+        lockscreenLyricEnabled = enabled
+        if (!hasActiveNowPlaying) return
+        try {
+            updateMetadata()
+            val notification = buildMediaNotification(lyricTicker = lastLyricLine.ifBlank { null })
+            notificationManager.notify(NOTIFICATION_ID, notification)
+        } catch (_: Throwable) {}
+    }
+
+    fun canDrawOverlays(): Boolean {
+        return ::floatingLyricOverlay.isInitialized && floatingLyricOverlay.canDrawOverlays()
+    }
+
+    fun setFloatingLyricVisible(visible: Boolean): Boolean {
+        if (!::floatingLyricOverlay.isInitialized) return false
+        val ok = if (visible) {
+            val shown = floatingLyricOverlay.show()
+            if (shown) {
+                floatingLyricOverlay.setPlaying(currentIsPlaying)
+                floatingLyricOverlay.updateLyric(
+                    currentLine = lastLyricLine,
+                    nextLine = lastNextLyricLine,
+                    title = currentTitle,
+                    artist = currentArtist
+                )
+            }
+            shown
+        } else {
+            floatingLyricOverlay.hide()
+            true
+        }
+        refreshNotificationIfActive()
+        return ok
+    }
+
+    fun setFloatingLyricClickThrough(clickThrough: Boolean) {
+        if (!::floatingLyricOverlay.isInitialized) return
+        floatingLyricOverlay.setClickThrough(clickThrough)
+        refreshNotificationIfActive()
+    }
+
+    fun isFloatingLyricClickThrough(): Boolean {
+        return ::floatingLyricOverlay.isInitialized && floatingLyricOverlay.isClickThrough
+    }
+
+    fun isFloatingLyricVisible(): Boolean {
+        return ::floatingLyricOverlay.isInitialized && floatingLyricOverlay.isVisible
+    }
+
+    fun setFloatingLyricFontSize(fontSize: Float?, level: String?) {
+        if (!::floatingLyricOverlay.isInitialized) return
+        floatingLyricOverlay.setFontSize(fontSize, level)
+    }
+
+    fun setFloatingLyricPosition(x: Double, y: Double) {
+        if (!::floatingLyricOverlay.isInitialized) return
+        floatingLyricOverlay.setPosition(x, y)
+    }
+
+    private fun refreshNotificationIfActive() {
+        if (!hasActiveNowPlaying) return
+        try {
+            val notification = buildMediaNotification(lyricTicker = lastLyricLine.ifBlank { null })
             notificationManager.notify(NOTIFICATION_ID, notification)
         } catch (_: Throwable) {}
     }
@@ -1055,6 +1256,10 @@ class MellowPlaybackService : Service() {
         hasActiveNowPlaying = false
         currentIsPlaying = false
         lastLyricLine = ""
+        lastNextLyricLine = ""
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.setPlaying(false)
+        }
         lastMediaSessionSyncElapsedMs = 0L
         lastSyncedSessionPositionMs = -1L
         lastSyncedSessionDurationMs = -1L
@@ -1203,6 +1408,9 @@ class MellowPlaybackService : Service() {
     }
 
     private fun syncMediaSessionAndNotification() {
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.setPlaying(currentIsPlaying)
+        }
         if (!hasActiveNowPlaying) return
 
         try {
@@ -1229,9 +1437,25 @@ class MellowPlaybackService : Service() {
 
     private fun updateMetadata() {
         val durMs = currentDurationMs.coerceAtLeast(0L)
+        val showLyric = lockscreenLyricEnabled && lastLyricLine.isNotEmpty()
+        val metaTitle: String
+        val metaArtist: String
+        if (showLyric) {
+            metaTitle = lastLyricLine
+            metaArtist = when {
+                currentTitle.isNotBlank() && currentArtist.isNotBlank() ->
+                    "$currentTitle - $currentArtist"
+                currentTitle.isNotBlank() -> currentTitle
+                else -> currentArtist
+            }
+        } else {
+            metaTitle = currentTitle
+            metaArtist = currentArtist
+        }
+
         val builder = MediaMetadata.Builder()
-            .putString(MediaMetadata.METADATA_KEY_TITLE, currentTitle)
-            .putString(MediaMetadata.METADATA_KEY_ARTIST, currentArtist)
+            .putString(MediaMetadata.METADATA_KEY_TITLE, metaTitle)
+            .putString(MediaMetadata.METADATA_KEY_ARTIST, metaArtist)
             .putString(MediaMetadata.METADATA_KEY_ALBUM, currentAlbum)
             .putLong(MediaMetadata.METADATA_KEY_DURATION, durMs)
 
@@ -1322,10 +1546,23 @@ class MellowPlaybackService : Service() {
             Notification.Builder(this)
         }
 
+        val showLyricInNotification = lockscreenLyricEnabled && effectiveTicker != null
+        val notifTitle = if (showLyricInNotification) effectiveTicker!! else currentTitle
+        val notifText = if (showLyricInNotification) {
+            when {
+                currentTitle.isNotBlank() && currentArtist.isNotBlank() ->
+                    "$currentTitle - $currentArtist"
+                currentTitle.isNotBlank() -> currentTitle
+                else -> currentArtist
+            }
+        } else {
+            currentArtist
+        }
+
         builder
             .setSmallIcon(R.drawable.ic_stat_music)
-            .setContentTitle(currentTitle)
-            .setContentText(currentArtist)
+            .setContentTitle(notifTitle)
+            .setContentText(notifText)
             .setSubText(currentAlbum.ifBlank { null })
             .setContentIntent(contentPendingIntent)
             .setDeleteIntent(createActionPendingIntent(ACTION_STOP, 105))
@@ -1339,6 +1576,18 @@ class MellowPlaybackService : Service() {
             .addAction(playPauseAction)
             .addAction(nextAction)
             .addAction(stopAction)
+
+        if (::floatingLyricOverlay.isInitialized &&
+            floatingLyricOverlay.isVisible &&
+            floatingLyricOverlay.isClickThrough
+        ) {
+            val unlockAction = Notification.Action.Builder(
+                Icon.createWithResource(this, android.R.drawable.ic_lock_lock),
+                "解锁歌词",
+                createActionPendingIntent(ACTION_UNLOCK_LYRIC, 106)
+            ).build()
+            builder.addAction(unlockAction)
+        }
 
         val cover = currentCoverBitmap
         if (cover != null && !cover.isRecycled) {

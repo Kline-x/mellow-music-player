@@ -1,6 +1,7 @@
 package com.mellow.music.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -9,7 +10,12 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.Settings
 import androidx.core.app.ActivityCompat
 import androidx.core.app.NotificationManagerCompat
@@ -20,6 +26,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
 
@@ -27,20 +34,28 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         private const val INSTALLER_CHANNEL = "com.kline.mellow_music/app_installer"
         private const val AUDIO_CHANNEL = "com.kline.mellow_music/android_audio"
         private const val WINDOW_CHANNEL = "com.kline.mellow_music/window"
+        private const val FLOATING_LYRIC_CHANNEL = "com.kline.mellow_music/floating_lyric"
 
         private const val REQ_AUDIO_PERMISSION = 4001
         private const val REQ_NOTIFICATION_PERMISSION = 4002
+        private const val REQ_OVERLAY_PERMISSION = 4003
+        private const val REQ_PICK_MUSIC_DIRECTORY = 4004
     }
 
     private var androidAudioChannel: MethodChannel? = null
+    private var floatingLyricChannel: MethodChannel? = null
     private var lxJsSandbox: MellowLxJsSandbox? = null
     private var playbackService: MellowPlaybackService? = null
     private var isServiceBound: Boolean = false
 
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mediaStoreExecutor = Executors.newSingleThreadExecutor()
     private val pendingServiceActions = mutableListOf<(MellowPlaybackService) -> Unit>()
 
     private var pendingAudioPermResult: MethodChannel.Result? = null
     private var pendingNotificationPermResult: MethodChannel.Result? = null
+    private var pendingOverlayPermResult: MethodChannel.Result? = null
+    private var pendingPickDirResult: MethodChannel.Result? = null
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
@@ -77,7 +92,10 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
     override fun onDestroy() {
         pendingAudioPermResult = null
         pendingNotificationPermResult = null
+        pendingOverlayPermResult = null
+        pendingPickDirResult = null
         pendingServiceActions.clear()
+        mediaStoreExecutor.shutdownNow()
         lxJsSandbox?.disposeAll()
         lxJsSandbox = null
         playbackService?.setCallback(null)
@@ -97,6 +115,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         setupInstallerChannel(messenger)
         setupWindowChannel(messenger)
         setupAndroidAudioChannel(messenger)
+        setupFloatingLyricChannel(messenger)
         lxJsSandbox?.disposeAll()
         lxJsSandbox = MellowLxJsSandbox(applicationContext, messenger)
     }
@@ -196,7 +215,125 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
                 "firstFrameReady", "setTheme" -> {
                     result.success(true)
                 }
+                "queryMediaStoreAudio" -> {
+                    mediaStoreExecutor.execute {
+                        val tracks = queryMediaStoreAudioList()
+                        mainHandler.post {
+                            result.success(tracks)
+                        }
+                    }
+                }
+                "pickMusicDirectory" -> {
+                    handlePickMusicDirectory(result)
+                }
+                "openUrl" -> {
+                    val rawUrl = call.argument<String>("url")?.trim() ?: ""
+                    if (rawUrl.isEmpty()) {
+                        result.error("INVALID_URL", "URL cannot be empty", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        val intent = Intent(Intent.ACTION_VIEW, Uri.parse(rawUrl)).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(intent)
+                        result.success(true)
+                    } catch (_: Throwable) {
+                        result.success(false)
+                    }
+                }
                 else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun setupFloatingLyricChannel(messenger: io.flutter.plugin.common.BinaryMessenger) {
+        floatingLyricChannel = MethodChannel(messenger, FLOATING_LYRIC_CHANNEL).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "canDrawOverlays" -> {
+                        result.success(checkOverlayPermission())
+                    }
+                    "requestOverlayPermission" -> {
+                        handleRequestOverlayPermission(result)
+                    }
+                    "setVisible" -> {
+                        val visible = call.argument<Boolean>("visible") ?: false
+                        if (visible && !checkOverlayPermission()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        withPlaybackService { it.setFloatingLyricVisible(visible) }
+                        result.success(true)
+                    }
+                    "show" -> {
+                        if (!checkOverlayPermission()) {
+                            result.success(false)
+                            return@setMethodCallHandler
+                        }
+                        withPlaybackService { it.setFloatingLyricVisible(true) }
+                        result.success(true)
+                    }
+                    "hide" -> {
+                        withPlaybackService { it.setFloatingLyricVisible(false) }
+                        result.success(true)
+                    }
+                    "setClickThrough" -> {
+                        val clickThrough = call.argument<Boolean>("clickThrough") ?: false
+                        withPlaybackService { it.setFloatingLyricClickThrough(clickThrough) }
+                        result.success(true)
+                    }
+                    "isClickThrough" -> {
+                        val svc = playbackService ?: MellowPlaybackService.activeInstance
+                        result.success(svc?.isFloatingLyricClickThrough() ?: false)
+                    }
+                    "setAlwaysOnTop" -> {
+                        result.success(false)
+                    }
+                    "isAlwaysOnTop" -> {
+                        result.success(false)
+                    }
+                    "setFontSize" -> {
+                        val fontSize = call.argument<Number>("fontSize")?.toFloat()
+                        val level = call.argument<String>("level")
+                        withPlaybackService { it.setFloatingLyricFontSize(fontSize, level) }
+                        result.success(true)
+                    }
+                    "setPosition" -> {
+                        val x = call.argument<Number>("x")?.toDouble()
+                        val y = call.argument<Number>("y")?.toDouble()
+                        if (x != null && y != null) {
+                            withPlaybackService { it.setFloatingLyricPosition(x, y) }
+                        }
+                        result.success(true)
+                    }
+                    "updateLyric" -> {
+                        val currentLine = call.argument<String>("currentLine")
+                            ?: call.argument<String>("lyric")
+                            ?: ""
+                        val nextLine = call.argument<String>("nextLine") ?: ""
+                        val lockscreenEnabled = call.argument<Boolean>("lockscreenEnabled")
+                            ?: call.argument<Boolean>("enabled")
+                        val title = call.argument<String>("title")
+                        val artist = call.argument<String>("artist")
+                        withPlaybackService {
+                            it.updateLyricLine(
+                                lyric = currentLine,
+                                nextLyric = nextLine,
+                                lockscreenEnabled = lockscreenEnabled,
+                                titleOverride = title,
+                                artistOverride = artist
+                            )
+                        }
+                        result.success(true)
+                    }
+                    "setLockscreenLyricEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        withPlaybackService { it.setLockscreenLyricEnabled(enabled) }
+                        result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
             }
         }
     }
@@ -287,7 +424,16 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
                     }
                     "updateLyricLine" -> {
                         val lyric = call.argument<String>("lyric") ?: ""
-                        withPlaybackService { it.updateLyricLine(lyric) }
+                        val nextLyric = call.argument<String>("nextLyric") ?: ""
+                        val lockscreenEnabled = call.argument<Boolean>("lockscreenEnabled")
+                            ?: call.argument<Boolean>("enabled")
+                        withPlaybackService {
+                            it.updateLyricLine(
+                                lyric = lyric,
+                                nextLyric = nextLyric,
+                                lockscreenEnabled = lockscreenEnabled
+                            )
+                        }
                         result.success(true)
                     }
                     "clearNowPlaying" -> {
@@ -432,6 +578,198 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         }
     }
 
+    private fun checkOverlayPermission(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Settings.canDrawOverlays(this)
+        } else {
+            true
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handleRequestOverlayPermission(result: MethodChannel.Result) {
+        if (checkOverlayPermission()) {
+            result.success(true)
+            return
+        }
+        pendingOverlayPermResult?.success(false)
+        pendingOverlayPermResult = result
+        try {
+            val intent = Intent(
+                Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                Uri.parse("package:$packageName")
+            )
+            startActivityForResult(intent, REQ_OVERLAY_PERMISSION)
+        } catch (_: Throwable) {
+            pendingOverlayPermResult = null
+            result.success(false)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun handlePickMusicDirectory(result: MethodChannel.Result) {
+        pendingPickDirResult?.success(null)
+        pendingPickDirResult = result
+        try {
+            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                addFlags(
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_PREFIX_URI_PERMISSION
+                )
+            }
+            startActivityForResult(intent, REQ_PICK_MUSIC_DIRECTORY)
+        } catch (e: Throwable) {
+            pendingPickDirResult = null
+            result.error("PICK_DIR_ERROR", e.message ?: "无法调起目录选择器", null)
+        }
+    }
+
+    @Suppress("DEPRECATION")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        when (requestCode) {
+            REQ_OVERLAY_PERMISSION -> {
+                val res = pendingOverlayPermResult
+                pendingOverlayPermResult = null
+                res?.success(checkOverlayPermission())
+            }
+            REQ_PICK_MUSIC_DIRECTORY -> {
+                val res = pendingPickDirResult
+                pendingPickDirResult = null
+                val treeUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+                if (treeUri == null) {
+                    res?.success(null)
+                    return
+                }
+                try {
+                    contentResolver.takePersistableUriPermission(
+                        treeUri,
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                    )
+                } catch (_: Throwable) {}
+                res?.success(resolveTreeUriToRealPath(treeUri))
+            }
+        }
+    }
+
+    private fun resolveTreeUriToRealPath(treeUri: Uri): String? {
+        try {
+            val docId = DocumentsContract.getTreeDocumentId(treeUri) ?: return null
+            if (docId.startsWith("raw:")) {
+                return docId.removePrefix("raw:")
+            }
+            val split = docId.split(":", limit = 2)
+            val volume = split[0]
+            val relPath = if (split.size > 1) split[1].trimStart('/') else ""
+            if (volume.equals("primary", ignoreCase = true)) {
+                val root = Environment.getExternalStorageDirectory().absolutePath
+                return if (relPath.isEmpty()) root else "$root/$relPath"
+            }
+            if (volume.equals("home", ignoreCase = true)) {
+                val docs = Environment.getExternalStoragePublicDirectory(
+                    Environment.DIRECTORY_DOCUMENTS
+                ).absolutePath
+                return if (relPath.isEmpty()) docs else "$docs/$relPath"
+            }
+            val directCandidate = if (relPath.isEmpty()) "/storage/$volume" else "/storage/$volume/$relPath"
+            if (File(directCandidate).exists()) {
+                return directCandidate
+            }
+            for (dir in getExternalFilesDirs(null)) {
+                val path = dir?.absolutePath ?: continue
+                if (path.startsWith("/storage/$volume")) {
+                    return directCandidate
+                }
+            }
+        } catch (_: Throwable) {}
+        return null
+    }
+
+    private fun queryMediaStoreAudioList(): List<Map<String, Any>> {
+        if (!checkAudioPermissionGranted()) {
+            return emptyList()
+        }
+        val items = mutableListOf<Map<String, Any>>()
+        val projectionList = mutableListOf(
+            MediaStore.Audio.Media.DATA,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.DURATION,
+            MediaStore.Audio.Media.SIZE
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            projectionList.add(MediaStore.Audio.Media.RELATIVE_PATH)
+            projectionList.add(MediaStore.Audio.Media.DISPLAY_NAME)
+        }
+
+        try {
+            contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projectionList.toTypedArray(),
+                null,
+                null,
+                "${MediaStore.Audio.Media.DATE_ADDED} DESC"
+            )?.use { cursor ->
+                val dataCol = cursor.getColumnIndex(MediaStore.Audio.Media.DATA)
+                val titleCol = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
+                val artistCol = cursor.getColumnIndex(MediaStore.Audio.Media.ARTIST)
+                val albumCol = cursor.getColumnIndex(MediaStore.Audio.Media.ALBUM)
+                val durationCol = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                val sizeCol = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
+                val relPathCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                } else {
+                    -1
+                }
+                val displayNameCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
+                } else {
+                    -1
+                }
+
+                while (cursor.moveToNext()) {
+                    var path = if (dataCol >= 0) cursor.getString(dataCol) ?: "" else ""
+                    if (path.isBlank() && relPathCol >= 0 && displayNameCol >= 0) {
+                        val rel = cursor.getString(relPathCol) ?: ""
+                        val name = cursor.getString(displayNameCol) ?: ""
+                        if (name.isNotBlank()) {
+                            val base = Environment.getExternalStorageDirectory().absolutePath
+                            val cleanRel = rel.trimStart('/')
+                            path = if (cleanRel.isEmpty()) "$base/$name" else "$base/$cleanRel$name"
+                        }
+                    }
+                    if (path.isBlank()) continue
+
+                    val rawTitle = if (titleCol >= 0) cursor.getString(titleCol) ?: "" else ""
+                    val rawArtist = if (artistCol >= 0) cursor.getString(artistCol) ?: "" else ""
+                    val rawAlbum = if (albumCol >= 0) cursor.getString(albumCol) ?: "" else ""
+                    val durationMs = if (durationCol >= 0) cursor.getLong(durationCol).coerceAtLeast(0L) else 0L
+                    val sizeBytes = if (sizeCol >= 0) cursor.getLong(sizeCol).coerceAtLeast(0L) else 0L
+
+                    val artist = if (rawArtist == "<unknown>") "" else rawArtist.trim()
+                    val album = if (rawAlbum == "<unknown>") "" else rawAlbum.trim()
+                    val title = rawTitle.trim().ifEmpty { File(path).nameWithoutExtension }
+
+                    items.add(
+                        mapOf(
+                            "path" to path,
+                            "title" to title,
+                            "artist" to artist,
+                            "album" to album,
+                            "durationMs" to durationMs,
+                            "sizeBytes" to sizeBytes
+                        )
+                    )
+                }
+            }
+        } catch (_: Throwable) {
+            return emptyList()
+        }
+        return items
+    }
+
     private fun openAppNotificationSettings(): Boolean {
         return try {
             val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -511,6 +849,33 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
             androidAudioChannel?.invokeMethod(
                 "onPlaybackError",
                 mapOf("code" to code, "message" to message)
+            )
+        }
+    }
+
+    override fun onFloatingLyricPositionChanged(x: Double, y: Double) {
+        runOnUiThread {
+            floatingLyricChannel?.invokeMethod(
+                "onPositionChanged",
+                mapOf("x" to x, "y" to y)
+            )
+        }
+    }
+
+    override fun onFloatingLyricClickThroughChanged(clickThrough: Boolean) {
+        runOnUiThread {
+            floatingLyricChannel?.invokeMethod(
+                "onClickThroughChanged",
+                mapOf("clickThrough" to clickThrough)
+            )
+        }
+    }
+
+    override fun onFloatingLyricAction(action: String) {
+        runOnUiThread {
+            floatingLyricChannel?.invokeMethod(
+                "onOverlayAction",
+                mapOf("action" to action)
             )
         }
     }

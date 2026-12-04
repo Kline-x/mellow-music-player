@@ -29,6 +29,19 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
         arguments: ["x": Double(point.x), "y": Double(point.y)]
       )
     }
+    panel.onOverlayAction = { [weak self] action in
+      guard let self = self else { return }
+      if action == "lock" {
+        self.floatingLyricPanel.setClickThrough(true)
+        self.refreshTrayMenuTitles()
+      } else if action == "close" {
+        self.setFloatingLyricVisible(false)
+      }
+      self.floatingLyricChannel?.invokeMethod(
+        "onOverlayAction",
+        arguments: ["action": action]
+      )
+    }
     return panel
   }()
 
@@ -126,6 +139,9 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
 
     // 1. 原生实时 DSP 音频与控制中心通道
     MellowAppleAudioEngine.shared.register(with: messenger)
+    MellowAppleAudioEngine.shared.onPlayingStateChanged = { [weak self] isPlaying in
+      self?.floatingLyricPanel.setPlaying(isPlaying)
+    }
 
     // 1.5 原生 JavaScriptCore 零膨胀落雪沙箱通道
     MellowLxJsSandbox.shared.register(with: messenger)
@@ -205,6 +221,35 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
         result(true)
       case "setTheme":
         result(true)
+      case "startDrag":
+        let currentEvent = NSApp.currentEvent
+        let triggerDrag = { [weak self] in
+          guard let window = self?.targetWindow,
+                let event = currentEvent ?? NSApp.currentEvent else {
+            result(false)
+            return
+          }
+          window.performDrag(with: event)
+          result(true)
+        }
+        if Thread.isMainThread {
+          triggerDrag()
+        } else {
+          DispatchQueue.main.async(execute: triggerDrag)
+        }
+      case "openUrl":
+        guard let args = call.arguments as? [String: Any],
+              let rawUrl = args["url"] as? String else {
+          result(FlutterError(code: "INVALID_URL", message: "URL 不能为空", details: nil))
+          return
+        }
+        let trimmed = rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+          result(FlutterError(code: "INVALID_URL", message: "无效的 URL: \(rawUrl)", details: nil))
+          return
+        }
+        let opened = NSWorkspace.shared.open(url)
+        result(opened)
       case "openFile":
         guard let args = call.arguments as? [String: Any],
               let path = args["path"] as? String,
@@ -263,12 +308,27 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
         let nextLine = args?["nextLine"] as? String ?? ""
         let title = args?["title"] as? String ?? ""
         let artist = args?["artist"] as? String ?? ""
+        let lockscreenEnabled = (args?["lockscreenEnabled"] as? Bool) ?? (args?["enabled"] as? Bool)
+        if let isPlaying = args?["isPlaying"] as? Bool {
+          self.floatingLyricPanel.setPlaying(isPlaying)
+        }
         self.floatingLyricPanel.updateLyric(
           currentLine: currentLine,
           nextLine: nextLine,
           title: title,
           artist: artist
         )
+        MellowAppleAudioEngine.shared.updateLyricLine(
+          lyric: currentLine,
+          nextLyric: nextLine,
+          lockscreenEnabled: lockscreenEnabled
+        )
+        result(true)
+      case "setLockscreenLyricEnabled":
+        let enabled = (args?["enabled"] as? Bool) ?? false
+        MellowAppleAudioEngine.shared.setLockscreenLyricEnabled(enabled)
+        result(true)
+      case "canDrawOverlays", "requestOverlayPermission":
         result(true)
       case "setFontSize":
         let fontSize = (args?["fontSize"] as? NSNumber).map { CGFloat($0.doubleValue) }
@@ -313,7 +373,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       binaryMessenger: messenger
     )
     MellowAppleAudioEngine.shared.attachFallbackSmtcChannel(smtcChannel)
-    smtcChannel?.setMethodCallHandler { (call, result) in
+    smtcChannel?.setMethodCallHandler { [weak self] (call, result) in
       let args = call.arguments as? [String: Any]
       switch call.method {
       case "init":
@@ -336,10 +396,28 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
           positionMs: -1,
           isPlaying: isPlaying
         )
+        if let playing = isPlaying {
+          self?.floatingLyricPanel.setPlaying(playing)
+        }
         result(true)
       case "updatePlaybackState":
         let isPlaying = (args?["isPlaying"] as? Bool) ?? false
         MellowAppleAudioEngine.shared.updatePlaybackStateOnly(isPlaying: isPlaying)
+        self?.floatingLyricPanel.setPlaying(isPlaying)
+        result(true)
+      case "updateLyricLine":
+        let lyric = (args?["lyric"] as? String) ?? ""
+        let nextLyric = (args?["nextLine"] as? String) ?? ""
+        let lockscreenEnabled = (args?["enabled"] as? Bool) ?? (args?["lockscreenEnabled"] as? Bool)
+        MellowAppleAudioEngine.shared.updateLyricLine(
+          lyric: lyric,
+          nextLyric: nextLyric,
+          lockscreenEnabled: lockscreenEnabled
+        )
+        result(true)
+      case "setLockscreenLyricEnabled":
+        let enabled = (args?["enabled"] as? Bool) ?? false
+        MellowAppleAudioEngine.shared.setLockscreenLyricEnabled(enabled)
         result(true)
       case "updateTimeline":
         let posMs = (args?["positionMs"] as? NSNumber)?.int64Value ?? 0
@@ -580,7 +658,6 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   }
 
   @objc private func onToggleFloatingLyric() {
-    setFloatingLyricVisible(!isFloatingLyricVisible)
     floatingLyricChannel?.invokeMethod("toggleFloatingLyric", arguments: nil)
   }
 

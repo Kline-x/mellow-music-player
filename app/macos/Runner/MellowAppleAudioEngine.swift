@@ -6,6 +6,7 @@ import os
 
 #if os(iOS)
 import UIKit
+import AVKit
 import Flutter
 typealias PlatformImage = UIImage
 #elseif os(macOS)
@@ -407,6 +408,15 @@ private final class TapDspContext {
 
 // MARK: - MTAudioProcessingTap C 桥接回调
 
+/// 直接绑定 C ABI，兼容 Xcode 15/16 (Unmanaged out-param) 与 Xcode 27+ (CM_RETURNS_RETAINED_PARAMETER) SDK 签名差异
+@_silgen_name("MTAudioProcessingTapCreate")
+private func mellowCreateAudioProcessingTap(
+    _ allocator: CFAllocator?,
+    _ callbacks: UnsafePointer<MTAudioProcessingTapCallbacks>,
+    _ flags: MTAudioProcessingTapCreationFlags,
+    _ tapOut: UnsafeMutablePointer<Unmanaged<MTAudioProcessingTap>?>
+) -> OSStatus
+
 private let mellowTapInitCallback: MTAudioProcessingTapInitCallback = { _, clientInfo, tapStorageOut in
     tapStorageOut.pointee = clientInfo
 }
@@ -493,7 +503,20 @@ final class MellowAppleAudioEngine: NSObject {
     private var npPositionMs: Int64 = 0
     private var npIsPlaying: Bool = false
     private var npArtwork: MPMediaItemArtwork?
+    private var npCurrentLyric: String = ""
+    private var npNextLyric: String = ""
+    private var lockscreenLyricEnabled: Bool = false
     private var isAppleAudioActive: Bool = false
+
+    var onPlayingStateChanged: ((Bool) -> Void)?
+
+    var isPictureInPictureSupported: Bool {
+        #if os(iOS)
+        return AVPictureInPictureController.isPictureInPictureSupported()
+        #else
+        return false
+        #endif
+    }
 
     private override init() {
         super.init()
@@ -603,6 +626,15 @@ final class MellowAppleAudioEngine: NSObject {
             result(true)
 
         case "updateLyricLine":
+            let lyric = (args?["lyric"] as? String) ?? (args?["currentLine"] as? String) ?? ""
+            let nextLyric = (args?["nextLyric"] as? String) ?? ""
+            let lockscreenEnabled = (args?["lockscreenEnabled"] as? Bool) ?? (args?["enabled"] as? Bool)
+            updateLyricLine(lyric: lyric, nextLyric: nextLyric, lockscreenEnabled: lockscreenEnabled)
+            result(true)
+
+        case "setLockscreenLyricEnabled":
+            let enabled = (args?["enabled"] as? Bool) ?? false
+            setLockscreenLyricEnabled(enabled)
             result(true)
 
         case "clearNowPlaying":
@@ -729,7 +761,7 @@ final class MellowAppleAudioEngine: NSObject {
         )
 
         var tapUnmanaged: Unmanaged<MTAudioProcessingTap>?
-        let err = MTAudioProcessingTapCreate(
+        let err = mellowCreateAudioProcessingTap(
             kCFAllocatorDefault,
             &callbacks,
             kMTAudioProcessingTapCreationFlag_PreEffects,
@@ -926,6 +958,10 @@ final class MellowAppleAudioEngine: NSObject {
         if !normalizedTrackId.isEmpty {
             npTrackId = normalizedTrackId
         }
+        if isNewTrack {
+            npCurrentLyric = ""
+            npNextLyric = ""
+        }
         let coverChanged = coverUrl != npCoverUrl
         npTitle = title
         npArtist = artist
@@ -955,6 +991,7 @@ final class MellowAppleAudioEngine: NSObject {
         if npIsPlaying {
             activateAudioSession()
         }
+        onPlayingStateChanged?(npIsPlaying)
         refreshNowPlayingInfoDictionary()
     }
 
@@ -966,6 +1003,28 @@ final class MellowAppleAudioEngine: NSObject {
 
     func updatePlaybackStateOnly(isPlaying: Bool) {
         npIsPlaying = isPlaying
+        onPlayingStateChanged?(isPlaying)
+        refreshNowPlayingInfoDictionary()
+    }
+
+    func setLockscreenLyricEnabled(_ enabled: Bool) {
+        guard lockscreenLyricEnabled != enabled else { return }
+        lockscreenLyricEnabled = enabled
+        refreshNowPlayingInfoDictionary()
+    }
+
+    func updateLyricLine(lyric: String, nextLyric: String = "", lockscreenEnabled: Bool? = nil) {
+        let cleanLyric = lyric.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanNext = nextLyric.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prevEnabled = lockscreenLyricEnabled
+        if let explicitEnabled = lockscreenEnabled {
+            lockscreenLyricEnabled = explicitEnabled
+        }
+        if npCurrentLyric == cleanLyric && npNextLyric == cleanNext && prevEnabled == lockscreenLyricEnabled {
+            return
+        }
+        npCurrentLyric = cleanLyric
+        npNextLyric = cleanNext
         refreshNowPlayingInfoDictionary()
     }
 
@@ -979,6 +1038,9 @@ final class MellowAppleAudioEngine: NSObject {
         npDurationMs = 0
         npPositionMs = 0
         npArtwork = nil
+        npCurrentLyric = ""
+        npNextLyric = ""
+        onPlayingStateChanged?(false)
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         #if os(macOS)
         MPNowPlayingInfoCenter.default().playbackState = .stopped
@@ -987,10 +1049,27 @@ final class MellowAppleAudioEngine: NSObject {
 
     private func refreshNowPlayingInfoDictionary() {
         guard !npTitle.isEmpty || !npArtist.isEmpty else { return }
+        let showLyricInNowPlaying = lockscreenLyricEnabled && !npCurrentLyric.isEmpty
+        let displayTitle: String
+        let displayArtist: String
+        if showLyricInNowPlaying {
+            displayTitle = npCurrentLyric
+            if !npTitle.isEmpty && !npArtist.isEmpty {
+                displayArtist = "\(npTitle) - \(npArtist)"
+            } else if !npTitle.isEmpty {
+                displayArtist = npTitle
+            } else {
+                displayArtist = npArtist
+            }
+        } else {
+            displayTitle = npTitle
+            displayArtist = npArtist
+        }
+
         var info: [String: Any] = [
             MPNowPlayingInfoPropertyMediaType: MPNowPlayingInfoMediaType.audio.rawValue,
-            MPMediaItemPropertyTitle: npTitle,
-            MPMediaItemPropertyArtist: npArtist,
+            MPMediaItemPropertyTitle: displayTitle,
+            MPMediaItemPropertyArtist: displayArtist,
             MPMediaItemPropertyAlbumTitle: npAlbum,
             MPMediaItemPropertyPlaybackDuration: Double(max(0, npDurationMs)) / 1000.0,
             MPNowPlayingInfoPropertyElapsedPlaybackTime: Double(max(0, npPositionMs)) / 1000.0,
@@ -1222,6 +1301,7 @@ final class MellowAppleAudioEngine: NSObject {
     }
 
     private func emitPlayingChanged(_ isPlaying: Bool) {
+        onPlayingStateChanged?(isPlaying)
         channel?.invokeMethod("onPlayingChanged", arguments: ["isPlaying": isPlaying])
     }
 

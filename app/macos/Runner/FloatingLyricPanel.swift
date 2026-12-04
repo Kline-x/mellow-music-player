@@ -16,16 +16,21 @@ final class FloatingLyricPanel: NSPanel {
 
     private let backgroundEffectView = NSVisualEffectView()
     private let borderOverlayView = NSView()
+    private let controlBarView = NSStackView()
+    private var togglePlayButton: LyricControlButton?
     private let primaryLabel = NSTextField(labelWithString: "润音 · Mellow Music")
     private let secondaryLabel = NSTextField(labelWithString: "等待播放歌曲")
 
     private var currentFontSize: CGFloat = 17.5
+    private var currentFontLevel: String = "normal"
     private var isClickThroughEnabled: Bool = false
+    private var isPlayingState: Bool = false
     private var isHovering: Bool = false
     private var trackingArea: NSTrackingArea?
     private var isApplyingProgrammaticMove: Bool = false
 
     var onPositionChanged: ((CGPoint) -> Void)?
+    var onOverlayAction: ((String) -> Void)?
 
     init() {
         let initialRect = FloatingLyricPanel.loadInitialFrame()
@@ -88,7 +93,7 @@ final class FloatingLyricPanel: NSPanel {
         let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let width: CGFloat = 680
-        let height: CGFloat = 92
+        let height: CGFloat = 106
 
         let defaults = UserDefaults.standard
         if defaults.object(forKey: posXKey) != nil && defaults.object(forKey: posYKey) != nil {
@@ -145,6 +150,9 @@ final class FloatingLyricPanel: NSPanel {
         borderOverlayView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
         backgroundEffectView.addSubview(borderOverlayView)
 
+        // 悬停顶部微控栏 (6 个 SF Symbols 快捷按钮)
+        setupControlBarView(in: root)
+
         // 柔和发光双行歌词标签
         let textShadow = NSShadow()
         textShadow.shadowColor = NSColor.black.withAlphaComponent(0.85)
@@ -180,9 +188,13 @@ final class FloatingLyricPanel: NSPanel {
             borderOverlayView.topAnchor.constraint(equalTo: backgroundEffectView.topAnchor),
             borderOverlayView.bottomAnchor.constraint(equalTo: backgroundEffectView.bottomAnchor),
 
+            controlBarView.centerXAnchor.constraint(equalTo: root.centerXAnchor),
+            controlBarView.topAnchor.constraint(equalTo: root.topAnchor, constant: 10),
+            controlBarView.heightAnchor.constraint(equalToConstant: 24),
+
             primaryLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
             primaryLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
-            primaryLabel.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            primaryLabel.topAnchor.constraint(equalTo: controlBarView.bottomAnchor, constant: 4),
 
             secondaryLabel.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 24),
             secondaryLabel.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -24),
@@ -191,6 +203,114 @@ final class FloatingLyricPanel: NSPanel {
         ])
 
         refreshTrackingArea()
+    }
+
+    private func setupControlBarView(in root: NSView) {
+        controlBarView.translatesAutoresizingMaskIntoConstraints = false
+        controlBarView.orientation = .horizontal
+        controlBarView.alignment = .centerY
+        controlBarView.distribution = .gravityAreas
+        controlBarView.spacing = 8.0
+        controlBarView.alphaValue = 0.0
+        controlBarView.isHidden = true
+
+        let prevBtn = makeControlButton(
+            action: "prev",
+            symbolName: "backward.fill",
+            fallbackTitle: "⏮",
+            tooltip: "上一首"
+        )
+        let toggleBtn = makeControlButton(
+            action: "togglePlay",
+            symbolName: isPlayingState ? "pause.fill" : "play.fill",
+            fallbackTitle: isPlayingState ? "⏸" : "▶",
+            tooltip: "播放 / 暂停"
+        )
+        togglePlayButton = toggleBtn
+        let nextBtn = makeControlButton(
+            action: "next",
+            symbolName: "forward.fill",
+            fallbackTitle: "⏭",
+            tooltip: "下一首"
+        )
+        let fontBtn = makeControlButton(
+            action: "cycleFont",
+            symbolName: "textformat.size",
+            fallbackTitle: "Aa",
+            tooltip: "切换字号"
+        )
+        let lockBtn = makeControlButton(
+            action: "lock",
+            symbolName: "lock.fill",
+            fallbackTitle: "🔒",
+            tooltip: "锁定歌词穿透"
+        )
+        let closeBtn = makeControlButton(
+            action: "close",
+            symbolName: "xmark",
+            fallbackTitle: "✕",
+            tooltip: "关闭桌面歌词"
+        )
+
+        [prevBtn, toggleBtn, nextBtn, fontBtn, lockBtn, closeBtn].forEach {
+            controlBarView.addArrangedSubview($0)
+        }
+        root.addSubview(controlBarView)
+    }
+
+    private func makeControlButton(
+        action: String,
+        symbolName: String,
+        fallbackTitle: String,
+        tooltip: String
+    ) -> LyricControlButton {
+        let btn = LyricControlButton(actionKey: action)
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.isBordered = false
+        btn.setButtonType(.momentaryPushIn)
+        btn.toolTip = tooltip
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 11.0
+        btn.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.10).cgColor
+        btn.target = self
+        btn.action = #selector(handleControlButtonClicked(_:))
+        configureControlButtonAppearance(btn, symbolName: symbolName, fallbackTitle: fallbackTitle, tooltip: tooltip)
+
+        NSLayoutConstraint.activate([
+            btn.widthAnchor.constraint(equalToConstant: 26),
+            btn.heightAnchor.constraint(equalToConstant: 22),
+        ])
+        return btn
+    }
+
+    private func configureControlButtonAppearance(
+        _ btn: LyricControlButton,
+        symbolName: String,
+        fallbackTitle: String,
+        tooltip: String
+    ) {
+        if #available(macOS 11.0, *),
+           let img = NSImage(systemSymbolName: symbolName, accessibilityDescription: tooltip) {
+            let config = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .semibold)
+            btn.image = img.withSymbolConfiguration(config) ?? img
+            btn.imagePosition = .imageOnly
+            btn.contentTintColor = NSColor.white.withAlphaComponent(0.92)
+            btn.title = ""
+        } else {
+            btn.image = nil
+            btn.imagePosition = .noImage
+            btn.attributedTitle = NSAttributedString(
+                string: fallbackTitle,
+                attributes: [
+                    .foregroundColor: NSColor.white.withAlphaComponent(0.92),
+                    .font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                ]
+            )
+        }
+    }
+
+    @objc private func handleControlButtonClicked(_ sender: LyricControlButton) {
+        onOverlayAction?(sender.actionKey)
     }
 
     private func refreshTrackingArea() {
@@ -259,6 +379,18 @@ final class FloatingLyricPanel: NSPanel {
         return isClickThroughEnabled
     }
 
+    func setPlaying(_ playing: Bool) {
+        guard isPlayingState != playing else { return }
+        isPlayingState = playing
+        guard let btn = togglePlayButton else { return }
+        configureControlButtonAppearance(
+            btn,
+            symbolName: playing ? "pause.fill" : "play.fill",
+            fallbackTitle: playing ? "⏸" : "▶",
+            tooltip: playing ? "暂停" : "播放"
+        )
+    }
+
     func updateLyric(currentLine: String, nextLine: String, title: String, artist: String) {
         let primary = currentLine.trimmingCharacters(in: .whitespacesAndNewlines)
         let secondary = nextLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -295,16 +427,43 @@ final class FloatingLyricPanel: NSPanel {
             }
         }
         currentFontSize = max(13.0, min(32.0, target))
+
+        let normalizedLevel = level?.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if normalizedLevel == "normal" || normalizedLevel == "large" || normalizedLevel == "xlarge" {
+            currentFontLevel = normalizedLevel!
+        } else if currentFontSize >= 23.0 {
+            currentFontLevel = "xlarge"
+        } else if currentFontSize >= 19.5 {
+            currentFontLevel = "large"
+        } else {
+            currentFontLevel = "normal"
+        }
+
         primaryLabel.font = NSFont.systemFont(ofSize: currentFontSize, weight: .semibold)
         secondaryLabel.font = NSFont.systemFont(ofSize: max(12.0, currentFontSize * 0.72), weight: .regular)
 
-        let desiredHeight = max(84.0, currentFontSize * 2.4 + 46.0)
-        if abs(frame.height - desiredHeight) > 1.0 {
+        let desiredWidth: CGFloat
+        switch currentFontLevel {
+        case "xlarge":
+            desiredWidth = 840.0
+        case "large":
+            desiredWidth = 760.0
+        default:
+            desiredWidth = 680.0
+        }
+        let desiredHeight = max(106.0, currentFontSize * 2.4 + 62.0)
+
+        if abs(frame.width - desiredWidth) > 1.0 || abs(frame.height - desiredHeight) > 1.0 {
             var newFrame = frame
-            let delta = desiredHeight - newFrame.height
-            newFrame.origin.y -= delta / 2.0
+            newFrame.origin.x -= (desiredWidth - newFrame.width) / 2.0
+            newFrame.origin.y -= (desiredHeight - newFrame.height) / 2.0
+            newFrame.size.width = desiredWidth
             newFrame.size.height = desiredHeight
-            setFrame(newFrame, display: true)
+            let safeFrame = Self.clampFrameToVisibleScreen(newFrame)
+            isApplyingProgrammaticMove = true
+            setFrame(safeFrame, display: true)
+            isApplyingProgrammaticMove = false
+            refreshTrackingArea()
         }
     }
 
@@ -325,14 +484,44 @@ final class FloatingLyricPanel: NSPanel {
     }
 
     private func updateBackdropVisibility() {
-        NSAnimationContext.runAnimationGroup { ctx in
+        let shouldShowControls = !isClickThroughEnabled && isHovering
+        if shouldShowControls {
+            controlBarView.isHidden = false
+        }
+
+        NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = 0.16
             if isClickThroughEnabled {
-                // 穿透锁定时隐藏毛玻璃边框背板，呈现纯净悬浮文字防遮挡底层点击
+                // 穿透锁定时隐藏毛玻璃边框背板与控制栏，呈现纯净悬浮文字防遮挡底层点击
                 backgroundEffectView.animator().alphaValue = 0.0
+                controlBarView.animator().alphaValue = 0.0
             } else {
                 backgroundEffectView.animator().alphaValue = isHovering ? 0.92 : 0.68
+                controlBarView.animator().alphaValue = shouldShowControls ? 1.0 : 0.0
             }
-        }
+        }, completionHandler: { [weak self] in
+            guard let self = self else { return }
+            if self.isClickThroughEnabled || !self.isHovering {
+                self.controlBarView.isHidden = true
+            }
+        })
+    }
+}
+
+private final class LyricControlButton: NSButton {
+    let actionKey: String
+
+    init(actionKey: String) {
+        self.actionKey = actionKey
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    override var mouseDownCanMoveWindow: Bool {
+        return false
     }
 }
