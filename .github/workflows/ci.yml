@@ -108,9 +108,9 @@ jobs:
         working-directory: app
         run: flutter build apk --release
 
-  # 3. macOS 原生桌面端编译预检 (macOS)
+  # 3. macOS 原生桌面端编译预检与签名产物上传 (macOS)
   verify-macos-desktop-build:
-    name: Verify macOS Desktop Debug Build
+    name: Verify macOS Desktop Release Build
     runs-on: macos-15
     steps:
       - name: Checkout Code
@@ -127,9 +127,19 @@ jobs:
         working-directory: app
         run: flutter pub get
 
-      - name: Compile macOS Desktop Debug Target
-        working-directory: app
-        run: flutter build macos --debug
+      - name: Compile & Sign macOS Desktop Release Target
+        run: |
+          cd app && flutter build macos --release
+          APP_PATH=$(find build/macos/Build/Products/Release -maxdepth 1 -name "*.app" | head -n1)
+          test -n "$APP_PATH" || { echo "macOS .app not found"; exit 1; }
+          codesign --force --deep --sign - "$APP_PATH"
+          ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" ../Mellow-Music-macOS-CI.zip
+
+      - name: Upload macOS Desktop Binary Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mellow-music-macos-arm64-ci
+          path: Mellow-Music-macOS-CI.zip
 
   # 4. Windows 原生客户端编译预检 (Windows)
   build-windows-desktop-client:
