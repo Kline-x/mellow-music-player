@@ -334,7 +334,7 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                       child: LayoutBuilder(
                         builder: (context, mainConstraints) {
                           final isCompactSidebar =
-                              mainConstraints.maxWidth < 900;
+                              mainConstraints.maxWidth < 1040;
                           return Row(
                             children: [
                               // 左侧侧边栏 (自适应宽屏全展开 / 紧凑屏图标坞)
@@ -435,7 +435,6 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
         final leftPadding = isMac ? 78.0 : (isCompact ? 12.0 : 20.0);
         return Container(
           height: 56,
-          padding: EdgeInsets.only(left: leftPadding, right: isCompact ? 12 : 20),
           decoration: BoxDecoration(
             color: MellowColors.canvas(isDark).withValues(alpha: 0.85),
             border: Border(
@@ -447,8 +446,28 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
               ),
             ),
           ),
-          child: Row(
+          child: Stack(
+            fit: StackFit.expand,
             children: [
+              Positioned.fill(
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onPanStart: (_) {
+                    if (!kIsWeb && (Platform.isMacOS || Platform.isWindows)) {
+                      const MethodChannel('com.kline.mellow_music/window')
+                          .invokeMethod('startDrag')
+                          .catchError((_) => null);
+                    }
+                  },
+                ),
+              ),
+              Padding(
+                padding: EdgeInsets.only(
+                  left: leftPadding,
+                  right: isCompact ? 12 : 20,
+                ),
+                child: Row(
+                  children: [
               // 品牌与路由导航
               Row(
                 children: [
@@ -656,6 +675,9 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
               ),
             ],
           ),
+              ),
+            ],
+          ),
         );
       },
     );
@@ -680,7 +702,7 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
       ),
       child: ListView(
         padding:
-            EdgeInsets.fromLTRB(isCompact ? 8 : 12, 12, isCompact ? 8 : 12, 20),
+            EdgeInsets.fromLTRB(isCompact ? 8 : 12, 12, isCompact ? 8 : 12, 0),
         children: [
           if (!isCompact) _buildNavGroupTitle('在线音乐', isDark),
           _buildNavItem('discover', '发现音乐', Icons.explore_rounded,
@@ -715,6 +737,7 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
               isCompact: isCompact),
           _buildNavItem('settings', '个性化设置', Icons.tune_rounded,
               isCompact: isCompact),
+          const Padding(padding: EdgeInsets.only(bottom: 28)),
         ],
       ),
     );
@@ -949,9 +972,14 @@ class _NativeFloatingLyricSyncBridge extends StatelessWidget {
       builder: (context, _) {
         if (!service.isEnabled) return const SizedBox.shrink();
         final player = context.read<AudioPlayerService>();
-        return Selector<AudioPlayerService, Track?>(
-          selector: (_, p) => p.currentTrack,
-          builder: (context, track, _) {
+        return Selector<AudioPlayerService, (Track?, int, bool)>(
+          selector: (_, p) => (
+            p.currentTrack,
+            p.currentTrack?.lyrics.length ?? 0,
+            service.lockscreenLyricEnabled,
+          ),
+          builder: (context, snapshot, _) {
+            final track = snapshot.$1;
             return ValueListenableBuilder<Duration>(
               valueListenable: player.positionListenable,
               builder: (context, pos, _) {
@@ -1593,7 +1621,7 @@ class _DockRightTools extends StatelessWidget {
     return Row(
       mainAxisSize: MainAxisSize.min,
       children: [
-        if (screenWidth >= 920) ...[
+        if (screenWidth >= 960) ...[
           IconButton(
             icon: const Icon(Icons.tune_rounded, size: 17),
             color: theme.textSecondary,
@@ -1625,6 +1653,89 @@ class _DockRightTools extends StatelessWidget {
             margin: const EdgeInsets.symmetric(horizontal: 4),
             color: isDark ? Colors.white12 : Colors.black12,
           ),
+        ] else ...[
+          Selector<AudioPlayerService, (int?, int)>(
+            selector: (_, p) =>
+                (p.sleepTimerMinutes, p.sleepTimerRemainingSeconds),
+            builder: (context, sleepInfo, _) {
+              final hasTimer = sleepInfo.$1 != null;
+              final remSec = sleepInfo.$2;
+              return PopupMenuButton<String>(
+                tooltip: '更多声学工具',
+                padding: EdgeInsets.zero,
+                color: theme.cardColor,
+                shape: RoundedRectangleBorder(
+                  borderRadius: MellowRadii.borderR12,
+                ),
+                icon: Icon(
+                  Icons.more_horiz_rounded,
+                  size: 18,
+                  color: hasTimer ? theme.accentColor : theme.textSecondary,
+                ),
+                onSelected: (value) {
+                  if (value == 'eq') {
+                    showDialog(
+                      context: context,
+                      builder: (_) => const EqualizerModal(),
+                    );
+                  } else if (value == 'sleep') {
+                    showDialog(
+                      context: context,
+                      builder: (_) => const SleepTimerModal(),
+                    );
+                  }
+                },
+                itemBuilder: (ctx) => [
+                  PopupMenuItem<String>(
+                    value: 'eq',
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.tune_rounded,
+                          size: 17,
+                          color: theme.textPrimary,
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          '10 频段专业声学 EQ',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: theme.textPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  PopupMenuItem<String>(
+                    value: 'sleep',
+                    child: Row(
+                      children: [
+                        Icon(
+                          Icons.hourglass_bottom_rounded,
+                          size: 17,
+                          color: hasTimer
+                              ? theme.accentColor
+                              : theme.textPrimary,
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          hasTimer
+                              ? '睡眠定时进行中 (${remSec ~/ 60}分)'
+                              : '睡眠定时器',
+                          style: TextStyle(
+                            fontSize: 13,
+                            color: hasTimer
+                                ? theme.accentColor
+                                : theme.textPrimary,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
         ],
         IconButton(
           icon: const Icon(Icons.lyrics_rounded, size: 17),
@@ -1639,8 +1750,33 @@ class _DockRightTools extends StatelessWidget {
           builder: (context, _) {
             final enabled = DesktopFloatingLyricService.instance.isEnabled;
             return IconButton(
-              icon: const Icon(Icons.subtitles_rounded, size: 17),
-              color: enabled ? theme.accentColor : theme.textSecondary,
+              icon: AnimatedContainer(
+                duration: const Duration(milliseconds: 180),
+                width: 21,
+                height: 19,
+                alignment: Alignment.center,
+                decoration: BoxDecoration(
+                  color: enabled
+                      ? theme.accentColor.withValues(alpha: 0.16)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(5.5),
+                  border: Border.all(
+                    color: enabled
+                        ? theme.accentColor
+                        : theme.textSecondary.withValues(alpha: 0.72),
+                    width: 1.3,
+                  ),
+                ),
+                child: Text(
+                  '词',
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    height: 1.05,
+                    fontWeight: FontWeight.w800,
+                    color: enabled ? theme.accentColor : theme.textSecondary,
+                  ),
+                ),
+              ),
               tooltip: enabled
                   ? '关闭桌面歌词 ($shortcutKey)'
                   : '开启桌面歌词 ($shortcutKey)',

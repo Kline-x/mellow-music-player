@@ -35,16 +35,18 @@ class _MobileToplistPageState extends State<MobileToplistPage> {
   }
 
   Future<void> _loadToplists() async {
-    for (final chart in charts) {
-      try {
-        final tracks = await OnlineMusicService.fetchToplistTracks(chart);
-        if (mounted && tracks.isNotEmpty) {
-          setState(() {
-            _liveToplists[chart] = tracks;
-          });
-        }
-      } catch (_) {}
-    }
+    await Future.wait(
+      charts.map((chart) async {
+        try {
+          final tracks = await OnlineMusicService.fetchToplistTracks(chart);
+          if (mounted && tracks.isNotEmpty) {
+            setState(() {
+              _liveToplists[chart] = tracks;
+            });
+          }
+        } catch (_) {}
+      }),
+    );
     if (mounted) setState(() => _isLoading = false);
   }
 

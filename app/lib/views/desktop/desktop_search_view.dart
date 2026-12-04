@@ -118,8 +118,17 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
 
   Future<void> _executeSearch(String query) async {
     _debounceTimer?.cancel();
+    _suggestSessionToken++;
     final cleanQuery = query.trim();
-    if (cleanQuery.isEmpty) return;
+    if (cleanQuery.isEmpty) {
+      if (_showSuggestions || _isLoadingSuggestions) {
+        setState(() {
+          _showSuggestions = false;
+          _isLoadingSuggestions = false;
+        });
+      }
+      return;
+    }
 
     // 搜索提交后释放输入框焦点，便于用户直接使用空格/方向键控播
     if (_focusNode.hasFocus) {
@@ -130,6 +139,8 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
 
     setState(() {
       _showSuggestions = false;
+      _isLoadingSuggestions = false;
+      _suggestedTracks = [];
       _isLoading = true;
       _currentQuery = cleanQuery;
       _songPage = 1;
@@ -234,13 +245,15 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
 
   void _clearSearch() {
     _debounceTimer?.cancel();
+    _searchSessionToken++;
+    _suggestSessionToken++;
     _searchController.clear();
     setState(() {
       _currentQuery = '';
-      _searchResults.clear();
-      _playlistResults.clear();
-      _artistResults.clear();
-      _suggestedTracks.clear();
+      _searchResults = [];
+      _playlistResults = [];
+      _artistResults = [];
+      _suggestedTracks = [];
       _showSuggestions = false;
       _isLoadingSuggestions = false;
       _isLoading = false;
@@ -252,6 +265,7 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     _debounceTimer?.cancel();
     final query = text.trim();
     if (query.isEmpty) {
+      _suggestSessionToken++;
       setState(() {
         _suggestedTracks = [];
         _isLoadingSuggestions = false;
@@ -1165,7 +1179,14 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                 color: Colors.transparent,
                 child: InkWell(
                   onTap: () {
-                    player.playPlaylist([track, ..._suggestedTracks]);
+                    _debounceTimer?.cancel();
+                    _suggestSessionToken++;
+                    if (_focusNode.hasFocus) _focusNode.unfocus();
+                    setState(() {
+                      _showSuggestions = false;
+                      _isLoadingSuggestions = false;
+                    });
+                    player.playTrack(track);
                   },
                   borderRadius: BorderRadius.circular(20),
                   child: Container(
