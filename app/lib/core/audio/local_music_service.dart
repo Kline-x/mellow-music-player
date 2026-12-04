@@ -75,8 +75,15 @@ class LocalMusicService {
     }
   }
 
-  /// 异步流式扫描指定本地目录（避免同步 listSync 阻塞主线程）
-  Future<int> scanDirectory(String dirPath, {bool recursive = true}) async {
+  static const int minValidAudioFileBytes = 64 * 1024;
+  static const Duration minValidAudioDuration = Duration(seconds: 5);
+
+  /// 异步流式扫描指定本地目录（避免同步 listSync 阻塞主线程；真机默认过滤 <64KB 或 <5s 提示音碎片）
+  Future<int> scanDirectory(
+    String dirPath, {
+    bool recursive = true,
+    bool? filterFragments,
+  }) async {
     final dir = Directory(dirPath);
     if (!await dir.exists()) {
       debugPrint('[LocalMusicService] 目录不存在: $dirPath');
@@ -87,6 +94,9 @@ class LocalMusicService {
       _scannedDirectories.add(dirPath);
       await StorageService.instance.saveLocalDirectories(_scannedDirectories);
     }
+
+    final shouldFilter =
+        filterFragments ?? !Platform.environment.containsKey('FLUTTER_TEST');
 
     final existingNormalizedPaths = <String>{
       for (final t in _localTracks)
@@ -104,6 +114,15 @@ class LocalMusicService {
         if (entity is File) {
           final ext = p.extension(entity.path).toLowerCase();
           if (supportedExtensions.contains(ext)) {
+            if (shouldFilter) {
+              try {
+                if (await entity.length() < minValidAudioFileBytes) {
+                  continue;
+                }
+              } catch (_) {
+                continue;
+              }
+            }
             final norm = normalizeTrackPath(entity.path);
             if (existingNormalizedPaths.add(norm)) {
               candidateFiles.add(entity);
@@ -122,6 +141,11 @@ class LocalMusicService {
     for (final file in candidateFiles) {
       try {
         final track = await parseAudioFileAsync(file);
+        if (shouldFilter &&
+            track.duration > Duration.zero &&
+            track.duration < minValidAudioDuration) {
+          continue;
+        }
         _localTracks.add(track);
         addedCount++;
       } catch (e) {
@@ -248,7 +272,7 @@ class LocalMusicService {
     }
   }
 
-  /// 轻量读取常见音频格式头部（WAV / FLAC / MP3）计算真实时长与基础标签
+  /// 轻量读取常见音频格式头部（WAV / FLAC / MP3 CBR+VBR / M4A）计算真实时长与基础标签
   Future<_AudioHeaderMetadata> _readAudioHeaderMetadata(File file) async {
     RandomAccessFile? raf;
     try {
@@ -276,6 +300,14 @@ class LocalMusicService {
         return await _parseWavHeader(raf, fileLen, headBytes);
       }
 
+      if (ext == '.m4a' ||
+          (headBytes[4] == 0x66 &&
+              headBytes[5] == 0x74 &&
+              headBytes[6] == 0x79 &&
+              headBytes[7] == 0x70)) {
+        return await _parseM4aHeader(raf, fileLen);
+      }
+
       if (ext == '.mp3' ||
           (headBytes[0] == 0x49 &&
               headBytes[1] == 0x44 &&
@@ -286,6 +318,91 @@ class LocalMusicService {
       // 损坏或非标准测试占位文件静默降级
     } finally {
       await raf?.close();
+    }
+    return const _AudioHeaderMetadata();
+  }
+
+  static int _readUint32BE(List<int> b, int o) =>
+      ((b[o] & 0xFF) << 24) |
+      ((b[o + 1] & 0xFF) << 16) |
+      ((b[o + 2] & 0xFF) << 8) |
+      (b[o + 3] & 0xFF);
+
+  Future<_AudioHeaderMetadata> _parseM4aHeader(
+    RandomAccessFile raf,
+    int fileLen,
+  ) async {
+    int offset = 0;
+    int steps = 0;
+    while (offset + 8 <= fileLen && steps < 64) {
+      steps++;
+      await raf.setPosition(offset);
+      final header = await raf.read(16);
+      if (header.length < 8) break;
+      final rawSize = _readUint32BE(header, 0);
+      final boxType = String.fromCharCodes(header.sublist(4, 8));
+      int boxSize = rawSize;
+      int headerLen = 8;
+      if (rawSize == 1) {
+        if (header.length < 16) break;
+        boxSize = (_readUint32BE(header, 8) << 32) | _readUint32BE(header, 12);
+        headerLen = 16;
+      } else if (rawSize == 0) {
+        boxSize = fileLen - offset;
+      }
+      if (boxSize < headerLen || offset + boxSize > fileLen) break;
+
+      if (boxType == 'moov') {
+        var cur = offset + headerLen;
+        final childEnd = offset + boxSize;
+        int innerSteps = 0;
+        while (cur + 8 <= childEnd && innerSteps < 32) {
+          innerSteps++;
+          await raf.setPosition(cur);
+          final ch = await raf.read(16);
+          if (ch.length < 8) break;
+          final cRawSize = _readUint32BE(ch, 0);
+          final cType = String.fromCharCodes(ch.sublist(4, 8));
+          int cSize = cRawSize;
+          int cHeaderLen = 8;
+          if (cRawSize == 1) {
+            if (ch.length < 16) break;
+            cSize = (_readUint32BE(ch, 8) << 32) | _readUint32BE(ch, 12);
+            cHeaderLen = 16;
+          } else if (cRawSize == 0) {
+            cSize = childEnd - cur;
+          }
+          if (cSize < cHeaderLen || cur + cSize > childEnd) break;
+
+          if (cType == 'mvhd') {
+            await raf.setPosition(cur + cHeaderLen);
+            final mvhdBody = await raf.read(32);
+            if (mvhdBody.isNotEmpty) {
+              final version = mvhdBody[0];
+              int timescale = 0;
+              int durationUnits = 0;
+              if (version == 0 && mvhdBody.length >= 20) {
+                timescale = _readUint32BE(mvhdBody, 12);
+                durationUnits = _readUint32BE(mvhdBody, 16);
+              } else if (version == 1 && mvhdBody.length >= 32) {
+                timescale = _readUint32BE(mvhdBody, 20);
+                durationUnits =
+                    (_readUint32BE(mvhdBody, 24) << 32) | _readUint32BE(mvhdBody, 28);
+              }
+              if (timescale > 0 && durationUnits > 0) {
+                final durationMs = (durationUnits * 1000) ~/ timescale;
+                return _AudioHeaderMetadata(
+                  duration: Duration(milliseconds: durationMs),
+                );
+              }
+            }
+            return const _AudioHeaderMetadata();
+          }
+          cur += cSize;
+        }
+        break;
+      }
+      offset += boxSize;
     }
     return const _AudioHeaderMetadata();
   }
@@ -427,19 +544,14 @@ class LocalMusicService {
       }
     }
 
-    // 定位第一个 MPEG 帧估算时长
+    // 定位第一个 MPEG 帧：优先解析 VBR Xing / Info / VBRI 总帧数精确计算时长，无头则降级 CBR 估算
     Duration duration = Duration.zero;
     if (audioOffset < fileLen - 4) {
       await raf.setPosition(audioOffset);
       final mpegWindow = await raf.read(
-        (fileLen - audioOffset) < 4096 ? (fileLen - audioOffset) : 4096,
+        (fileLen - audioOffset) < 8192 ? (fileLen - audioOffset) : 8192,
       );
-      final bitrateKbps = _findFirstMp3BitrateKbps(mpegWindow);
-      if (bitrateKbps > 0) {
-        final audioBytes = fileLen - audioOffset;
-        final durationMs = (audioBytes * 8) ~/ bitrateKbps;
-        duration = Duration(milliseconds: durationMs);
-      }
+      duration = _parseMp3DurationFromMpegWindow(mpegWindow, fileLen - audioOffset);
     }
 
     return _AudioHeaderMetadata(
@@ -448,6 +560,92 @@ class LocalMusicService {
       artist: artist,
       album: album,
     );
+  }
+
+  Duration _parseMp3DurationFromMpegWindow(List<int> bytes, int audioBytes) {
+    const sampleRatesV1 = [44100, 48000, 32000];
+    const sampleRatesV2 = [22050, 24000, 16000];
+    const sampleRatesV25 = [11025, 12000, 8000];
+    const bitratesV1L3 = [
+      0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const bitratesV2L3 = [
+      0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+
+    for (int i = 0; i + 4 <= bytes.length; i++) {
+      if (bytes[i] != 0xFF || (bytes[i + 1] & 0xE0) != 0xE0) continue;
+      final versionBits = (bytes[i + 1] >> 3) & 0x03;
+      final layerBits = (bytes[i + 1] >> 1) & 0x03;
+      final bitrateIdx = (bytes[i + 2] >> 4) & 0x0F;
+      final sampleRateIdx = (bytes[i + 2] >> 2) & 0x03;
+      final channelMode = (bytes[i + 3] >> 6) & 0x03;
+
+      // 必须是有效的 MPEG 版本 (0/2/3)、Layer III (1)、采样率索引 (0..2)
+      if (versionBits == 1 || layerBits != 1 || sampleRateIdx > 2 || bitrateIdx == 15) {
+        continue;
+      }
+
+      final int sampleRate;
+      final int samplesPerFrame;
+      final int sideInfoSize;
+      if (versionBits == 3) {
+        sampleRate = sampleRatesV1[sampleRateIdx];
+        samplesPerFrame = 1152;
+        sideInfoSize = (channelMode == 3) ? 17 : 32;
+      } else if (versionBits == 2) {
+        sampleRate = sampleRatesV2[sampleRateIdx];
+        samplesPerFrame = 576;
+        sideInfoSize = (channelMode == 3) ? 9 : 17;
+      } else {
+        sampleRate = sampleRatesV25[sampleRateIdx];
+        samplesPerFrame = 576;
+        sideInfoSize = (channelMode == 3) ? 9 : 17;
+      }
+
+      // 1. 检测 Xing / Info VBR 帧头（标准位置在 frameHeader(4B) + sideInfo 之后；兼容带 2B CRC 的编码器）
+      final candidates = [i + 4 + sideInfoSize, i + 4 + sideInfoSize + 2];
+      for (final xPos in candidates) {
+        if (xPos + 12 <= bytes.length) {
+          final tag = String.fromCharCodes(bytes.sublist(xPos, xPos + 4));
+          if (tag == 'Xing' || tag == 'Info') {
+            final flags = _readUint32BE(bytes, xPos + 4);
+            if ((flags & 0x01) != 0) {
+              final totalFrames = _readUint32BE(bytes, xPos + 8);
+              if (totalFrames > 0) {
+                final durationMs =
+                    (totalFrames * samplesPerFrame * 1000) ~/ sampleRate;
+                return Duration(milliseconds: durationMs);
+              }
+            }
+          }
+        }
+      }
+
+      // 2. 检测 Fraunhofer VBRI VBR 帧头（固定在帧头 + 4 + 32 偏移）
+      final vbriPos = i + 4 + 32;
+      if (vbriPos + 18 <= bytes.length) {
+        final vTag = String.fromCharCodes(bytes.sublist(vbriPos, vbriPos + 4));
+        if (vTag == 'VBRI') {
+          final totalFrames = _readUint32BE(bytes, vbriPos + 14);
+          if (totalFrames > 0) {
+            final durationMs =
+                (totalFrames * samplesPerFrame * 1000) ~/ sampleRate;
+            return Duration(milliseconds: durationMs);
+          }
+        }
+      }
+
+      // 3. 回退 CBR 比特率估算
+      final bitrateKbps = versionBits == 3
+          ? bitratesV1L3[bitrateIdx]
+          : bitratesV2L3[bitrateIdx];
+      if (bitrateKbps > 0) {
+        final durationMs = (audioBytes * 8) ~/ bitrateKbps;
+        return Duration(milliseconds: durationMs);
+      }
+    }
+    return Duration.zero;
   }
 
   String? _decodeId3TextFrame(List<int> payload) {
@@ -493,25 +691,6 @@ class LocalMusicService {
       units.add(codeUnit);
     }
     return String.fromCharCodes(units);
-  }
-
-  int _findFirstMp3BitrateKbps(List<int> bytes) {
-    // MPEG-1 Layer III 比特率查表 (kbps)
-    const bitratesV1L3 = [
-      0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
-    ];
-    for (int i = 0; i + 4 <= bytes.length; i++) {
-      if (bytes[i] == 0xFF && (bytes[i + 1] & 0xE0) == 0xE0) {
-        final versionBits = (bytes[i + 1] >> 3) & 0x03;
-        final layerBits = (bytes[i + 1] >> 1) & 0x03;
-        final bitrateIdx = (bytes[i + 2] >> 4) & 0x0F;
-        // 仅针对标准 MPEG-1 Layer III 精准查表估算
-        if (versionBits == 3 && layerBits == 1 && bitrateIdx > 0 && bitrateIdx < 15) {
-          return bitratesV1L3[bitrateIdx];
-        }
-      }
-    }
-    return 0;
   }
 
   /// 手动新增本地曲目

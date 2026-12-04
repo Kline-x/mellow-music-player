@@ -103,6 +103,7 @@ class LxSourceMetadata {
   final List<String> supportedActions; // search, musicUrl, lyric, pic, leaderboard, playlist
   final bool isEnabled;
   final bool isBuiltIn;
+  final bool isTemplatePlaceholder;
   final String? scriptContent;
   final String? subscribeUrl;
   final Map<String, String>? headers;
@@ -130,17 +131,25 @@ class LxSourceMetadata {
     ],
     this.isEnabled = true,
     this.isBuiltIn = false,
+    this.isTemplatePlaceholder = false,
     this.scriptContent,
     this.subscribeUrl,
     this.headers,
   });
 
-  /// 从 JS 注释头自动解析元数据 (如 @name, @description, @version, @author)
+  /// 从 JS 注释头自动解析元数据 (如 @name, @description, @version, @author, @homepage)
   factory LxSourceMetadata.fromScriptHeader(String script, {String? defaultId}) {
     String extract(String tag, String fallback) {
-      final reg = RegExp(r'@' + tag + r'\s+([^\r\n]+)', caseSensitive: false);
+      final reg = RegExp(
+        r'@' + tag + r'(?:\s*[:：]?\s+)([^\r\n]+)',
+        caseSensitive: false,
+      );
       final m = reg.firstMatch(script);
-      return m != null ? m.group(1)!.trim() : fallback;
+      if (m == null) return fallback;
+      var val = m.group(1)!.trim();
+      // 剥离单行块注释尾部的 */
+      val = val.replaceFirst(RegExp(r'\s*\*/\s*$'), '').trim();
+      return val.isNotEmpty ? val : fallback;
     }
 
     final name = extract('name', '自定义第三方音源');
@@ -159,6 +168,7 @@ class LxSourceMetadata {
       homepage: homepage.isNotEmpty ? homepage : null,
       isBuiltIn: false,
       isEnabled: true,
+      isTemplatePlaceholder: false,
       scriptContent: script,
     );
   }
@@ -174,6 +184,7 @@ class LxSourceMetadata {
     List<String>? supportedActions,
     bool? isEnabled,
     bool? isBuiltIn,
+    bool? isTemplatePlaceholder,
     String? scriptContent,
     String? subscribeUrl,
     Map<String, String>? headers,
@@ -189,6 +200,7 @@ class LxSourceMetadata {
       supportedActions: supportedActions ?? this.supportedActions,
       isEnabled: isEnabled ?? this.isEnabled,
       isBuiltIn: isBuiltIn ?? this.isBuiltIn,
+      isTemplatePlaceholder: isTemplatePlaceholder ?? this.isTemplatePlaceholder,
       scriptContent: scriptContent ?? this.scriptContent,
       subscribeUrl: subscribeUrl ?? this.subscribeUrl,
       headers: headers ?? this.headers,
@@ -207,6 +219,7 @@ class LxSourceMetadata {
       'supportedActions': supportedActions,
       'isEnabled': isEnabled,
       'isBuiltIn': isBuiltIn,
+      'isTemplatePlaceholder': isTemplatePlaceholder,
       'scriptContent': scriptContent,
       'subscribeUrl': subscribeUrl,
       'headers': headers,
@@ -231,6 +244,7 @@ class LxSourceMetadata {
           ['search', 'musicUrl', 'lyric', 'pic', 'leaderboard', 'playlist'],
       isEnabled: json['isEnabled'] as bool? ?? true,
       isBuiltIn: json['isBuiltIn'] as bool? ?? false,
+      isTemplatePlaceholder: json['isTemplatePlaceholder'] as bool? ?? false,
       scriptContent: json['scriptContent'] as String?,
       subscribeUrl: json['subscribeUrl'] as String?,
       headers: (json['headers'] as Map<String, dynamic>?)?.map(
@@ -553,35 +567,9 @@ class LxLyricResult {
     this.lxlyric,
   });
 
-  /// 解析为 LyricLine 列表
+  /// 解析为 LyricLine 列表（复用统一 LRC 解析器，完整保留精确毫秒与双语翻译）
   List<LyricLine> toLyricLines() {
-    final lines = <LyricLine>[];
-    final rawLines = lyric.split('\n');
-
-    // 如果有翻译歌词，建立时间戳匹配表
-    final transMap = <int, String>{};
-    if (tlyric != null && tlyric!.isNotEmpty) {
-      for (final tLine in tlyric!.split('\n')) {
-        final parsed = LyricLine.parse(tLine);
-        if (parsed != null) {
-          transMap[parsed.time.inMilliseconds ~/ 100] = parsed.text;
-        }
-      }
-    }
-
-    for (final raw in rawLines) {
-      final parsed = LyricLine.parse(raw);
-      if (parsed != null) {
-        final key = parsed.time.inMilliseconds ~/ 100;
-        final trans = transMap[key];
-        lines.add(LyricLine(
-          time: parsed.time,
-          text: parsed.text,
-          translation: trans,
-        ));
-      }
-    }
-    return lines;
+    return LyricLine.parseLrcWithTranslation(lyric, tlyric);
   }
 }
 

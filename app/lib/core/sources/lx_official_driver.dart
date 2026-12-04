@@ -169,13 +169,25 @@ class LxOfficialSourceDriver implements LxSourceDriver {
       if (neId != null) {
         final lyricLines = await _neteaseService.fetchLyric(neId);
         if (lyricLines.isNotEmpty) {
-          final lyricStr = lyricLines.map((l) {
-            final m = l.time.inMinutes.toString().padLeft(2, '0');
-            final s = (l.time.inSeconds % 60).toString().padLeft(2, '0');
-            final ms = ((l.time.inMilliseconds % 1000) ~/ 10).toString().padLeft(2, '0');
-            return '[$m:$s.$ms]${l.text}';
-          }).join('\n');
-          return LxLyricResult(songId: song.id, lyric: lyricStr);
+          String formatTag(Duration d) {
+            final m = d.inMinutes.toString().padLeft(2, '0');
+            final s = (d.inSeconds % 60).toString().padLeft(2, '0');
+            final ms = (d.inMilliseconds % 1000).toString().padLeft(3, '0');
+            return '[$m:$s.$ms]';
+          }
+
+          final lyricStr = lyricLines
+              .map((l) => '${formatTag(l.time)}${l.text}')
+              .join('\n');
+          final transStr = lyricLines
+              .where((l) => l.translation != null && l.translation!.isNotEmpty)
+              .map((l) => '${formatTag(l.time)}${l.translation}')
+              .join('\n');
+          return LxLyricResult(
+            songId: song.id,
+            lyric: lyricStr,
+            tlyric: transStr.isNotEmpty ? transStr : null,
+          );
         }
       }
     } catch (e) {

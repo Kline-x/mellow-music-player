@@ -11,7 +11,7 @@ abstract class AudioPlayerBackend {
   Stream<bool> get onPlayingChanged;
   Stream<void> get onPlayerComplete;
 
-  Future<void> play(String uri);
+  Future<void> play(String uri, {Map<String, String>? headers});
   Future<void> pause();
   Future<void> resume();
   Future<void> seek(Duration position);
@@ -105,7 +105,7 @@ class RealAudioPlayerBackend implements AudioPlayerBackend {
   bool _hasSource = false;
 
   @override
-  Future<void> play(String uri) async {
+  Future<void> play(String uri, {Map<String, String>? headers}) async {
     _hasSource = false; // 切歌与准备期间置为false，静默避让seek竞态
     if (_isBlockedTestAudioUrl(uri)) {
       throw ArgumentError('非法音频直链: 拦截到测试占位或捏造直链，物理声卡拒绝输出: $uri');
@@ -367,30 +367,37 @@ abstract class _MethodChannelAudioBackend
   }
 
   @override
-  Future<void> play(String uri) async {
+  Future<void> play(String uri, {Map<String, String>? headers}) async {
     if (_isBlockedTestAudioUrl(uri)) {
       throw ArgumentError('非法音频直链: 拦截到测试占位或捏造直链，物理声卡拒绝输出: $uri');
     }
 
     if (!await _checkNativeAvailability()) {
-      await _activateFallback().play(uri);
+      await _activateFallback().play(uri, headers: headers);
       return;
     }
 
+    final cleanHeaders = (headers != null && headers.isNotEmpty)
+        ? Map<String, String>.from(headers)
+        : null;
+
     try {
       _usingFallback = false;
-      await _channel.invokeMethod('play', {'url': uri});
+      await _channel.invokeMethod('play', {
+        'url': uri,
+        if (cleanHeaders != null) 'headers': cleanHeaders,
+      });
     } on MissingPluginException catch (e) {
       debugPrint('[$tag] 原生音频通道未注册，切换回退后端: $e');
       _nativeUnavailable = true;
-      await _activateFallback().play(uri);
+      await _activateFallback().play(uri, headers: cleanHeaders);
     } on PlatformException catch (e) {
       final code = e.code.toUpperCase();
       if (allowFallback &&
           (code.contains('UNAVAILABLE') || code.contains('NOT_SUPPORTED') || code.contains('INIT_FAILED'))) {
         debugPrint('[$tag] 原生音频引擎不可用 ($code)，回退至 RealAudioPlayerBackend: ${e.message}');
         _nativeUnavailable = true;
-        await _activateFallback().play(uri);
+        await _activateFallback().play(uri, headers: cleanHeaders);
         return;
       }
       rethrow;
@@ -586,6 +593,18 @@ class WinNativeAudioBackend extends _MethodChannelAudioBackend {
         );
 }
 
+/// Linux 原生 GStreamer 实时均衡器与音频通道后端
+class LinuxNativeAudioBackend extends _MethodChannelAudioBackend {
+  static const String channelName = 'com.kline.mellow_music/linux_audio';
+
+  LinuxNativeAudioBackend()
+      : super(
+          channelName: channelName,
+          allowFallback: true,
+          tag: 'LinuxNativeAudioBackend',
+        );
+}
+
 /// 内存轻量化状态驱动 (用于单测与无头环境)
 class InMemoryAudioPlayerBackend
     implements AudioPlayerBackend, NativeMediaEventBackend {
@@ -602,9 +621,11 @@ class InMemoryAudioPlayerBackend
   bool _isPlaying = false;
   double _volume = 1.0;
 
-  // 以下状态记录便于单元测试校验音效、元数据与歌词联动
+  // 以下状态记录便于单元测试校验音效、请求头透传、元数据与歌词联动
   Map<String, dynamic>? lastAppliedEffects;
   Map<String, dynamic>? lastNowPlayingMetadata;
+  String? lastPlayedUri;
+  Map<String, String>? lastPlayHeaders;
   String? lastLyricLine;
   int clearNowPlayingCalls = 0;
 
@@ -656,7 +677,9 @@ class InMemoryAudioPlayerBackend
   }
 
   @override
-  Future<void> play(String uri) async {
+  Future<void> play(String uri, {Map<String, String>? headers}) async {
+    lastPlayedUri = uri;
+    lastPlayHeaders = headers != null ? Map<String, String>.from(headers) : null;
     _isPlaying = true;
     _position = Duration.zero;
     _playingController.add(true);
@@ -791,6 +814,9 @@ class AudioPlayerBackendFactory {
       }
       if (Platform.isWindows) {
         return WinNativeAudioBackend();
+      }
+      if (Platform.isLinux) {
+        return LinuxNativeAudioBackend();
       }
       return RealAudioPlayerBackend();
     } catch (e) {

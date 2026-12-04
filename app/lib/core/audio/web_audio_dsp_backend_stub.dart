@@ -36,7 +36,7 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
   Stream<Duration> get onSeekTo => _seekToController.stream;
 
   @override
-  Future<void> play(String uri) async {}
+  Future<void> play(String uri, {Map<String, String>? headers}) async {}
 
   @override
   Future<void> pause() async {}

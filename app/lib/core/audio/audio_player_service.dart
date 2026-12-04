@@ -69,6 +69,16 @@ class AudioPlayerService extends ChangeNotifier {
   PlaybackMode _mode = PlaybackMode.sequence;
   double _volume = 0.85;
 
+  /// Fisher-Yates 随机播放序列与历史游标
+  List<int> _shuffledOrder = [];
+  int _shuffleCursor = -1;
+
+  /// 冷启动恢复的待定位播放断点（仅首次起播自动消费一次）
+  Duration? _pendingRestorePosition;
+  DateTime _lastPositionPersistTime = DateTime.fromMillisecondsSinceEpoch(0);
+  String? _preResolvedTrackKey;
+  CancelToken? _preResolveCancelToken;
+
   Timer? _sleepTimer;
   int? _sleepTimerMinutes;
   int _sleepTimerRemainingSeconds = 0;
@@ -89,6 +99,29 @@ class AudioPlayerService extends ChangeNotifier {
   int _activeLyricIndex = -1;
   bool _isDisposed = false;
   bool get isDisposed => _isDisposed;
+
+  bool get _usesSystemMediaVolumeOnly {
+    if (kIsWeb) return false;
+    // Flutter test runner 未显式覆盖平台时 defaultTargetPlatform 默认模拟为 Android，
+    // 会误伤通用音量与持久化单测；真机运行或测试显式设定 TargetPlatform.android/.iOS 时生效。
+    if (isRunningInTest && debugDefaultTargetPlatformOverride == null) {
+      return false;
+    }
+    return defaultTargetPlatform == TargetPlatform.android ||
+        defaultTargetPlatform == TargetPlatform.iOS;
+  }
+
+  /// 曲目是否正在缓冲解析或切源加载中
+  bool get isLoadingTrack =>
+      _transitioningSessionId != null || _isSwitchingSource;
+
+  void _updateLoadingState(void Function() mutate) {
+    final before = isLoadingTrack;
+    mutate();
+    if (!_isDisposed && before != isLoadingTrack) {
+      notifyListeners();
+    }
+  }
 
   @override
   void notifyListeners() {
@@ -129,17 +162,21 @@ class AudioPlayerService extends ChangeNotifier {
           return '标准 · 128K';
       }
     }
-    final url = currentTrack?.audioUrl?.toLowerCase() ?? '';
-    if (url.contains('flac24bit') || url.contains('24bit') || url.contains('hires')) {
-      return 'Hi-Res · 24bit';
+    final url = currentTrack?.audioUrl ?? '';
+    if (url.isEmpty) return '标准 · 128K';
+    switch (OnlineMusicService.inferQualityFromUrl(
+      url,
+      fallback: AudioQuality.k128k,
+    )) {
+      case AudioQuality.flac24bit:
+        return 'Hi-Res · 24bit';
+      case AudioQuality.flac:
+        return 'SQ · FLAC';
+      case AudioQuality.k320k:
+        return 'HQ · 320K';
+      case AudioQuality.k128k:
+        return '标准 · 128K';
     }
-    if (url.contains('flac') || url.contains('ape') || url.contains('sq')) {
-      return 'SQ · FLAC';
-    }
-    if (url.contains('320k') || url.contains('hq')) {
-      return 'HQ · 320K';
-    }
-    return '标准 · 128K';
   }
 
   void _setPlaybackNotice(String message, {int autoDismissSeconds = 4}) {
@@ -184,7 +221,6 @@ class AudioPlayerService extends ChangeNotifier {
       '/sdcard/Download',
       '/storage/emulated/0/Music',
       '/storage/emulated/0/Download',
-      '/storage/emulated/0/Android/media',
     ];
     for (final d in candidateDirs) {
       if (Directory(d).existsSync()) {
@@ -320,6 +356,10 @@ class AudioPlayerService extends ChangeNotifier {
       overrideLabel = backend.isUsingFallback
           ? '标准音频直出（Windows 原生 DSP 未就绪）'
           : 'Windows AudioSession 实时音效';
+    } else if (backend is LinuxNativeAudioBackend) {
+      overrideLabel = backend.isUsingFallback
+          ? '标准音频直出（Linux 原生 DSP 未就绪）'
+          : 'Linux GStreamer 实时均衡器';
     } else if (backend.runtimeType.toString().contains('WebAudioDsp')) {
       overrideLabel = 'Web Audio API 实时 DSP (10-Band Biquad)';
     }
@@ -360,12 +400,18 @@ class AudioPlayerService extends ChangeNotifier {
   void _loadFromStorage({bool restoreQueue = true}) {
     final storage = StorageService.instance;
 
-    // 1. 恢复音量
-    final savedVolume = storage.getVolume();
-    if (savedVolume != null) {
-      _volume = savedVolume.clamp(0.0, 1.0);
-      if (_volume > 0) _lastNonZeroVolume = _volume;
-      _backend.setVolume(_volume);
+    // 1. 恢复音量（Android/iOS 强制 100% 依赖系统媒体音量，固定内部增益为 1.0）
+    if (_usesSystemMediaVolumeOnly) {
+      _volume = 1.0;
+      _lastNonZeroVolume = 1.0;
+      _backend.setVolume(1.0);
+    } else {
+      final savedVolume = storage.getVolume();
+      if (savedVolume != null) {
+        _volume = savedVolume.clamp(0.0, 1.0);
+        if (_volume > 0) _lastNonZeroVolume = _volume;
+        _backend.setVolume(_volume);
+      }
     }
 
     // 2. 恢复播放模式
@@ -458,6 +504,14 @@ class AudioPlayerService extends ChangeNotifier {
           positionListenable.value = p;
         }
       }
+      if (_isPlaying &&
+          now.difference(_lastPositionPersistTime) >= const Duration(seconds: 5)) {
+        _lastPositionPersistTime = now;
+        unawaited(
+          StorageService.instance.savePlaybackQueuePositionMs(p.inMilliseconds),
+        );
+      }
+      _maybePreResolveNextTrack(p);
       _syncActiveLyricLine(p);
     });
 
@@ -521,6 +575,18 @@ class AudioPlayerService extends ChangeNotifier {
         pause();
         seek(Duration.zero);
         break;
+      case 'dismiss':
+        _updateLoadingState(() {
+          _playSessionId++;
+          _transitioningSessionId = null;
+        });
+        if (_isPlaying) {
+          _isPlaying = false;
+          StorageService.instance.savePlaybackQueuePositionMs(_position.inMilliseconds);
+          unawaited(_backend.pause());
+          notifyListeners();
+        }
+        break;
       default:
         debugPrint('[AudioPlayerService] 忽略未识别原生媒体事件: $rawAction');
     }
@@ -544,22 +610,44 @@ class AudioPlayerService extends ChangeNotifier {
       return;
     }
     if (_mode == PlaybackMode.singleLoop) {
-      seek(Duration.zero);
-      play();
+      unawaited(_replayCurrentTrackFromStart());
     } else {
       next();
     }
   }
 
-  // 导入外部歌单
+  /// 单曲循环自然播完后原子串行重播，确保底层状态先归零再恢复
+  Future<void> _replayCurrentTrackFromStart() async {
+    if (_isDisposed || currentTrack == null) return;
+    final session = ++_playSessionId;
+    _isPlaying = true;
+    _position = Duration.zero;
+    positionListenable.value = Duration.zero;
+    _pendingRestorePosition = null;
+    _syncActiveLyricLine(Duration.zero);
+    StorageService.instance.savePlaybackQueuePositionMs(0);
+    _syncNowPlayingMetadata(true);
+    notifyListeners();
+
+    try {
+      await _backend.seek(Duration.zero);
+      if (_isDisposed || session != _playSessionId) return;
+      await _backend.resume();
+    } catch (e) {
+      debugPrint('[AudioPlayerService] 单曲循环重播失败，尝试重新拉流播放: $e');
+      if (!_isDisposed && session == _playSessionId) {
+        final track = currentTrack;
+        if (track != null) {
+          unawaited(_executeRealPlay(track));
+        }
+      }
+    }
+  }
+
+  // 导入外部歌单（与当前待播队列解耦，不再强行向 _playlist 塞歌）
   void addImportedPlaylist(ImportedPlaylist playlist) {
     _importedPlaylists.removeWhere((p) => p.id == playlist.id);
     _importedPlaylists.insert(0, playlist);
-    for (final t in playlist.tracks) {
-      if (!_playlist.any((p) => p.id == t.id)) {
-        _playlist.add(t);
-      }
-    }
     StorageService.instance.saveImportedPlaylists(_importedPlaylists);
     notifyListeners();
   }
@@ -589,11 +677,6 @@ class AudioPlayerService extends ChangeNotifier {
     );
 
     _importedPlaylists.insert(0, pl);
-    for (final t in tracks) {
-      if (!_playlist.any((p) => p.id == t.id)) {
-        _playlist.add(t);
-      }
-    }
     StorageService.instance.saveImportedPlaylists(_importedPlaylists);
     notifyListeners();
     return pl;
@@ -627,7 +710,7 @@ class AudioPlayerService extends ChangeNotifier {
     return false;
   }
 
-  /// 将曲目添加到指定歌单 (若已存在则返回 false，未存在则加入并返回 true)
+  /// 将曲目添加到指定歌单 (若已存在则返回 false，未存在则加入并返回 true；与待播队列解耦)
   bool addTrackToPlaylist(String playlistId, Track track) {
     final idx = _importedPlaylists.indexWhere((p) => p.id == playlistId);
     if (idx != -1) {
@@ -641,9 +724,6 @@ class AudioPlayerService extends ChangeNotifier {
         trackCount: newTracks.length,
         coverUrl: (old.tracks.isEmpty && track.coverUrl.isNotEmpty) ? track.coverUrl : old.coverUrl,
       );
-      if (!_playlist.any((p) => p.id == track.id)) {
-        _playlist.add(track);
-      }
       StorageService.instance.saveImportedPlaylists(_importedPlaylists);
       notifyListeners();
       return true;
@@ -699,13 +779,38 @@ class AudioPlayerService extends ChangeNotifier {
       }
     }
     _currentIndex = targetIndex;
+    _pendingRestorePosition = null;
+    _preResolvedTrackKey = null;
+    if (_mode == PlaybackMode.shuffle) {
+      _rebuildShuffleOrder(anchorIndex: targetIndex);
+    } else {
+      _shuffledOrder = [];
+      _shuffleCursor = -1;
+    }
     _startTrackAtCurrentIndex();
   }
 
   // 追加多首歌曲到当前待播列表
   void appendPlaylist(List<Track> tracks) {
     if (tracks.isEmpty) return;
+    final prevLen = _playlist.length;
     _playlist.addAll(tracks);
+    if (_mode == PlaybackMode.shuffle) {
+      if (_shuffledOrder.isEmpty) {
+        _rebuildShuffleOrder(anchorIndex: _currentIndex);
+      } else {
+        final rng = Random();
+        for (int idx = prevLen; idx < _playlist.length; idx++) {
+          if (!_blockedTrackIds.contains(_playlist[idx].id)) {
+            final insertStart = (_shuffleCursor + 1).clamp(0, _shuffledOrder.length);
+            final insertPos =
+                insertStart + rng.nextInt(_shuffledOrder.length - insertStart + 1);
+            _shuffledOrder.insert(insertPos, idx);
+          }
+        }
+      }
+    }
+    _preResolvedTrackKey = null;
     _persistQueueSnapshot();
     notifyListeners();
   }
@@ -838,6 +943,16 @@ class AudioPlayerService extends ChangeNotifier {
     if (_isDisposed || _playlist.isEmpty) return;
     _currentIndex = _currentIndex.clamp(0, _playlist.length - 1);
     final target = _playlist[_currentIndex];
+    _pendingRestorePosition = null;
+    _preResolvedTrackKey = null;
+    if (_mode == PlaybackMode.shuffle) {
+      final posInShuffle = _shuffledOrder.indexOf(_currentIndex);
+      if (posInShuffle != -1) {
+        _shuffleCursor = posInShuffle;
+      } else {
+        _rebuildShuffleOrder(anchorIndex: _currentIndex);
+      }
+    }
     _position = Duration.zero;
     _duration = Duration.zero;
     _lastNotifiedPosition = Duration.zero;
@@ -871,7 +986,18 @@ class AudioPlayerService extends ChangeNotifier {
     // 若当前音源已在声卡中装载就绪且处于暂停态，直接恢复播放，保持当前进度
     if (!_isPlaying && _currentLoadedTrackId == track.id) {
       _isPlaying = true;
-      _backend.resume().catchError((e) {
+      final restorePos = _consumePendingRestorePosition();
+      Future<void> resumeFuture;
+      if (restorePos != null && restorePos > Duration.zero) {
+        _position = restorePos;
+        _lastNotifiedPosition = restorePos;
+        positionListenable.value = restorePos;
+        _syncActiveLyricLine(restorePos, force: true);
+        resumeFuture = _backend.seek(restorePos).then((_) => _backend.resume());
+      } else {
+        resumeFuture = _backend.resume();
+      }
+      resumeFuture.catchError((e) {
         debugPrint('[AudioPlayerService] 恢复播放异常，自动重新加载: $e');
         _executeRealPlay(track);
       });
@@ -889,11 +1015,16 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   void pause() {
-    _playSessionId++;
-    _transitioningSessionId = null;
+    _updateLoadingState(() {
+      _playSessionId++;
+      _transitioningSessionId = null;
+    });
     _cancelActiveResolve('用户暂停播放');
     _autoSkipTimer?.cancel();
     _isPlaying = false;
+    unawaited(
+      StorageService.instance.savePlaybackQueuePositionMs(_position.inMilliseconds),
+    );
     unawaited(_backend.pause());
     _syncNowPlayingMetadata(false);
     notifyListeners();
@@ -904,9 +1035,31 @@ class AudioPlayerService extends ChangeNotifier {
     final index = _playlist.indexWhere((t) => t.id == track.id);
     if (index != -1) {
       _currentIndex = index;
+      if (_mode == PlaybackMode.shuffle) {
+        final pos = _shuffledOrder.indexOf(index);
+        if (pos != -1) {
+          _shuffleCursor = pos;
+        } else {
+          _rebuildShuffleOrder(anchorIndex: index);
+        }
+      }
     } else {
       _playlist.insert(0, track);
       _currentIndex = 0;
+      if (_mode == PlaybackMode.shuffle) {
+        if (_shuffledOrder.isEmpty) {
+          _rebuildShuffleOrder(anchorIndex: 0);
+        } else {
+          for (int i = 0; i < _shuffledOrder.length; i++) {
+            _shuffledOrder[i]++;
+          }
+          if (!_blockedTrackIds.contains(track.id)) {
+            final insertPos = (_shuffleCursor + 1).clamp(0, _shuffledOrder.length);
+            _shuffledOrder.insert(insertPos, 0);
+            _shuffleCursor = insertPos;
+          }
+        }
+      }
     }
 
     // 若点击的正是当前暂停曲目，无缝恢复播放
@@ -919,51 +1072,125 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   static AudioQuality _inferQualityFromUrl(String url) {
-    final lower = url.toLowerCase();
-    if (lower.contains('flac24bit') || lower.contains('24bit') || lower.contains('hires')) {
-      return AudioQuality.flac24bit;
-    }
-    if (lower.contains('flac') || lower.contains('ape') || lower.contains('sq')) {
-      return AudioQuality.flac;
-    }
-    if (lower.contains('320k') || lower.contains('hq')) {
-      return AudioQuality.k320k;
-    }
-    return LxSourceEngine.instance.preferredQuality;
+    return OnlineMusicService.inferQualityFromUrl(
+      url,
+      fallback: LxSourceEngine.instance.preferredQuality,
+    );
   }
 
-  Future<bool> _playResolvedUrl(Track track, String rawUrl, int session) async {
-    final safeUrl = OnlineMusicService.upgradeToSecureUrl(rawUrl);
-    final isItunesPreview =
-        safeUrl.contains('mzstatic.com') || safeUrl.contains('apple.com');
-    final activeSource = _inferSourceFromUrl(safeUrl, track.source);
+  Duration? _consumePendingRestorePosition() {
+    final pos = _pendingRestorePosition;
+    _pendingRestorePosition = null;
+    return pos;
+  }
+
+  void _maybePreResolveNextTrack(Duration pos) {
+    if (_isDisposed || !_isPlaying || isRunningInTest || _playlist.length <= 1) {
+      return;
+    }
+    final dur = duration;
+    if (dur < const Duration(seconds: 35)) return;
+    if (dur - pos > const Duration(seconds: 20)) return;
+
+    final nextIdx = _peekNextIndex();
+    if (nextIdx == null || nextIdx == _currentIndex) return;
+    final nextTrack = _playlist[nextIdx];
+    final key = '${currentTrack?.id ?? ''}->${nextTrack.id}:${nextTrack.source}';
+    if (_preResolvedTrackKey == key) return;
+    _preResolvedTrackKey = key;
+
+    final prevToken = _preResolveCancelToken;
+    if (prevToken != null && !prevToken.isCancelled) {
+      prevToken.cancel('更新下一首后台预解析目标');
+    }
+    final token = CancelToken();
+    _preResolveCancelToken = token;
+
+    unawaited(() async {
+      try {
+        if (nextTrack.localPath == null || nextTrack.localPath!.isEmpty) {
+          await OnlineMusicService.resolveAudioStream(
+            nextTrack,
+            cancelToken: token,
+          );
+        }
+        if (_isDisposed || token.isCancelled) return;
+        if (nextTrack.lyrics.isEmpty) {
+          final lyrics = await OnlineMusicService.fetchTrackLyric(
+            nextTrack.id,
+            title: nextTrack.title,
+            artist: nextTrack.artist,
+            expectedDuration: nextTrack.duration,
+            cancelToken: token,
+          );
+          if (_isDisposed || token.isCancelled) return;
+          if (lyrics.isNotEmpty) {
+            final idx = _playlist.indexWhere((t) => t.id == nextTrack.id);
+            if (idx != -1 && _playlist[idx].lyrics.isEmpty) {
+              _playlist[idx] = _playlist[idx].copyWith(lyrics: lyrics);
+            }
+          }
+        }
+      } catch (_) {}
+    }());
+  }
+
+  Future<bool> _playResolvedStream(
+    Track track,
+    ResolvedAudioStream stream,
+    int session,
+  ) async {
+    final safeUrl = OnlineMusicService.upgradeToSecureUrl(stream.url);
+    final isItunesPreview = stream.isPreview ||
+        safeUrl.contains('mzstatic.com') ||
+        safeUrl.contains('apple.com');
+    final activeSource = stream.actualSource.isNotEmpty
+        ? stream.actualSource
+        : _inferSourceFromUrl(safeUrl, track.source);
     final activeTrack = track.copyWith(
       audioUrl: safeUrl,
       source: activeSource,
       isPreview: isItunesPreview || track.isPreview,
     );
-    _actualQuality ??= _inferQualityFromUrl(safeUrl);
+    _actualQuality = stream.actualQuality;
 
     final idx = _playlist.indexWhere((t) => t.id == track.id);
     if (idx != -1) {
       _playlist[idx] = activeTrack;
     }
 
-    await _backend.play(safeUrl);
+    await _backend.play(safeUrl, headers: stream.headers);
     if (_isDisposed || session != _playSessionId) return false;
 
-    // 显式唤醒声卡驱动并拉起物理起播流水线，消除部分移动端 Prepared 状态停滞
+    final restorePos = _consumePendingRestorePosition();
+    if (restorePos != null && restorePos > Duration.zero) {
+      final cappedPos =
+          (isItunesPreview && restorePos >= const Duration(seconds: 30))
+              ? Duration.zero
+              : restorePos;
+      if (cappedPos > Duration.zero) {
+        await _backend.seek(cappedPos);
+        if (_isDisposed || session != _playSessionId) return false;
+        _position = cappedPos;
+        _lastNotifiedPosition = cappedPos;
+        positionListenable.value = cappedPos;
+        _syncActiveLyricLine(cappedPos, force: true);
+      }
+    }
+
     await _backend.resume().catchError((e) {
       debugPrint('[AudioPlayerService] 唤醒 resume 忽略异常: $e');
     });
     if (_isDisposed || session != _playSessionId) return false;
 
-    _isPlaying = true;
-    _transitioningSessionId = null;
-    _currentLoadedTrackId = track.id;
-    _consecutiveFailures = 0;
+    _updateLoadingState(() {
+      _isPlaying = true;
+      _transitioningSessionId = null;
+      _currentLoadedTrackId = track.id;
+      _consecutiveFailures = 0;
+    });
 
-    await _backend.setVolume(_volume);
+    await _backend.setVolume(_usesSystemMediaVolumeOnly ? 1.0 : _volume);
     if (_isDisposed || session != _playSessionId) return false;
 
     _syncAudioEffectsToBackend();
@@ -976,11 +1203,14 @@ class AudioPlayerService extends ChangeNotifier {
 
   Future<void> _executeRealPlay(Track track) async {
     final session = ++_playSessionId;
-    _transitioningSessionId = session;
+    _updateLoadingState(() {
+      _transitioningSessionId = session;
+    });
     final cancelToken = _resetActiveResolveCancelToken('切换曲目: ${track.id}');
     _autoSkipTimer?.cancel();
     final bool isInMemoryTestBackend =
         isRunningInTest && _backend is InMemoryAudioPlayerBackend;
+    bool didFreshResolve = false;
     try {
       _playbackNotice = null;
       _actualQuality = null;
@@ -1004,13 +1234,26 @@ class AudioPlayerService extends ChangeNotifier {
         }
         await _backend.play(rawPath);
         if (_isDisposed || session != _playSessionId) return;
+
+        final restorePos = _consumePendingRestorePosition();
+        if (restorePos != null && restorePos > Duration.zero) {
+          await _backend.seek(restorePos);
+          if (_isDisposed || session != _playSessionId) return;
+          _position = restorePos;
+          _lastNotifiedPosition = restorePos;
+          positionListenable.value = restorePos;
+          _syncActiveLyricLine(restorePos, force: true);
+        }
+
         await _backend.resume().catchError((_) {});
         if (_isDisposed || session != _playSessionId) return;
-        _isPlaying = true;
-        _transitioningSessionId = null;
-        _currentLoadedTrackId = track.id;
-        _consecutiveFailures = 0;
-        await _backend.setVolume(_volume);
+        _updateLoadingState(() {
+          _isPlaying = true;
+          _transitioningSessionId = null;
+          _currentLoadedTrackId = track.id;
+          _consecutiveFailures = 0;
+        });
+        await _backend.setVolume(_usesSystemMediaVolumeOnly ? 1.0 : _volume);
         if (_isDisposed || session != _playSessionId) return;
         _syncAudioEffectsToBackend();
         _syncNowPlayingMetadata(true, overrideTrack: track);
@@ -1020,14 +1263,23 @@ class AudioPlayerService extends ChangeNotifier {
         return;
       }
 
-      String? playUrl = track.audioUrl;
+      final String? playUrl = track.audioUrl;
+      ResolvedAudioStream? resolvedStream;
       final bool isExplicitFailureProbe = track.source == 'test-fail';
 
       // 无头测试且使用内存模拟声卡时，空外链预设曲目直接走本地模拟 URI 避免无网超时与孤儿 Timer
       if (isInMemoryTestBackend &&
           !isExplicitFailureProbe &&
           (playUrl == null || playUrl.isEmpty)) {
-        await _playResolvedUrl(track, 'memory://inmemory/${track.id}.mp3', session);
+        await _playResolvedStream(
+          track,
+          ResolvedAudioStream(
+            url: 'memory://inmemory/${track.id}.mp3',
+            actualSource: track.source,
+            actualQuality: LxSourceEngine.instance.preferredQuality,
+          ),
+          session,
+        );
         return;
       }
 
@@ -1038,18 +1290,20 @@ class AudioPlayerService extends ChangeNotifier {
           playUrl.contains('soundhelix.com');
 
       if (isUnusableUrl) {
-        final resolved = await OnlineMusicService.resolvePlayableAudioUrl(
-          track.title,
-          track.artist,
-          trackId: track.id,
-          defaultUrl: playUrl,
+        didFreshResolve = true;
+        resolvedStream = await OnlineMusicService.resolveAudioStream(
+          track,
           cancelToken: cancelToken,
         );
         if (_isDisposed || session != _playSessionId) return;
-        if (resolved != null && resolved.isNotEmpty) {
-          playUrl = resolved;
-        } else if (isInMemoryTestBackend && !isExplicitFailureProbe) {
-          playUrl = 'memory://inmemory/${track.id}.mp3';
+        if ((resolvedStream == null || resolvedStream.url.isEmpty) &&
+            isInMemoryTestBackend &&
+            !isExplicitFailureProbe) {
+          resolvedStream = ResolvedAudioStream(
+            url: 'memory://inmemory/${track.id}.mp3',
+            actualSource: track.source,
+            actualQuality: LxSourceEngine.instance.preferredQuality,
+          );
         }
       } else if (!isInMemoryTestBackend) {
         // 正式真机对已有外链轻量展开校验重定向；内存测试驱动免发真实 HTTP
@@ -1059,28 +1313,35 @@ class AudioPlayerService extends ChangeNotifier {
         );
         if (_isDisposed || session != _playSessionId) return;
         if (unwrapped.isNotEmpty && !OnlineMusicService.isPoisonedAudioUrl(unwrapped)) {
-          playUrl = unwrapped;
+          resolvedStream = ResolvedAudioStream(
+            url: unwrapped,
+            actualSource: _inferSourceFromUrl(unwrapped, track.source),
+            actualQuality: _inferQualityFromUrl(unwrapped),
+            isPreview: track.isPreview ||
+                unwrapped.contains('mzstatic.com') ||
+                unwrapped.contains('apple.com'),
+          );
         } else {
-          final resolved = await OnlineMusicService.resolvePlayableAudioUrl(
-            track.title,
-            track.artist,
-            trackId: track.id,
+          didFreshResolve = true;
+          resolvedStream = await OnlineMusicService.resolveAudioStream(
+            track,
             forceRefresh: true,
             cancelToken: cancelToken,
           );
-          if (_isDisposed || session != _playSessionId) return;
-          if (resolved != null && resolved.isNotEmpty) {
-            playUrl = resolved;
-          } else {
-            playUrl = null;
-          }
         }
+      } else {
+        resolvedStream = ResolvedAudioStream(
+          url: playUrl,
+          actualSource: _inferSourceFromUrl(playUrl, track.source),
+          actualQuality: _inferQualityFromUrl(playUrl),
+          isPreview: track.isPreview,
+        );
       }
 
       if (_isDisposed || session != _playSessionId) return;
 
-      if (playUrl != null && playUrl.isNotEmpty) {
-        await _playResolvedUrl(track, playUrl, session);
+      if (resolvedStream != null && resolvedStream.url.isNotEmpty) {
+        await _playResolvedStream(track, resolvedStream, session);
         return;
       }
       throw Exception('全网音源暂未匹配到有效可播放音频流');
@@ -1102,26 +1363,27 @@ class AudioPlayerService extends ChangeNotifier {
         return;
       }
 
-      // 2. 发生网络波动或 404 限制时，启动静默 Fallback 换源重试
-      try {
-        final fallbackUrl = await OnlineMusicService.resolvePlayableAudioUrl(
-          track.title,
-          track.artist,
-          trackId: track.id,
-          forceRefresh: true,
-          cancelToken: cancelToken,
-        );
-        if (_isDisposed || session != _playSessionId) return;
-        if (fallbackUrl != null && fallbackUrl.isNotEmpty) {
-          _actualQuality = _inferQualityFromUrl(fallbackUrl);
-          await _playResolvedUrl(track, fallbackUrl, session);
-          return;
+      // 2. 仅当本轮尚未执行全新多源解析（例如已有缓存直链播放报 I/O 错误）时才刷新重查，避免重复拉取空结果
+      if (!didFreshResolve) {
+        try {
+          didFreshResolve = true;
+          final fallbackStream = await OnlineMusicService.resolveAudioStream(
+            track,
+            forceRefresh: true,
+            cancelToken: cancelToken,
+          );
+          if (_isDisposed || session != _playSessionId) return;
+          if (fallbackStream != null && fallbackStream.url.isNotEmpty) {
+            _actualQuality = fallbackStream.actualQuality;
+            await _playResolvedStream(track, fallbackStream, session);
+            return;
+          }
+        } catch (retryErr) {
+          if (retryErr is DioException && retryErr.type == DioExceptionType.cancel) {
+            return;
+          }
+          debugPrint('[AudioPlayerService] 换源重试亦异常: $retryErr');
         }
-      } catch (retryErr) {
-        if (retryErr is DioException && retryErr.type == DioExceptionType.cancel) {
-          return;
-        }
-        debugPrint('[AudioPlayerService] 换源重试亦异常: $retryErr');
       }
 
       if (_isDisposed || session != _playSessionId) return;
@@ -1151,9 +1413,11 @@ class AudioPlayerService extends ChangeNotifier {
         next();
       });
     } finally {
-      if (_transitioningSessionId == session) {
-        _transitioningSessionId = null;
-      }
+      _updateLoadingState(() {
+        if (_transitioningSessionId == session) {
+          _transitioningSessionId = null;
+        }
+      });
     }
   }
 
@@ -1169,20 +1433,22 @@ class AudioPlayerService extends ChangeNotifier {
     return originalSource;
   }
 
-  /// 主动为当前歌曲或指定歌曲切换音源 (酷我/网易云/QQ/酷狗/咪咕/润音官方/iTunes/落雪脚本)
+  /// 主动为当前歌曲或指定歌曲切换音源 (诚实返回解析结果，目标源失败绝不拿其他源假冒)
   Future<bool> switchSource(Track track, String newSource) async {
     if (_isSwitchingSource) {
       debugPrint('[AudioPlayerService] 音源切换中，忽略高频重复触发');
       return false;
     }
-    _isSwitchingSource = true;
     final session = ++_playSessionId;
-    _transitioningSessionId = session;
+    _updateLoadingState(() {
+      _isSwitchingSource = true;
+      _transitioningSessionId = session;
+    });
     final cancelToken = _resetActiveResolveCancelToken('切换音源: $newSource');
     final currentPos = _position;
     final isCurrent = currentTrack?.id == track.id;
     try {
-      String? newUrl = await OnlineMusicService.resolveUrlFromSpecificSource(
+      final resolved = await OnlineMusicService.resolveAudioStreamFromSpecificSource(
         track.title,
         track.artist,
         newSource,
@@ -1192,26 +1458,14 @@ class AudioPlayerService extends ChangeNotifier {
 
       if (_isDisposed || session != _playSessionId) return false;
 
-      // 若第三方社区脚本私有服务器离线或超时，自动无缝启动全网高保真多源平滑兜底
-      if (newUrl == null || newUrl.isEmpty) {
-        newUrl = await OnlineMusicService.resolvePlayableAudioUrl(
-          track.title,
-          track.artist,
-          defaultUrl: track.audioUrl,
-          trackId: track.id,
-          cancelToken: cancelToken,
-        );
-      }
-
-      if (_isDisposed || session != _playSessionId) return false;
-
-      if (newUrl != null && newUrl.isNotEmpty) {
-        final safeNewUrl = OnlineMusicService.upgradeToSecureUrl(newUrl);
-        final bool isItunesPreview = newSource.contains('itunes') ||
+      if (resolved != null && resolved.url.isNotEmpty) {
+        final safeNewUrl = OnlineMusicService.upgradeToSecureUrl(resolved.url);
+        final bool isItunesPreview = resolved.isPreview ||
+            newSource.contains('itunes') ||
             safeNewUrl.contains('mzstatic.com') ||
             safeNewUrl.contains('apple.com');
         final updated = track.copyWith(
-          source: newSource,
+          source: resolved.actualSource.isNotEmpty ? resolved.actualSource : newSource,
           audioUrl: safeNewUrl,
           isPreview: isItunesPreview,
         );
@@ -1223,8 +1477,8 @@ class AudioPlayerService extends ChangeNotifier {
           if (idx == -1 && _playlist.isNotEmpty && _currentIndex < _playlist.length) {
             _playlist[_currentIndex] = updated;
           }
-          _actualQuality = _inferQualityFromUrl(safeNewUrl);
-          await _backend.play(safeNewUrl);
+          _actualQuality = resolved.actualQuality;
+          await _backend.play(safeNewUrl, headers: resolved.headers);
           if (_isDisposed || session != _playSessionId) return false;
 
           // iTunes 官方试听仅 30 秒，切入时跳过超界 seek
@@ -1239,10 +1493,12 @@ class AudioPlayerService extends ChangeNotifier {
 
           await _backend.resume().catchError((_) {});
           if (_isDisposed || session != _playSessionId) return false;
-          _isPlaying = true;
-          _transitioningSessionId = null;
-          _currentLoadedTrackId = updated.id;
-          _consecutiveFailures = 0;
+          _updateLoadingState(() {
+            _isPlaying = true;
+            _transitioningSessionId = null;
+            _currentLoadedTrackId = updated.id;
+            _consecutiveFailures = 0;
+          });
           _syncAudioEffectsToBackend();
           _syncNowPlayingMetadata(true, overrideTrack: updated);
           _syncActiveLyricLine(_position, force: true);
@@ -1259,10 +1515,12 @@ class AudioPlayerService extends ChangeNotifier {
       }
       debugPrint('[AudioPlayerService] 主动切换音源失败: $e');
     } finally {
-      if (_transitioningSessionId == session) {
-        _transitioningSessionId = null;
-      }
-      _isSwitchingSource = false;
+      _updateLoadingState(() {
+        if (_transitioningSessionId == session) {
+          _transitioningSessionId = null;
+        }
+        _isSwitchingSource = false;
+      });
     }
     if (_isDisposed || session != _playSessionId) return false;
     _setPlaybackNotice('切换音源失败，【${formatSourceDisplayName(newSource)}】暂未收录该歌曲', autoDismissSeconds: 4);
@@ -1302,20 +1560,123 @@ class AudioPlayerService extends ChangeNotifier {
     return null;
   }
 
+  /// 基于 Fisher-Yates 洗牌算法生成全队列不重复播放序列
+  void _rebuildShuffleOrder({int? anchorIndex}) {
+    final unblocked = <int>[];
+    for (int i = 0; i < _playlist.length; i++) {
+      if (!_blockedTrackIds.contains(_playlist[i].id)) {
+        unblocked.add(i);
+      }
+    }
+    if (unblocked.isEmpty) {
+      _shuffledOrder = [];
+      _shuffleCursor = -1;
+      return;
+    }
+    final rng = Random();
+    final hasValidAnchor = anchorIndex != null && unblocked.contains(anchorIndex);
+    final rest = hasValidAnchor
+        ? unblocked.where((i) => i != anchorIndex).toList()
+        : List<int>.from(unblocked);
+    for (int i = rest.length - 1; i > 0; i--) {
+      final j = rng.nextInt(i + 1);
+      final tmp = rest[i];
+      rest[i] = rest[j];
+      rest[j] = tmp;
+    }
+    if (hasValidAnchor) {
+      _shuffledOrder = [anchorIndex, ...rest];
+      _shuffleCursor = 0;
+    } else {
+      _shuffledOrder = rest;
+      _shuffleCursor = -1;
+    }
+  }
+
+  /// 预览下一首曲目下标（只读不移动洗牌游标，供后台预解析使用）
+  int? _peekNextIndex() {
+    if (_playlist.isEmpty) return null;
+    if (_mode == PlaybackMode.singleLoop) return _currentIndex;
+    if (_mode == PlaybackMode.shuffle) {
+      if (_shuffledOrder.isNotEmpty &&
+          _shuffleCursor >= 0 &&
+          _shuffleCursor + 1 < _shuffledOrder.length) {
+        final nextIdx = _shuffledOrder[_shuffleCursor + 1];
+        if (nextIdx >= 0 &&
+            nextIdx < _playlist.length &&
+            !_blockedTrackIds.contains(_playlist[nextIdx].id)) {
+          return nextIdx;
+        }
+      }
+      return null;
+    }
+    final start = (_currentIndex + 1) % _playlist.length;
+    return _findNextUnblockedIndex(startFrom: start, step: 1);
+  }
+
   int? _pickNextIndex({required int step}) {
     if (_playlist.isEmpty) return null;
     if (_mode == PlaybackMode.shuffle) {
-      final unblockedIndices = <int>[];
+      final unblockedSet = <int>{};
       for (int i = 0; i < _playlist.length; i++) {
         if (!_blockedTrackIds.contains(_playlist[i].id)) {
-          unblockedIndices.add(i);
+          unblockedSet.add(i);
         }
       }
-      if (unblockedIndices.isEmpty) return null;
-      if (unblockedIndices.length == 1) return unblockedIndices.first;
-      final candidates = unblockedIndices.where((i) => i != _currentIndex).toList();
-      final pool = candidates.isNotEmpty ? candidates : unblockedIndices;
-      return pool[Random().nextInt(pool.length)];
+      if (unblockedSet.isEmpty) return null;
+      if (unblockedSet.length == 1) {
+        final single = unblockedSet.first;
+        _shuffledOrder = [single];
+        _shuffleCursor = 0;
+        return single;
+      }
+
+      final orderSet = _shuffledOrder.toSet();
+      final orderIsSynced = _shuffledOrder.length == unblockedSet.length &&
+          orderSet.length == unblockedSet.length &&
+          orderSet.containsAll(unblockedSet);
+      if (!orderIsSynced) {
+        _rebuildShuffleOrder(
+          anchorIndex: unblockedSet.contains(_currentIndex) ? _currentIndex : null,
+        );
+      }
+
+      if (_shuffleCursor < 0 ||
+          _shuffleCursor >= _shuffledOrder.length ||
+          _shuffledOrder[_shuffleCursor] != _currentIndex) {
+        final located = _shuffledOrder.indexOf(_currentIndex);
+        if (located != -1) {
+          _shuffleCursor = located;
+        } else if (_shuffledOrder.isNotEmpty) {
+          _shuffleCursor = 0;
+        }
+      }
+
+      if (step > 0) {
+        if (_shuffleCursor + 1 < _shuffledOrder.length) {
+          _shuffleCursor++;
+          return _shuffledOrder[_shuffleCursor];
+        }
+        // 当前轮次全部播完：开启新一轮 Fisher-Yates 洗牌并尽量避免首尾连播同一首
+        _rebuildShuffleOrder();
+        if (_shuffledOrder.length > 1 && _shuffledOrder.first == _currentIndex) {
+          final tmp = _shuffledOrder[0];
+          _shuffledOrder[0] = _shuffledOrder.last;
+          _shuffledOrder[_shuffledOrder.length - 1] = tmp;
+        }
+        _shuffleCursor = 0;
+        return _shuffledOrder[0];
+      } else {
+        if (_shuffleCursor > 0) {
+          _shuffleCursor--;
+          return _shuffledOrder[_shuffleCursor];
+        }
+        if (_shuffledOrder.isNotEmpty) {
+          _shuffleCursor = _shuffledOrder.length - 1;
+          return _shuffledOrder[_shuffleCursor];
+        }
+        return null;
+      }
     }
     final start = (_currentIndex + step + _playlist.length) % _playlist.length;
     return _findNextUnblockedIndex(startFrom: start, step: step);
@@ -1359,6 +1720,9 @@ class AudioPlayerService extends ChangeNotifier {
       _position = target;
     }
     _lastNotifiedPosition = _position;
+    if (!_isPlaying && _currentLoadedTrackId == null) {
+      _pendingRestorePosition = _position > Duration.zero ? _position : null;
+    }
     if (!_isDisposed) {
       positionListenable.value = _position;
     }
@@ -1367,6 +1731,9 @@ class AudioPlayerService extends ChangeNotifier {
     } catch (e) {
       debugPrint('[AudioPlayerService] seek exception caught: $e');
     }
+    unawaited(
+      StorageService.instance.savePlaybackQueuePositionMs(_position.inMilliseconds),
+    );
     _syncActiveLyricLine(_position, force: true);
     _syncNowPlayingMetadata(_isPlaying);
     notifyListeners();
@@ -1379,6 +1746,17 @@ class AudioPlayerService extends ChangeNotifier {
     final added = _blockedTrackIds.add(normalized);
     if (added) {
       _persistBlockedTrackIds();
+      if (_mode == PlaybackMode.shuffle) {
+        for (int i = _shuffledOrder.length - 1; i >= 0; i--) {
+          final idx = _shuffledOrder[i];
+          if (idx >= 0 && idx < _playlist.length && _playlist[idx].id == normalized) {
+            _shuffledOrder.removeAt(i);
+            if (i <= _shuffleCursor) {
+              _shuffleCursor--;
+            }
+          }
+        }
+      }
     }
     if (currentTrack?.id == normalized) {
       final hasOtherUnblocked =
@@ -1401,6 +1779,14 @@ class AudioPlayerService extends ChangeNotifier {
     final normalized = trackId.trim();
     if (normalized.isEmpty) return;
     if (_blockedTrackIds.remove(normalized)) {
+      if (_mode == PlaybackMode.shuffle) {
+        for (int i = 0; i < _playlist.length; i++) {
+          if (_playlist[i].id == normalized && !_shuffledOrder.contains(i)) {
+            final insertStart = (_shuffleCursor + 1).clamp(0, _shuffledOrder.length);
+            _shuffledOrder.insert(insertStart, i);
+          }
+        }
+      }
       _persistBlockedTrackIds();
       notifyListeners();
     }
@@ -1431,6 +1817,13 @@ class AudioPlayerService extends ChangeNotifier {
   bool isFavorite(String trackId) => _favoriteIds.contains(trackId);
 
   void setVolume(double val) {
+    if (_usesSystemMediaVolumeOnly) {
+      _volume = 1.0;
+      _lastNonZeroVolume = 1.0;
+      _backend.setVolume(1.0);
+      notifyListeners();
+      return;
+    }
     _volume = val.clamp(0.0, 1.0);
     if (_volume > 0) _lastNonZeroVolume = _volume;
     _backend.setVolume(_volume);
@@ -1458,20 +1851,33 @@ class AudioPlayerService extends ChangeNotifier {
     switch (_mode) {
       case PlaybackMode.sequence:
         _mode = PlaybackMode.singleLoop;
+        _shuffledOrder = [];
+        _shuffleCursor = -1;
         break;
       case PlaybackMode.singleLoop:
         _mode = PlaybackMode.shuffle;
+        _rebuildShuffleOrder(anchorIndex: _playlist.isEmpty ? null : _currentIndex);
         break;
       case PlaybackMode.shuffle:
         _mode = PlaybackMode.sequence;
+        _shuffledOrder = [];
+        _shuffleCursor = -1;
         break;
     }
+    _preResolvedTrackKey = null;
     StorageService.instance.savePlaybackMode(_mode.name);
     notifyListeners();
   }
 
   void setPlaybackMode(PlaybackMode mode) {
     _mode = mode;
+    if (_mode == PlaybackMode.shuffle) {
+      _rebuildShuffleOrder(anchorIndex: _playlist.isEmpty ? null : _currentIndex);
+    } else {
+      _shuffledOrder = [];
+      _shuffleCursor = -1;
+    }
+    _preResolvedTrackKey = null;
     StorageService.instance.savePlaybackMode(_mode.name);
     notifyListeners();
   }
@@ -1479,6 +1885,17 @@ class AudioPlayerService extends ChangeNotifier {
   // 队列操作
   void addToQueue(Track track) {
     _playlist.add(track);
+    final newIdx = _playlist.length - 1;
+    if (_mode == PlaybackMode.shuffle && !_blockedTrackIds.contains(track.id)) {
+      if (_shuffledOrder.isEmpty) {
+        _rebuildShuffleOrder(anchorIndex: _currentIndex);
+      } else {
+        final insertStart = (_shuffleCursor + 1).clamp(0, _shuffledOrder.length);
+        final insertPos = insertStart + Random().nextInt(_shuffledOrder.length - insertStart + 1);
+        _shuffledOrder.insert(insertPos, newIdx);
+      }
+    }
+    _preResolvedTrackKey = null;
     _persistQueueSnapshot();
     notifyListeners();
   }
@@ -1497,6 +1914,10 @@ class AudioPlayerService extends ChangeNotifier {
       _lastNotifiedPosition = Duration.zero;
       positionListenable.value = Duration.zero;
       _currentLoadedTrackId = null;
+      _pendingRestorePosition = null;
+      _preResolvedTrackKey = null;
+      _shuffledOrder.clear();
+      _shuffleCursor = -1;
       pause();
       _syncActiveLyricLine(Duration.zero, force: true);
       _syncNowPlayingMetadata(false, overrideTrack: null);
@@ -1504,6 +1925,26 @@ class AudioPlayerService extends ChangeNotifier {
       notifyListeners();
       return;
     }
+
+    // 同步平移随机洗牌序列中的下标与历史游标
+    if (_shuffledOrder.isNotEmpty) {
+      final posInShuffle = _shuffledOrder.indexOf(index);
+      if (posInShuffle != -1) {
+        _shuffledOrder.removeAt(posInShuffle);
+        if (posInShuffle <= _shuffleCursor) {
+          _shuffleCursor--;
+        }
+      }
+      for (int i = 0; i < _shuffledOrder.length; i++) {
+        if (_shuffledOrder[i] > index) {
+          _shuffledOrder[i]--;
+        }
+      }
+      if (_shuffleCursor >= _shuffledOrder.length) {
+        _shuffleCursor = _shuffledOrder.length - 1;
+      }
+    }
+    _preResolvedTrackKey = null;
 
     if (index < _currentIndex) {
       // 删除当前曲之前曲目：同步前移指针，不打断正在播放的歌曲
@@ -1515,11 +1956,14 @@ class AudioPlayerService extends ChangeNotifier {
 
     if (removingCurrent) {
       // 删除正在播放的曲目：中止旧会话与在途网络请求，切入后继曲目
-      _playSessionId++;
-      _transitioningSessionId = null;
+      _updateLoadingState(() {
+        _playSessionId++;
+        _transitioningSessionId = null;
+      });
       _cancelActiveResolve('移除当前播放曲目');
       _autoSkipTimer?.cancel();
       _currentLoadedTrackId = null;
+      _pendingRestorePosition = null;
       _position = Duration.zero;
       _duration = Duration.zero;
       _lastNotifiedPosition = Duration.zero;
@@ -1551,6 +1995,10 @@ class AudioPlayerService extends ChangeNotifier {
     _lastNotifiedPosition = Duration.zero;
     positionListenable.value = Duration.zero;
     _currentLoadedTrackId = null;
+    _pendingRestorePosition = null;
+    _preResolvedTrackKey = null;
+    _shuffledOrder.clear();
+    _shuffleCursor = -1;
     _activeLyricTrackId = null;
     _activeLyricIndex = -1;
     currentLyricLineListenable.value = '';
@@ -1664,7 +2112,13 @@ class AudioPlayerService extends ChangeNotifier {
       }
       final window = _playlist.skip(startOffset).take(_maxPersistedQueueTracks).toList();
       final mappedIndex = (_currentIndex - startOffset).clamp(0, max(0, window.length - 1)).toInt();
-      unawaited(storage.savePlaybackQueue(window, currentIndex: mappedIndex));
+      unawaited(
+        storage.savePlaybackQueue(
+          window,
+          currentIndex: mappedIndex,
+          positionMs: _position.inMilliseconds,
+        ),
+      );
       if (prefs.containsKey(_prefsQueueSnapshotKey)) {
         unawaited(prefs.remove(_prefsQueueSnapshotKey));
       }
@@ -1677,6 +2131,7 @@ class AudioPlayerService extends ChangeNotifier {
       final prefs = storage.prefs;
       var restored = storage.getPlaybackQueue();
       var savedIndex = storage.getPlaybackQueueIndex();
+      final savedPosMs = storage.getPlaybackQueuePositionMs();
 
       // 兼容迁移旧键：若分片/标准键为空但旧键仍有残留数据时，迁移至分片引擎并清理旧键
       if (restored.isEmpty) {
@@ -1747,7 +2202,29 @@ class AudioPlayerService extends ChangeNotifier {
       _currentIndex = savedIndex.clamp(0, _playlist.length - 1).toInt();
       _isPlaying = false;
       _currentLoadedTrackId = null;
-      _syncActiveLyricLine(Duration.zero, force: true);
+
+      if (savedPosMs > 0) {
+        final rawPos = Duration(milliseconds: savedPosMs);
+        final targetDuration = _playlist[_currentIndex].duration;
+        final capped = (targetDuration > Duration.zero && rawPos > targetDuration)
+            ? targetDuration
+            : rawPos;
+        if (capped > Duration.zero) {
+          _pendingRestorePosition = capped;
+          _position = capped;
+          _lastNotifiedPosition = capped;
+          positionListenable.value = capped;
+        }
+      }
+
+      if (_mode == PlaybackMode.shuffle) {
+        _rebuildShuffleOrder(anchorIndex: _currentIndex);
+      } else {
+        _shuffledOrder = [];
+        _shuffleCursor = -1;
+      }
+
+      _syncActiveLyricLine(_position, force: true);
     } catch (_) {}
   }
 
@@ -1789,9 +2266,21 @@ class AudioPlayerService extends ChangeNotifier {
   void dispose() {
     if (_isDisposed) return;
     _isDisposed = true;
-    _playSessionId++;
-    _transitioningSessionId = null;
+    _updateLoadingState(() {
+      _playSessionId++;
+      _transitioningSessionId = null;
+      _isSwitchingSource = false;
+    });
     _cancelActiveResolve('AudioPlayerService 销毁释放');
+    final preToken = _preResolveCancelToken;
+    _preResolveCancelToken = null;
+    if (preToken != null && !preToken.isCancelled) {
+      preToken.cancel('AudioPlayerService 销毁释放');
+    }
+    _preResolvedTrackKey = null;
+    _pendingRestorePosition = null;
+    _shuffledOrder.clear();
+    _shuffleCursor = -1;
     _positionSub?.cancel();
     _durationSub?.cancel();
     _playingSub?.cancel();

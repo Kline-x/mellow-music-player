@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'package:dio/dio.dart';
@@ -5,25 +6,99 @@ import 'package:http/http.dart' as http;
 import '../audio/track_model.dart';
 import 'itunes_music_service.dart';
 import 'netease_music_service.dart';
-import 'lx_official_driver.dart';
 import 'lx_script_sandbox.dart';
 import 'lx_source_model.dart';
 
 export 'netease_music_service.dart' show NeteaseMusicService, NeteaseQuality, NeteaseStreamResult;
 export 'itunes_music_service.dart' show ItunesMusicService;
 
-/// 带 15 分钟 TTL 与 200 容量上限的 LRU 音频直链缓存
-class _TimedUrlCache {
+/// 强类型解析音频流实体（含实际音源、实际音质、试听标记与透传防盗链请求头）
+class ResolvedAudioStream {
+  final String url;
+  final String actualSource;
+  final AudioQuality actualQuality;
+  final bool isPreview;
+  final Duration? trialDuration;
+  final Map<String, String>? headers;
+
+  const ResolvedAudioStream({
+    required this.url,
+    required this.actualSource,
+    required this.actualQuality,
+    this.isPreview = false,
+    this.trialDuration,
+    this.headers,
+  });
+
+  ResolvedAudioStream copyWith({
+    String? url,
+    String? actualSource,
+    AudioQuality? actualQuality,
+    bool? isPreview,
+    Duration? trialDuration,
+    Map<String, String>? headers,
+  }) {
+    return ResolvedAudioStream(
+      url: url ?? this.url,
+      actualSource: actualSource ?? this.actualSource,
+      actualQuality: actualQuality ?? this.actualQuality,
+      isPreview: isPreview ?? this.isPreview,
+      trialDuration: trialDuration ?? this.trialDuration,
+      headers: headers ?? this.headers,
+    );
+  }
+}
+
+/// 轻量数据源健康度熔断器：连续 3 次超时/失败进入 5 分钟冷却跳过死源
+class _SourceCircuitBreaker {
+  static const int failureThreshold = 3;
+  static const Duration cooldownDuration = Duration(minutes: 5);
+
+  final Map<String, ({int failures, DateTime? openUntil})> _states = {};
+
+  bool isOpen(String sourceKey) {
+    final st = _states[sourceKey];
+    if (st == null || st.openUntil == null) return false;
+    if (DateTime.now().isAfter(st.openUntil!)) {
+      _states.remove(sourceKey);
+      return false;
+    }
+    return true;
+  }
+
+  void recordSuccess(String sourceKey) {
+    _states.remove(sourceKey);
+  }
+
+  void recordFailure(String sourceKey) {
+    final prev = _states[sourceKey];
+    final nextCount = (prev?.failures ?? 0) + 1;
+    if (nextCount >= failureThreshold) {
+      _states[sourceKey] = (
+        failures: nextCount,
+        openUntil: DateTime.now().add(cooldownDuration),
+      );
+    } else {
+      _states[sourceKey] = (failures: nextCount, openUntil: null);
+    }
+  }
+
+  void reset() => _states.clear();
+}
+
+/// 带 15 分钟 TTL 与 200 容量上限的 LRU 强类型音频流缓存
+class _TimedStreamCache {
   final int maxEntries;
   final Duration ttl;
-  final LinkedHashMap<String, ({String url, DateTime expiresAt})> _entries = LinkedHashMap();
+  final LinkedHashMap<String, ({ResolvedAudioStream stream, DateTime expiresAt})>
+      _entries = LinkedHashMap();
 
-  _TimedUrlCache({
+  _TimedStreamCache({
     this.maxEntries = 200,
     this.ttl = const Duration(minutes: 15),
   });
 
-  String? get(String key) {
+  ResolvedAudioStream? get(String key) {
     final entry = _entries[key];
     if (entry == null) return null;
     if (DateTime.now().isAfter(entry.expiresAt)) {
@@ -32,16 +107,18 @@ class _TimedUrlCache {
     }
     _entries.remove(key);
     _entries[key] = entry;
-    return entry.url;
+    return entry.stream;
   }
 
-  void put(String key, String url) {
-    if (url.isEmpty || OnlineMusicService.isPoisonedAudioUrl(url)) return;
+  void put(String key, ResolvedAudioStream stream) {
+    if (stream.url.isEmpty || OnlineMusicService.isPoisonedAudioUrl(stream.url)) {
+      return;
+    }
     _entries.remove(key);
     if (_entries.length >= maxEntries) {
       _entries.remove(_entries.keys.first);
     }
-    _entries[key] = (url: url, expiresAt: DateTime.now().add(ttl));
+    _entries[key] = (stream: stream, expiresAt: DateTime.now().add(ttl));
   }
 
   void clear() => _entries.clear();
@@ -110,13 +187,25 @@ class OnlineMusicService {
     ),
   );
 
-  static final _TimedUrlCache _urlCache = _TimedUrlCache(
+  static final _TimedStreamCache _streamCache = _TimedStreamCache(
     maxEntries: 200,
     ttl: const Duration(minutes: 15),
   );
 
-  /// 清空直链缓存（测试隔离或用户切源时调用）
-  static void clearUrlCache() => _urlCache.clear();
+  static final _SourceCircuitBreaker _circuitBreaker = _SourceCircuitBreaker();
+
+  /// 清空直链缓存并重置数据源熔断状态（测试隔离或用户切源时调用）
+  static void clearUrlCache() {
+    _streamCache.clear();
+    _circuitBreaker.reset();
+  }
+
+  /// 查询指定音源当前是否处于熔断冷却期
+  static bool isSourceCircuitOpen(String sourceKey) =>
+      _circuitBreaker.isOpen(sourceKey);
+
+  /// 重置全部数据源健康度熔断器
+  static void resetCircuitBreakers() => _circuitBreaker.reset();
 
   /// 判断链接是否属于失效/污染/占位黑名单直链
   static bool isPoisonedAudioUrl(String url) {
@@ -168,13 +257,28 @@ class OnlineMusicService {
   /// 是否启用酷我搜索源（默认 true，单测可置为 false 隔离外部网络）
   static bool enableKuwoSearch = true;
 
-  /// 按归一化后的 title + artist 去重，保留先出现的真实来源。
+  static int _trackAvailabilityScore(Track track) {
+    if (track.source == 'netease-unlicensed') return 0;
+    if (track.isPreview || track.source == 'itunes-preview') return 1;
+    return 2;
+  }
+
+  /// 按归一化后的 title + artist 去重，优先保留具备真实可用音频能力的结果（避免无版权灰歌顶掉可播源）
   static List<Track> dedupeByTitleArtist(List<Track> tracks) {
-    final seen = <String>{};
+    final keyToIndex = <String, int>{};
     final result = <Track>[];
     for (final track in tracks) {
       final key = '${_normalizeForMatch(track.title)}|${_normalizeForMatch(track.artist)}';
-      if (seen.add(key)) result.add(track);
+      final existingIndex = keyToIndex[key];
+      if (existingIndex == null) {
+        keyToIndex[key] = result.length;
+        result.add(track);
+      } else {
+        final existing = result[existingIndex];
+        if (_trackAvailabilityScore(track) > _trackAvailabilityScore(existing)) {
+          result[existingIndex] = track;
+        }
+      }
     }
     return result;
   }
@@ -372,28 +476,162 @@ class OnlineMusicService {
     return true;
   }
 
-  /// 真实高保真音源智能解析与 Fallback 调度 (严格过滤失效提示音，精准匹配原声)
-  static Future<String?> resolvePlayableAudioUrl(
-    String title,
-    String artist, {
-    String? trackId,
-    String? defaultUrl,
+  /// 依据真实直链推断声学音源标识
+  static String inferSourceFromUrl(String url, String originalSource) {
+    final lower = url.toLowerCase();
+    if (lower.contains('kuwo.cn')) return 'kuwo-sq';
+    if (lower.contains('126.net') || lower.contains('163.com')) return 'netease-online';
+    if (lower.contains('qq.com') || lower.contains('tencent.com')) return 'qq-online';
+    if (lower.contains('kugou.com')) return 'kugou-online';
+    if (lower.contains('migu.cn')) return 'migu-online';
+    if (lower.contains('apple.com') || lower.contains('mzstatic.com')) {
+      return 'itunes-preview';
+    }
+    if (lower.contains('mellow') ||
+        originalSource.contains('preset') ||
+        originalSource.contains('mellow')) {
+      return 'mellow-preset';
+    }
+    return originalSource;
+  }
+
+  /// 依据直链格式诚实推断实际音质（明确为 `.mp3` / `format=mp3` 时最高标注 320K，严禁虚标 FLAC）
+  static AudioQuality inferQualityFromUrl(
+    String url, {
+    AudioQuality? fallback,
+  }) {
+    final lower = url.toLowerCase();
+    final isExplicitMp3 = lower.contains('.mp3') || lower.contains('format=mp3');
+    if (!isExplicitMp3) {
+      if (lower.contains('flac24bit') ||
+          lower.contains('24bit') ||
+          lower.contains('hires')) {
+        return AudioQuality.flac24bit;
+      }
+      if (lower.contains('.flac') ||
+          lower.contains('format=flac') ||
+          lower.contains('.ape') ||
+          lower.contains('lossless')) {
+        return AudioQuality.flac;
+      }
+    }
+    if (lower.contains('128k') || lower.contains('br=128000')) {
+      return AudioQuality.k128k;
+    }
+    if (isExplicitMp3 || lower.contains('320k') || lower.contains('hq')) {
+      return AudioQuality.k320k;
+    }
+    return fallback ?? LxSourceEngine.instance.preferredQuality;
+  }
+
+  static AudioQuality _qualityFromNeteaseResult(
+    NeteaseStreamResult res,
+    String resolvedUrl,
+  ) {
+    final inferred = inferQualityFromUrl(
+      resolvedUrl,
+      fallback: AudioQuality.k320k,
+    );
+    if (res.quality == NeteaseQuality.br128k ||
+        (res.bitrate > 0 && res.bitrate < 160000)) {
+      return AudioQuality.k128k;
+    }
+    if (res.quality == NeteaseQuality.br192k ||
+        res.quality == NeteaseQuality.br320k) {
+      return AudioQuality.k320k;
+    }
+    return inferred.bitrate > AudioQuality.k320k.bitrate
+        ? AudioQuality.k320k
+        : inferred;
+  }
+
+  static Map<String, String>? _defaultHeadersForSource(String source) {
+    final s = source.toLowerCase();
+    if (s.contains('netease') || s == 'wy') {
+      return const {'Referer': 'https://music.163.com/'};
+    }
+    if (s.contains('kuwo') || s == 'kw') {
+      return const {'User-Agent': _desktopUa};
+    }
+    if (s.contains('qq') || s == 'tx') {
+      return const {'Referer': 'https://y.qq.com/'};
+    }
+    return null;
+  }
+
+  static bool _isNetworkOrTimeoutFailure(Object error) {
+    if (error is DioException) {
+      if (error.type == DioExceptionType.cancel) return false;
+      final status = error.response?.statusCode ?? 0;
+      return status == 0 || status >= 500;
+    }
+    return true;
+  }
+
+  static Future<ResolvedAudioStream?> _raceFirstCompleteStream(
+    List<Future<ResolvedAudioStream?> Function()> racers,
+    CancelToken raceCancel,
+  ) async {
+    if (racers.isEmpty) return null;
+    final completer = Completer<ResolvedAudioStream?>();
+    ResolvedAudioStream? bestTrial;
+    var remaining = racers.length;
+
+    for (final racer in racers) {
+      unawaited(() async {
+        try {
+          final result = await racer();
+          if (completer.isCompleted) return;
+          if (result != null && result.url.isNotEmpty) {
+            if (!result.isPreview) {
+              if (!raceCancel.isCancelled) {
+                raceCancel.cancel('竞速命中完整音源');
+              }
+              completer.complete(result);
+              return;
+            } else {
+              bestTrial ??= result;
+            }
+          }
+        } catch (_) {}
+        remaining--;
+        if (remaining <= 0 && !completer.isCompleted) {
+          completer.complete(bestTrial);
+        }
+      }());
+    }
+
+    return completer.future;
+  }
+
+  /// 强类型高保真音源并发竞速解析（VIP 防截胡 + 熔断保护 + 请求头透传 + iTunes 保底）
+  static Future<ResolvedAudioStream?> resolveAudioStream(
+    Track track, {
     bool forceRefresh = false,
     CancelToken? cancelToken,
+    AudioQuality? preferredQuality,
   }) async {
     if (cancelToken?.isCancelled ?? false) return null;
 
-    final cleanTitle = title.trim();
-    final cleanArtist = artist.trim();
-    final idPart = (trackId ?? '').trim();
-    final cacheKey = idPart.isNotEmpty ? '$idPart::$cleanTitle::$cleanArtist' : '$cleanTitle::$cleanArtist';
+    final cleanTitle = track.title.trim();
+    final cleanArtist = track.artist.trim();
+    final idPart = track.id.trim();
+    final defaultUrl = track.audioUrl?.trim();
+    final reqQuality = preferredQuality ?? LxSourceEngine.instance.preferredQuality;
+    final cacheKey = idPart.isNotEmpty
+        ? '$idPart::$cleanTitle::$cleanArtist'
+        : '$cleanTitle::$cleanArtist';
 
     if (!forceRefresh) {
-      final cached = _urlCache.get(cacheKey);
-      if (cached != null && cached.isNotEmpty && !isPoisonedAudioUrl(cached)) {
+      final cached = _streamCache.get(cacheKey);
+      if (cached != null &&
+          cached.url.isNotEmpty &&
+          !isPoisonedAudioUrl(cached.url)) {
         return cached;
       }
     }
+
+    ResolvedAudioStream? fallbackTrial;
 
     // 若原有链接为有效外部独立链接且不是已知 404/失效代理，验证并展开重定向
     if (!forceRefresh &&
@@ -401,80 +639,146 @@ class OnlineMusicService {
         defaultUrl.isNotEmpty &&
         !isPoisonedAudioUrl(defaultUrl) &&
         !defaultUrl.contains('music.163.com/song/media/outer/url')) {
-      final unwrapped = await unwrapRedirects(defaultUrl, cancelToken: cancelToken);
+      final unwrapped =
+          await unwrapRedirects(defaultUrl, cancelToken: cancelToken);
       if (cancelToken?.isCancelled ?? false) return null;
       if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) {
-        _urlCache.put(cacheKey, unwrapped);
-        return unwrapped;
+        final actualSrc = inferSourceFromUrl(unwrapped, track.source);
+        final isPrev = track.isPreview ||
+            actualSrc == 'itunes-preview' ||
+            unwrapped.contains('mzstatic.com') ||
+            unwrapped.contains('apple.com');
+        final stream = ResolvedAudioStream(
+          url: unwrapped,
+          actualSource: actualSrc,
+          actualQuality: inferQualityFromUrl(unwrapped, fallback: reqQuality),
+          isPreview: isPrev,
+          trialDuration: isPrev ? const Duration(seconds: 30) : null,
+          headers: _defaultHeadersForSource(actualSrc),
+        );
+        if (!isPrev) {
+          _streamCache.put(cacheKey, stream);
+          return stream;
+        }
+        fallbackTrial = stream;
       }
     }
 
-    // 0. 若为网易云真实曲目 ID（严格白名单校验，绝不将 kw_/itunes_/artist- 当作网易云 ID），优先直连取流
-    final neId = NeteaseMusicService.pureSongId(trackId ?? defaultUrl ?? '');
-    if (neId != null) {
+    // 0. 网易云精准 ID 取流：遇到 isTrial == true 严禁截胡，暂存为 fallbackTrial 继续并发找完整源
+    final neId = NeteaseMusicService.pureSongId(track.id) ??
+        NeteaseMusicService.pureSongId(defaultUrl ?? '');
+    if (neId != null && !_circuitBreaker.isOpen('netease')) {
       try {
-        final res = await neteaseService.resolveStreamUrl(neId, quality: NeteaseQuality.br320k);
+        final res = await neteaseService
+            .resolveStreamUrl(
+              neId,
+              quality: NeteaseMusicService.neteaseQualityFor(reqQuality),
+            )
+            .timeout(const Duration(seconds: 3));
+        _circuitBreaker.recordSuccess('netease');
         if (cancelToken?.isCancelled ?? false) return null;
-        if (res.isPlayable && res.url != null && res.url!.isNotEmpty && !isPoisonedAudioUrl(res.url!)) {
+        if (res.isPlayable &&
+            res.url != null &&
+            res.url!.isNotEmpty &&
+            !isPoisonedAudioUrl(res.url!)) {
           final directUrl = upgradeToSecureUrl(res.url!);
-          _urlCache.put(cacheKey, directUrl);
-          return directUrl;
+          final stream = ResolvedAudioStream(
+            url: directUrl,
+            actualSource: 'netease-online',
+            actualQuality: _qualityFromNeteaseResult(res, directUrl),
+            isPreview: res.isTrial,
+            trialDuration: res.trialDuration,
+            headers: const {'Referer': 'https://music.163.com/'},
+          );
+          if (!res.isTrial) {
+            _streamCache.put(cacheKey, stream);
+            return stream;
+          }
+          fallbackTrial ??= stream;
         }
-      } catch (_) {}
+      } catch (e) {
+        if (_isNetworkOrTimeoutFailure(e)) {
+          _circuitBreaker.recordFailure('netease');
+        }
+      }
     }
 
-    // 1. 若为酷我 ID 直接直链探测；否则通过歌名+歌手在酷我高保真库精准匹配
+    if (cancelToken?.isCancelled ?? false) return null;
+
+    // 1 & 2. 并发竞速：已启用真实落雪脚本源 + 酷我直链（以及无 neId 时网易云转搜）
     final firstArtist = cleanArtist.split(RegExp(r'[/,&、·]')).first.trim();
     final candidateQueries = [
       '$cleanTitle $firstArtist'.trim(),
       cleanTitle,
     ];
 
-    Future<String?> fetchKuwoAntiUrl(String mid) async {
-      if (mid.isEmpty || (cancelToken?.isCancelled ?? false)) return null;
-      try {
-        final antiUri = 'http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=$mid&format=mp3&response=url';
-        final antiResp = await _dio.get<List<int>>(
-          antiUri,
-          cancelToken: cancelToken,
-          options: Options(
-            responseType: ResponseType.bytes,
-            receiveTimeout: const Duration(milliseconds: 2200),
-          ),
-        );
-        if (antiResp.statusCode == 200 && antiResp.data != null) {
-          final antiUrl = utf8.decode(antiResp.data!).trim();
-          if ((antiUrl.startsWith('http://') || antiUrl.startsWith('https://')) &&
-              !isPoisonedAudioUrl(antiUrl)) {
-            return upgradeToSecureUrl(antiUrl);
-          }
+    final raceCancel = CancelToken();
+    if (cancelToken != null) {
+      unawaited(cancelToken.whenCancel.then((_) {
+        if (!raceCancel.isCancelled) {
+          raceCancel.cancel('上级取消');
         }
-      } catch (_) {}
+      }));
+    }
+
+    Future<String?> fetchKuwoAntiUrl(String mid) async {
+      if (mid.isEmpty || raceCancel.isCancelled) return null;
+      final antiUri =
+          'http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=$mid&format=mp3&response=url';
+      final antiResp = await _dio.get<List<int>>(
+        antiUri,
+        cancelToken: raceCancel,
+        options: Options(
+          responseType: ResponseType.bytes,
+          receiveTimeout: const Duration(milliseconds: 2200),
+        ),
+      );
+      if (antiResp.statusCode == 200 && antiResp.data != null) {
+        final antiUrl = utf8.decode(antiResp.data!).trim();
+        if ((antiUrl.startsWith('http://') || antiUrl.startsWith('https://')) &&
+            !isPoisonedAudioUrl(antiUrl)) {
+          return upgradeToSecureUrl(antiUrl);
+        }
+      }
       return null;
     }
 
-    Future<String?> tryKuwoDirect() async {
-      if (cancelToken?.isCancelled ?? false) return null;
-      if (trackId != null && trackId.startsWith('kw_')) {
-        final directMid = trackId.substring(3).trim();
-        final kwDirect = await fetchKuwoAntiUrl(directMid);
-        if (kwDirect != null && kwDirect.isNotEmpty) return kwDirect;
+    Future<ResolvedAudioStream?> tryKuwoRace() async {
+      if (!enableKuwoSearch ||
+          _circuitBreaker.isOpen('kuwo') ||
+          raceCancel.isCancelled) {
+        return null;
       }
+      try {
+        if (idPart.startsWith('kw_')) {
+          final directMid = idPart.substring(3).trim();
+          final kwDirect = await fetchKuwoAntiUrl(directMid)
+              .timeout(const Duration(seconds: 3));
+          _circuitBreaker.recordSuccess('kuwo');
+          if (kwDirect != null && kwDirect.isNotEmpty) {
+            return ResolvedAudioStream(
+              url: kwDirect,
+              actualSource: 'kuwo-sq',
+              actualQuality:
+                  inferQualityFromUrl(kwDirect, fallback: AudioQuality.k320k),
+              headers: const {'User-Agent': _desktopUa},
+            );
+          }
+        }
 
-      for (final q in candidateQueries) {
-        if (q.isEmpty || (cancelToken?.isCancelled ?? false)) continue;
-        try {
+        for (final q in candidateQueries) {
+          if (q.isEmpty || raceCancel.isCancelled) continue;
           final uri =
               'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(q)}&pn=0&rn=5&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1';
           final resp = await _dio.get<List<int>>(
             uri,
-            cancelToken: cancelToken,
+            cancelToken: raceCancel,
             options: Options(
               responseType: ResponseType.bytes,
               receiveTimeout: const Duration(milliseconds: 2200),
             ),
           );
-
+          _circuitBreaker.recordSuccess('kuwo');
           if (resp.statusCode == 200 && resp.data != null) {
             final data = jsonDecode(utf8.decode(resp.data!));
             final songs = data['abslist'] as List?;
@@ -494,31 +798,143 @@ class OnlineMusicService {
                   break;
                 }
               }
-
               if (bestSong != null) {
-                final rawMid = (bestSong['DC_TARGETID'] ?? bestSong['MUSICRID'] ?? '').toString();
+                final rawMid =
+                    (bestSong['DC_TARGETID'] ?? bestSong['MUSICRID'] ?? '')
+                        .toString();
                 final mid = rawMid.replaceAll('MUSIC_', '');
-                final antiUrl = await fetchKuwoAntiUrl(mid);
+                final antiUrl = await fetchKuwoAntiUrl(mid)
+                    .timeout(const Duration(seconds: 2));
                 if (antiUrl != null && antiUrl.isNotEmpty) {
-                  return antiUrl;
+                  return ResolvedAudioStream(
+                    url: antiUrl,
+                    actualSource: 'kuwo-sq',
+                    actualQuality: inferQualityFromUrl(
+                      antiUrl,
+                      fallback: AudioQuality.k320k,
+                    ),
+                    headers: const {'User-Agent': _desktopUa},
+                  );
                 }
               }
             }
           }
-        } catch (_) {}
+        }
+      } catch (e) {
+        if (_isNetworkOrTimeoutFailure(e)) {
+          _circuitBreaker.recordFailure('kuwo');
+        }
       }
       return null;
     }
 
-    // 2. 真实网易云原生转搜 Fallback (带标题+歌手精准校验)
-    Future<String?> tryNeteaseFallback() async {
-      if (cancelToken?.isCancelled ?? false) return null;
+    Future<ResolvedAudioStream?> tryCustomLxScriptsRace() async {
+      if (raceCancel.isCancelled) return null;
+      final engine = LxSourceEngine.instance;
+      final candidates = <LxCustomScriptDriver>[];
+      final active = engine.activeDriver;
+      if (active is LxCustomScriptDriver &&
+          active.metadata.isEnabled &&
+          !active.isTemplatePlaceholder) {
+        candidates.add(active);
+      }
+      for (final d in engine.drivers.values) {
+        if (d is LxCustomScriptDriver &&
+            d.metadata.isEnabled &&
+            !d.isTemplatePlaceholder &&
+            !identical(d, active)) {
+          candidates.add(d);
+        }
+      }
+      if (candidates.isEmpty) return null;
+
+      String primaryPlatform = 'wy';
+      String primaryMid = '';
+      if (neId != null) {
+        primaryPlatform = 'wy';
+        primaryMid = neId;
+      } else if (idPart.startsWith('kw_')) {
+        primaryPlatform = 'kw';
+        primaryMid = idPart.substring(3);
+      } else if (idPart.startsWith('tx_')) {
+        primaryPlatform = 'tx';
+        primaryMid = idPart.substring(3);
+      } else if (idPart.startsWith('kg_')) {
+        primaryPlatform = 'kg';
+        primaryMid = idPart.substring(3);
+      } else if (idPart.startsWith('mg_')) {
+        primaryPlatform = 'mg';
+        primaryMid = idPart.substring(3);
+      }
+
+      for (final driver in candidates) {
+        if (raceCancel.isCancelled) return null;
+        final cbKey = 'lx_${driver.metadata.id}';
+        if (_circuitBreaker.isOpen(cbKey)) continue;
+
+        final mid = primaryMid.isNotEmpty ? primaryMid : '${cleanTitle.hashCode}';
+        final lxSong = LxSongInfo(
+          id: idPart.isNotEmpty ? idPart : '${primaryPlatform}_${cleanTitle.hashCode}',
+          songMid: mid,
+          title: cleanTitle,
+          artist: cleanArtist,
+          album: track.album,
+          source: primaryPlatform,
+          duration: track.duration,
+        );
+
+        try {
+          final detail = await driver
+              .resolveMusicUrlDetail(lxSong, reqQuality)
+              .timeout(const Duration(seconds: 3));
+          _circuitBreaker.recordSuccess(cbKey);
+          if (raceCancel.isCancelled) return null;
+          if (detail != null &&
+              detail.url.isNotEmpty &&
+              detail.url.startsWith('http') &&
+              !isPoisonedAudioUrl(detail.url)) {
+            final directUrl = await unwrapRedirects(
+              detail.url,
+              cancelToken: raceCancel,
+            ).timeout(const Duration(milliseconds: 1500), onTimeout: () => detail.url);
+            if (directUrl.isNotEmpty && !isPoisonedAudioUrl(directUrl)) {
+              final finalUrl = upgradeToSecureUrl(directUrl);
+              return ResolvedAudioStream(
+                url: finalUrl,
+                actualSource: driver.metadata.id,
+                actualQuality: inferQualityFromUrl(
+                  finalUrl,
+                  fallback: detail.quality,
+                ),
+                headers: detail.headers,
+              );
+            }
+          }
+        } catch (e) {
+          if (_isNetworkOrTimeoutFailure(e)) {
+            _circuitBreaker.recordFailure(cbKey);
+          }
+        }
+      }
+      return null;
+    }
+
+    Future<ResolvedAudioStream?> tryNeteaseSearchRace() async {
+      // 若已持有网易云精确 ID，跳过同平台重复搜索
+      if (neId != null ||
+          _circuitBreaker.isOpen('netease') ||
+          raceCancel.isCancelled) {
+        return null;
+      }
       try {
         final neQuery = candidateQueries.first;
         if (neQuery.isEmpty) return null;
-        final neTracks = await neteaseService.search(neQuery, limit: 3).timeout(const Duration(milliseconds: 2000));
+        final neTracks = await neteaseService
+            .search(neQuery, limit: 3)
+            .timeout(const Duration(milliseconds: 2200));
+        _circuitBreaker.recordSuccess('netease');
         for (final nt in neTracks) {
-          if (cancelToken?.isCancelled ?? false) return null;
+          if (raceCancel.isCancelled) return null;
           if (!_isCandidateMatch(
             targetTitle: cleanTitle,
             targetArtist: cleanArtist,
@@ -530,86 +946,133 @@ class OnlineMusicService {
           final pureId = NeteaseMusicService.pureSongId(nt.id);
           if (pureId != null) {
             final res = await neteaseService
-                .resolveStreamUrl(pureId, quality: NeteaseQuality.br320k)
-                .timeout(const Duration(milliseconds: 2000));
-            if (res.isPlayable && res.url != null && res.url!.isNotEmpty && !isPoisonedAudioUrl(res.url!)) {
-              return upgradeToSecureUrl(res.url!);
+                .resolveStreamUrl(
+                  pureId,
+                  quality: NeteaseMusicService.neteaseQualityFor(reqQuality),
+                )
+                .timeout(const Duration(milliseconds: 2200));
+            if (res.isPlayable &&
+                res.url != null &&
+                res.url!.isNotEmpty &&
+                !isPoisonedAudioUrl(res.url!)) {
+              final directUrl = upgradeToSecureUrl(res.url!);
+              return ResolvedAudioStream(
+                url: directUrl,
+                actualSource: 'netease-online',
+                actualQuality: _qualityFromNeteaseResult(res, directUrl),
+                isPreview: res.isTrial,
+                trialDuration: res.trialDuration,
+                headers: const {'Referer': 'https://music.163.com/'},
+              );
             }
           }
         }
-      } catch (_) {}
+      } catch (e) {
+        if (_isNetworkOrTimeoutFailure(e)) {
+          _circuitBreaker.recordFailure('netease');
+        }
+      }
       return null;
     }
 
-    // 3. 落雪社区自定义外部脚本驱动快速取流（若存在有效非自环驱动）
-    Future<String?> tryLxDriverFallback() async {
-      if (cancelToken?.isCancelled ?? false) return null;
+    final racedStream = await _raceFirstCompleteStream(
+      [
+        tryCustomLxScriptsRace,
+        tryKuwoRace,
+        if (neId == null) tryNeteaseSearchRace,
+      ],
+      raceCancel,
+    );
+
+    if (cancelToken?.isCancelled ?? false) return null;
+
+    if (racedStream != null && !racedStream.isPreview) {
+      _streamCache.put(cacheKey, racedStream);
+      return racedStream;
+    }
+
+    // 3. 若全部完整流均未命中，优先使用既有试用流，否则末尾接入 iTunes 官方 30s 试听保底
+    final trialStream = fallbackTrial ?? racedStream;
+    if (trialStream != null &&
+        trialStream.url.isNotEmpty &&
+        !isPoisonedAudioUrl(trialStream.url)) {
+      _streamCache.put(cacheKey, trialStream);
+      return trialStream;
+    }
+
+    if (cleanTitle.isNotEmpty &&
+        !_circuitBreaker.isOpen('itunes') &&
+        !(cancelToken?.isCancelled ?? false)) {
       try {
-        final engine = LxSourceEngine.instance;
-        final activeDriver = engine.activeDriver;
-        // 避免与当前正在执行的 LxOfficialSourceDriver 重复跑同一套酷我/网易云
-        if (activeDriver is LxOfficialSourceDriver) return null;
-
-        String primaryPlatform = 'wy';
-        String primaryMid = '';
-        if (trackId != null && trackId.startsWith('netease_')) {
-          primaryPlatform = 'wy';
-          primaryMid = trackId.replaceAll('netease_', '');
-        } else if (trackId != null && trackId.startsWith('kw_')) {
-          primaryPlatform = 'kw';
-          primaryMid = trackId.replaceAll('kw_', '');
-        }
-
-        final mid = primaryMid.isNotEmpty ? primaryMid : '${cleanTitle.hashCode}';
-        final lxSong = LxSongInfo(
-          id: trackId ?? '${primaryPlatform}_${cleanTitle.hashCode}',
-          songMid: mid,
-          title: cleanTitle,
-          artist: cleanArtist,
-          album: '',
-          source: primaryPlatform,
-          duration: Duration.zero,
-        );
-        final lxUrl = await activeDriver
-            .getMusicUrl(lxSong, engine.preferredQuality)
-            .timeout(const Duration(milliseconds: 1800), onTimeout: () => null);
-
+        final q = firstArtist.isNotEmpty ? '$cleanTitle $firstArtist' : cleanTitle;
+        final itunesTracks = await itunesService
+            .search(q, limit: 3)
+            .timeout(const Duration(seconds: 3));
+        _circuitBreaker.recordSuccess('itunes');
         if (cancelToken?.isCancelled ?? false) return null;
-        if (lxUrl != null && lxUrl.isNotEmpty && lxUrl.startsWith('http') && !isPoisonedAudioUrl(lxUrl)) {
-          final directUrl = await unwrapRedirects(lxUrl, cancelToken: cancelToken)
-              .timeout(const Duration(milliseconds: 1500), onTimeout: () => lxUrl);
-          if (directUrl.isNotEmpty && !isPoisonedAudioUrl(directUrl)) {
-            return upgradeToSecureUrl(directUrl);
+        for (final it in itunesTracks) {
+          if (it.audioUrl == null || it.audioUrl!.isEmpty) continue;
+          if (!_isCandidateMatch(
+            targetTitle: cleanTitle,
+            targetArtist: cleanArtist,
+            candTitle: it.title,
+            candArtist: it.artist,
+          )) {
+            continue;
+          }
+          final itunesUrl = upgradeToSecureUrl(it.audioUrl!);
+          if (!isPoisonedAudioUrl(itunesUrl)) {
+            final previewStream = ResolvedAudioStream(
+              url: itunesUrl,
+              actualSource: 'itunes-preview',
+              actualQuality: AudioQuality.k320k,
+              isPreview: true,
+              trialDuration: it.duration > Duration.zero
+                  ? it.duration
+                  : const Duration(seconds: 30),
+            );
+            _streamCache.put(cacheKey, previewStream);
+            return previewStream;
           }
         }
-      } catch (_) {}
-      return null;
-    }
-
-    final kuwoUrl = await tryKuwoDirect();
-    if (cancelToken?.isCancelled ?? false) return null;
-    if (kuwoUrl != null && kuwoUrl.isNotEmpty && !isPoisonedAudioUrl(kuwoUrl)) {
-      _urlCache.put(cacheKey, kuwoUrl);
-      return kuwoUrl;
-    }
-
-    final fallbackResults = await Future.wait([
-      tryNeteaseFallback(),
-      tryLxDriverFallback(),
-    ]);
-    if (cancelToken?.isCancelled ?? false) return null;
-    for (final res in fallbackResults) {
-      if (res != null && res.isNotEmpty && !isPoisonedAudioUrl(res)) {
-        _urlCache.put(cacheKey, res);
-        return res;
+      } catch (e) {
+        if (_isNetworkOrTimeoutFailure(e)) {
+          _circuitBreaker.recordFailure('itunes');
+        }
       }
     }
 
     return null;
   }
 
-  /// 针对指定目标音源主动解析 (支持用户主动手动换源：酷我、网易云、QQ、酷狗、咪咕、润音官方、iTunes、落雪脚本)
-  static Future<String?> resolveUrlFromSpecificSource(
+  /// 真实高保真音源智能解析兼容包装（内部委托给 [resolveAudioStream] 返回播放直链）
+  static Future<String?> resolvePlayableAudioUrl(
+    String title,
+    String artist, {
+    String? trackId,
+    String? defaultUrl,
+    bool forceRefresh = false,
+    CancelToken? cancelToken,
+  }) async {
+    final track = Track(
+      id: trackId ?? '',
+      title: title,
+      artist: artist,
+      album: '',
+      coverUrl: '',
+      duration: Duration.zero,
+      audioUrl: defaultUrl,
+    );
+    final stream = await resolveAudioStream(
+      track,
+      forceRefresh: forceRefresh,
+      cancelToken: cancelToken,
+    );
+    return stream?.url;
+  }
+
+  /// 针对指定目标音源主动解析强类型音频流（诚实返回，绝不跨源假冒）
+  static Future<ResolvedAudioStream?> resolveAudioStreamFromSpecificSource(
     String title,
     String artist,
     String targetSource, {
@@ -649,7 +1112,12 @@ class OnlineMusicService {
                     !isPoisonedAudioUrl(direct)) {
                   final unwrapped = await unwrapRedirects(direct, cancelToken: cancelToken);
                   if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) {
-                    return unwrapped;
+                    return ResolvedAudioStream(
+                      url: unwrapped,
+                      actualSource: 'kuwo-sq',
+                      actualQuality: inferQualityFromUrl(unwrapped, fallback: AudioQuality.k320k),
+                      headers: const {'User-Agent': _desktopUa},
+                    );
                   }
                 }
               }
@@ -660,6 +1128,7 @@ class OnlineMusicService {
     } else if (targetSource.contains('netease') || targetSource == 'wy') {
       try {
         final neTracks = await neteaseService.search('$cleanTitle $firstArtist', limit: 3);
+        ResolvedAudioStream? trial;
         for (final nt in neTracks) {
           if (cancelToken?.isCancelled ?? false) return null;
           final pureId = NeteaseMusicService.pureSongId(nt.id);
@@ -667,10 +1136,22 @@ class OnlineMusicService {
             final res = await neteaseService.resolveStreamUrl(pureId);
             if (res.isPlayable && res.url != null && res.url!.isNotEmpty) {
               final unwrapped = await unwrapRedirects(res.url!, cancelToken: cancelToken);
-              if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) return unwrapped;
+              if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) {
+                final stream = ResolvedAudioStream(
+                  url: unwrapped,
+                  actualSource: 'netease-online',
+                  actualQuality: _qualityFromNeteaseResult(res, unwrapped),
+                  isPreview: res.isTrial,
+                  trialDuration: res.trialDuration,
+                  headers: const {'Referer': 'https://music.163.com/'},
+                );
+                if (!res.isTrial) return stream;
+                trial ??= stream;
+              }
             }
           }
         }
+        if (trial != null) return trial;
       } catch (_) {}
     } else if (targetSource.contains('qq') || targetSource == 'tx') {
       try {
@@ -687,11 +1168,18 @@ class OnlineMusicService {
         final res = await engine.resolveMusicUrlWithFallback(
           lxSong,
           sourceId: engine.hasExternalCustomSource ? engine.activeSourceId : LxPlatformId.tx,
-          enableSourceFallback: true,
+          enableSourceFallback: false,
         );
         if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
           final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
-          if (unwrapped.isNotEmpty) return unwrapped;
+          if (unwrapped.isNotEmpty) {
+            return ResolvedAudioStream(
+              url: unwrapped,
+              actualSource: 'qq-online',
+              actualQuality: inferQualityFromUrl(unwrapped, fallback: res.quality),
+              headers: res.headers ?? _defaultHeadersForSource('tx'),
+            );
+          }
         }
       } catch (_) {}
     } else if (targetSource.contains('kugou') || targetSource == 'kg') {
@@ -720,7 +1208,13 @@ class OnlineMusicService {
                 final url = (infoData['url'] ?? '').toString();
                 if (url.isNotEmpty && url.startsWith('http') && !isPoisonedAudioUrl(url)) {
                   final unwrapped = await unwrapRedirects(url, cancelToken: cancelToken);
-                  if (unwrapped.isNotEmpty) return unwrapped;
+                  if (unwrapped.isNotEmpty) {
+                    return ResolvedAudioStream(
+                      url: unwrapped,
+                      actualSource: 'kugou-online',
+                      actualQuality: inferQualityFromUrl(unwrapped, fallback: AudioQuality.k320k),
+                    );
+                  }
                 }
               }
             }
@@ -741,11 +1235,18 @@ class OnlineMusicService {
         final res = await engine.resolveMusicUrlWithFallback(
           lxSong,
           sourceId: engine.hasExternalCustomSource ? engine.activeSourceId : LxPlatformId.kg,
-          enableSourceFallback: true,
+          enableSourceFallback: false,
         );
         if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
           final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
-          if (unwrapped.isNotEmpty) return unwrapped;
+          if (unwrapped.isNotEmpty) {
+            return ResolvedAudioStream(
+              url: unwrapped,
+              actualSource: 'kugou-online',
+              actualQuality: inferQualityFromUrl(unwrapped, fallback: res.quality),
+              headers: res.headers,
+            );
+          }
         }
       } catch (_) {}
     } else if (targetSource.contains('migu') || targetSource == 'mg') {
@@ -763,11 +1264,18 @@ class OnlineMusicService {
         final res = await engine.resolveMusicUrlWithFallback(
           lxSong,
           sourceId: engine.hasExternalCustomSource ? engine.activeSourceId : LxPlatformId.mg,
-          enableSourceFallback: true,
+          enableSourceFallback: false,
         );
         if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
           final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
-          if (unwrapped.isNotEmpty) return unwrapped;
+          if (unwrapped.isNotEmpty) {
+            return ResolvedAudioStream(
+              url: unwrapped,
+              actualSource: 'migu-online',
+              actualQuality: inferQualityFromUrl(unwrapped, fallback: res.quality),
+              headers: res.headers,
+            );
+          }
         }
       } catch (_) {}
     } else if (targetSource.contains('mellow') || targetSource.contains('preset')) {
@@ -784,18 +1292,34 @@ class OnlineMusicService {
         final res = await LxSourceEngine.instance.resolveMusicUrlWithFallback(
           lxSong,
           sourceId: LxPlatformId.mellow,
-          enableSourceFallback: true,
+          enableSourceFallback: false,
         );
         if (res.url.isNotEmpty && res.url.startsWith('http') && !isPoisonedAudioUrl(res.url)) {
           final unwrapped = await unwrapRedirects(res.url, cancelToken: cancelToken);
-          if (unwrapped.isNotEmpty) return unwrapped;
+          if (unwrapped.isNotEmpty) {
+            return ResolvedAudioStream(
+              url: unwrapped,
+              actualSource: 'mellow-preset',
+              actualQuality: inferQualityFromUrl(unwrapped, fallback: res.quality),
+              headers: res.headers,
+            );
+          }
         }
       } catch (_) {}
     } else if (targetSource.contains('itunes')) {
       try {
         final itunesList = await itunesService.search('$cleanTitle $firstArtist', limit: 2);
         if (itunesList.isNotEmpty && itunesList.first.audioUrl != null) {
-          return itunesList.first.audioUrl!;
+          final it = itunesList.first;
+          return ResolvedAudioStream(
+            url: it.audioUrl!,
+            actualSource: 'itunes-preview',
+            actualQuality: AudioQuality.k320k,
+            isPreview: true,
+            trialDuration: it.duration > Duration.zero
+                ? it.duration
+                : const Duration(seconds: 30),
+          );
         }
       } catch (_) {}
     } else if (targetSource.contains('sixyin') ||
@@ -843,13 +1367,34 @@ class OnlineMusicService {
               source: plat,
               duration: Duration.zero,
             );
-            final url = await lxDriver
-                .getMusicUrl(lxSong, engine.preferredQuality)
-                .timeout(const Duration(milliseconds: 2000), onTimeout: () => null);
+            String? url;
+            AudioQuality resolvedQuality = engine.preferredQuality;
+            Map<String, String>? resolvedHeaders = lxDriver.metadata.headers;
+            if (lxDriver is LxCustomScriptDriver) {
+              final detail = await lxDriver
+                  .resolveMusicUrlDetail(lxSong, engine.preferredQuality)
+                  .timeout(const Duration(milliseconds: 2500), onTimeout: () => null);
+              url = detail?.url;
+              if (detail != null) {
+                resolvedQuality = detail.quality;
+                resolvedHeaders = detail.headers ?? resolvedHeaders;
+              }
+            } else {
+              url = await lxDriver
+                  .getMusicUrl(lxSong, engine.preferredQuality)
+                  .timeout(const Duration(milliseconds: 2000), onTimeout: () => null);
+            }
 
             if (url != null && url.isNotEmpty && url.startsWith('http') && !isPoisonedAudioUrl(url)) {
               final unwrapped = await unwrapRedirects(url, cancelToken: cancelToken);
-              if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) return unwrapped;
+              if (unwrapped.isNotEmpty && !isPoisonedAudioUrl(unwrapped)) {
+                return ResolvedAudioStream(
+                  url: unwrapped,
+                  actualSource: driverId,
+                  actualQuality: inferQualityFromUrl(unwrapped, fallback: resolvedQuality),
+                  headers: resolvedHeaders,
+                );
+              }
             }
           } catch (_) {}
         }
@@ -857,6 +1402,24 @@ class OnlineMusicService {
     }
 
     return null;
+  }
+
+  /// 针对指定目标音源主动解析 (兼容旧签名，内部委托给 [resolveAudioStreamFromSpecificSource])
+  static Future<String?> resolveUrlFromSpecificSource(
+    String title,
+    String artist,
+    String targetSource, {
+    String? trackId,
+    CancelToken? cancelToken,
+  }) async {
+    final stream = await resolveAudioStreamFromSpecificSource(
+      title,
+      artist,
+      targetSource,
+      trackId: trackId,
+      cancelToken: cancelToken,
+    );
+    return stream?.url;
   }
 
   /// 仅将已验证支持有效 TLS 证书的白名单音频 CDN 主机升级为 HTTPS，防止无证边缘节点握手失败
