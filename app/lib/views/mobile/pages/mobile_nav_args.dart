@@ -202,6 +202,8 @@ class MobileShellNavScope extends InheritedWidget {
   final VoidCallback popRoute;
   final VoidCallback openFullPlayer;
   final bool hasFloatingDynamicIsland;
+  final bool isAtRootTab;
+  final void Function(int tabIndex)? switchTab;
 
   const MobileShellNavScope({
     super.key,
@@ -209,6 +211,8 @@ class MobileShellNavScope extends InheritedWidget {
     required this.popRoute,
     required this.openFullPlayer,
     required this.hasFloatingDynamicIsland,
+    this.isAtRootTab = true,
+    this.switchTab,
     required super.child,
   });
 
@@ -248,6 +252,7 @@ class MobileShellNavScope extends InheritedWidget {
 
   @override
   bool updateShouldNotify(covariant MobileShellNavScope oldWidget) {
-    return hasFloatingDynamicIsland != oldWidget.hasFloatingDynamicIsland;
+    return hasFloatingDynamicIsland != oldWidget.hasFloatingDynamicIsland ||
+        isAtRootTab != oldWidget.isAtRootTab;
   }
 }

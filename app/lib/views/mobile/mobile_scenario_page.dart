@@ -6,6 +6,7 @@ import '../../../core/sources/online_music_service.dart';
 import '../../../core/sources/scenario_playlist_service.dart';
 import '../../../core/storage/storage_service.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
@@ -539,14 +540,12 @@ class _MobileScenarioPlaylistPageState
                                 child: GestureDetector(
                                   behavior: HitTestBehavior.opaque,
                                   onTap: () async {
-                                    ScaffoldMessenger.maybeOf(context)
-                                        ?.showSnackBar(
-                                      SnackBar(
-                                        content: Text('正在播放场景歌单「${pl.title}」...'),
-                                        duration:
-                                            const Duration(milliseconds: 1200),
-                                        behavior: SnackBarBehavior.floating,
-                                      ),
+                                    showMellowToast(
+                                      context,
+                                      '正在播放场景歌单「${pl.title}」...',
+                                      duration:
+                                          const Duration(milliseconds: 1200),
+                                      icon: Icons.play_circle_outline_rounded,
                                     );
                                     if (pl.tracks.isNotEmpty) {
                                       player.playPlaylist(pl.tracks,

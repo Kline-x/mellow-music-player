@@ -26,8 +26,7 @@ class RecessedWell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final isDark = theme.isDarkMode;
+    final isDark = context.select<ThemeProvider, bool>((t) => t.isDarkMode);
     final r = borderRadius ?? MellowRadii.borderR16;
 
     final bgColor = color ?? MellowColors.recessed(isDark);

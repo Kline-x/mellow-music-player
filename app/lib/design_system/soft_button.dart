@@ -46,9 +46,12 @@ class _SoftButtonState extends State<SoftButton> {
 
   @override
   Widget build(BuildContext context) {
-    final theme = context.watch<ThemeProvider>();
-    final isDark = theme.isDarkMode;
-    final accent = widget.activeColor ?? theme.accentColor;
+    final (isDark, themeAccent) = context.select<ThemeProvider, (bool, Color)>(
+      (t) => (t.isDarkMode, t.accentColor),
+    );
+    final accent = widget.activeColor ?? themeAccent;
+    final textPrimary = MellowColors.textPrimary(isDark);
+    final textSecondary = MellowColors.textSecondary(isDark);
 
     // 圆角判定
     BorderRadius borderRadius;
@@ -69,10 +72,10 @@ class _SoftButtonState extends State<SoftButton> {
       fgColor = Colors.white;
     } else if (_isHovered) {
       bgColor = isDark ? MellowColors.cardMuted(true) : Colors.white;
-      fgColor = theme.textPrimary;
+      fgColor = textPrimary;
     } else {
       bgColor = isDark ? MellowColors.card(true) : MellowColors.cardMuted(false);
-      fgColor = theme.textSecondary;
+      fgColor = textSecondary;
     }
 
     // 阴影
@@ -168,7 +171,7 @@ class _SoftButtonState extends State<SoftButton> {
                       ? accent
                       : (isDark
                           ? Colors.white.withValues(alpha: 0.06)
-                          : Colors.white.withValues(alpha: 0.85)),
+                          : MellowColors.borderLight.withValues(alpha: 0.85)),
                   width: 1,
                 ),
               ),

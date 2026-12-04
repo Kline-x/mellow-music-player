@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 import '../../../core/audio/audio_player_service.dart';
 import '../../../core/audio/track_model.dart';
 import '../../../core/sources/online_music_service.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import 'mobile_nav_args.dart';
@@ -120,12 +121,11 @@ class _MobileToplistPageState extends State<MobileToplistPage> {
                         if (chartTracks.isNotEmpty) {
                           player.playPlaylist(chartTracks, startIndex: 0);
                         } else {
-                          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                            SnackBar(
-                              content: Text('正在拉取「$chartName」曲目，请稍候...'),
-                              duration: const Duration(seconds: 1),
-                              behavior: SnackBarBehavior.floating,
-                            ),
+                          showMellowToast(
+                            context,
+                            '正在拉取「$chartName」曲目，请稍候...',
+                            duration: const Duration(seconds: 1),
+                            icon: Icons.hourglass_top_rounded,
                           );
                         }
                       },

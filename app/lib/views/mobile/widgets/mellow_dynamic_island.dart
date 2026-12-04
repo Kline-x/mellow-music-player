@@ -7,6 +7,8 @@ import '../../../core/audio/track_model.dart';
 import '../../../core/storage/storage_service.dart';
 import '../../../design_system/mellow_image.dart';
 import '../../../design_system/theme_provider.dart';
+import '../../../design_system/tokens.dart';
+import '../pages/mobile_nav_args.dart';
 
 /// 应用内置灵动岛全局控制器（支持持久化和多处即时联动）
 class MellowDynamicIslandController {
@@ -358,12 +360,14 @@ class _MiniSpinningCoverState extends State<_MiniSpinningCover>
 class _IslandPlayerSnapshot {
   final Track? track;
   final bool isPlaying;
+  final bool isLoadingTrack;
   final bool isFavorite;
   final int durationMs;
 
   const _IslandPlayerSnapshot({
     required this.track,
     required this.isPlaying,
+    required this.isLoadingTrack,
     required this.isFavorite,
     required this.durationMs,
   });
@@ -379,6 +383,7 @@ class _IslandPlayerSnapshot {
             track?.source == other.track?.source &&
             track?.isPreview == other.track?.isPreview &&
             isPlaying == other.isPlaying &&
+            isLoadingTrack == other.isLoadingTrack &&
             isFavorite == other.isFavorite &&
             durationMs == other.durationMs;
   }
@@ -392,6 +397,7 @@ class _IslandPlayerSnapshot {
         track?.source,
         track?.isPreview,
         isPlaying,
+        isLoadingTrack,
         isFavorite,
         durationMs,
       );
@@ -450,6 +456,7 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
             return _IslandPlayerSnapshot(
               track: t,
               isPlaying: p.isPlaying,
+              isLoadingTrack: p.isLoadingTrack,
               isFavorite: t != null && p.isFavorite(t.id),
               durationMs: p.duration.inMilliseconds,
             );
@@ -459,6 +466,7 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
             if (track == null) return const SizedBox.shrink();
 
             final theme = context.watch<ThemeProvider>();
+            final isDark = theme.isDarkMode;
             final mediaQuery = MediaQuery.of(context);
             final screenWidth = mediaQuery.size.width;
             final topInset = mediaQuery.viewPadding.top;
@@ -468,6 +476,51 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
             const double compactHeight = 34.0;
             final double expandedWidth = min(352.0, max(240.0, screenWidth - 20.0));
             const double expandedHeight = 154.0;
+
+            final Color compactBgColor = const Color(0xEA090A0F);
+            final Color expandedBgColor = isDark
+                ? const Color(0xEA090A0F)
+                : MellowColors.cardLight.withValues(alpha: 0.94);
+
+            final Color compactBorderColor = snap.isPlaying
+                ? theme.accentColor.withValues(alpha: isDark ? 0.42 : 0.55)
+                : (isDark
+                    ? Colors.white.withValues(alpha: 0.16)
+                    : Colors.black.withValues(alpha: 0.18));
+            final Color expandedBorderColor = snap.isPlaying
+                ? theme.accentColor.withValues(alpha: isDark ? 0.42 : 0.48)
+                : (isDark
+                    ? Colors.white.withValues(alpha: 0.16)
+                    : MellowColors.borderLight);
+
+            final List<BoxShadow> compactShadows = [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.44 : 0.18),
+                blurRadius: isDark ? 12 : 10,
+                offset: Offset(0, isDark ? 4 : 3),
+              ),
+              if (snap.isPlaying)
+                BoxShadow(
+                  color: theme.accentColor.withValues(alpha: isDark ? 0.16 : 0.14),
+                  blurRadius: 10,
+                  spreadRadius: 0.5,
+                ),
+            ];
+            final List<BoxShadow> expandedShadows = isDark
+                ? [
+                    BoxShadow(
+                      color: Colors.black.withValues(alpha: 0.44),
+                      blurRadius: 26,
+                      offset: const Offset(0, 10),
+                    ),
+                    if (snap.isPlaying)
+                      BoxShadow(
+                        color: theme.accentColor.withValues(alpha: 0.24),
+                        blurRadius: 22,
+                        spreadRadius: 0.5,
+                      ),
+                  ]
+                : MellowShadows.floatingPillLight;
 
             return ValueListenableBuilder<bool>(
               valueListenable: MellowDynamicIslandController.isExpandedNotifier,
@@ -490,7 +543,8 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                           },
                           child: AnimatedContainer(
                             duration: const Duration(milliseconds: 220),
-                            color: Colors.black.withValues(alpha: 0.28),
+                            color: Colors.black
+                                .withValues(alpha: isDark ? 0.34 : 0.16),
                           ),
                         ),
                       ),
@@ -514,6 +568,12 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                             final height = lerpDouble(
                                 compactHeight, expandedHeight, rawT.clamp(0.0, 1.04))!;
                             final radius = lerpDouble(19.0, 26.0, t)!;
+                            final bgColor = Color.lerp(
+                                compactBgColor, expandedBgColor, t)!;
+                            final borderColor = Color.lerp(
+                                compactBorderColor, expandedBorderColor, t)!;
+                            final shadows = BoxShadow.lerpList(
+                                compactShadows, expandedShadows, t);
 
                             return GestureDetector(
                               behavior: HitTestBehavior.opaque,
@@ -529,28 +589,13 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                                 height: height.clamp(32.0, expandedHeight + 8.0),
                                 clipBehavior: Clip.antiAlias,
                                 decoration: BoxDecoration(
-                                  color: const Color(0xEA090A0F),
+                                  color: bgColor,
                                   borderRadius: BorderRadius.circular(radius),
                                   border: Border.all(
-                                    color: snap.isPlaying
-                                        ? theme.accentColor.withValues(alpha: 0.42)
-                                        : Colors.white.withValues(alpha: 0.16),
-                                    width: 0.85,
+                                    color: borderColor,
+                                    width: lerpDouble(0.85, 1.0, t)!,
                                   ),
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: Colors.black.withValues(alpha: 0.44),
-                                      blurRadius: lerpDouble(12, 26, t)!,
-                                      offset: Offset(0, lerpDouble(4, 10, t)!),
-                                    ),
-                                    if (snap.isPlaying)
-                                      BoxShadow(
-                                        color: theme.accentColor
-                                            .withValues(alpha: lerpDouble(0.16, 0.24, t)!),
-                                        blurRadius: lerpDouble(10, 22, t)!,
-                                        spreadRadius: 0.5,
-                                      ),
-                                  ],
+                                  boxShadow: shadows,
                                 ),
                                 child: BackdropFilter(
                                   filter: ImageFilter.blur(
@@ -630,6 +675,9 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
     Track track,
   ) {
     final player = context.read<AudioPlayerService>();
+    final isAtRootTab =
+        MobileShellNavScope.maybeOf(context)?.isAtRootTab ?? false;
+
     return GestureDetector(
       key: const Key('dynamic_island_capsule'),
       behavior: HitTestBehavior.opaque,
@@ -645,29 +693,36 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
       },
       child: Padding(
         padding: const EdgeInsets.symmetric(horizontal: 10),
-        child: Row(
-          children: [
-            // 左侧微型旋转封面
-            _MiniSpinningCover(
-              coverUrl: track.coverUrl,
-              isPlaying: snap.isPlaying,
-              size: 22,
-            ),
-            const SizedBox(width: 8),
+        child: ValueListenableBuilder<String>(
+          valueListenable: player.currentLyricLineListenable,
+          builder: (context, lyricLine, _) {
+            final trimmedLyric = lyricLine.trim();
+            final bool isRootIdleWithoutLyric = isAtRootTab &&
+                !snap.isPlaying &&
+                !snap.isLoadingTrack &&
+                trimmedLyric.isEmpty;
 
-            // 中间优先展示实时歌词，无歌词回退歌名
-            Expanded(
-              child: ValueListenableBuilder<String>(
-                valueListenable: player.currentLyricLineListenable,
-                builder: (context, lyricLine, _) {
-                  final text = lyricLine.trim().isNotEmpty
-                      ? lyricLine.trim()
-                      : track.title;
-                  return AnimatedSwitcher(
+            final String centerText = isRootIdleWithoutLyric
+                ? (track.artist.isNotEmpty ? track.artist : '润音 · 待命')
+                : (trimmedLyric.isNotEmpty ? trimmedLyric : track.title);
+
+            return Row(
+              children: [
+                // 左侧微型旋转封面（加载解析期间不假转）
+                _MiniSpinningCover(
+                  coverUrl: track.coverUrl,
+                  isPlaying: snap.isPlaying && !snap.isLoadingTrack,
+                  size: 22,
+                ),
+                const SizedBox(width: 8),
+
+                // 中间优先展示实时歌词；根 Tab 且暂停无歌词时避让底部 MiniPlayer 歌名
+                Expanded(
+                  child: AnimatedSwitcher(
                     duration: const Duration(milliseconds: 180),
                     child: Text(
-                      text,
-                      key: ValueKey<String>(text),
+                      centerText,
+                      key: ValueKey<String>(centerText),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       textAlign: TextAlign.center,
@@ -678,19 +733,68 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                         letterSpacing: -0.2,
                       ),
                     ),
-                  );
-                },
-              ),
-            ),
-            const SizedBox(width: 8),
+                  ),
+                ),
+                const SizedBox(width: 6),
 
-            // 右侧 4 柱动态声波频谱
-            MellowDynamicSpectrum(
-              isPlaying: snap.isPlaying,
-              color: theme.accentColor,
-              maxHeight: 14,
-            ),
-          ],
+                // 右侧：加载转圈 / 根 Tab 暂停无歌词微状态 / 4 柱动态声波频谱
+                if (snap.isLoadingTrack)
+                  SizedBox(
+                    key: const Key('dynamic_island_loading_indicator'),
+                    width: 14,
+                    height: 14,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 1.8,
+                      valueColor:
+                          AlwaysStoppedAnimation<Color>(theme.accentColor),
+                    ),
+                  )
+                else if (isRootIdleWithoutLyric)
+                  Container(
+                    key: const Key('dynamic_island_idle_badge'),
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                    decoration: BoxDecoration(
+                      color: Colors.white.withValues(alpha: 0.12),
+                      borderRadius: BorderRadius.circular(10),
+                      border: Border.all(
+                        color: Colors.white.withValues(alpha: 0.16),
+                        width: 0.6,
+                      ),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Container(
+                          width: 4.5,
+                          height: 4.5,
+                          decoration: BoxDecoration(
+                            color: theme.accentColor,
+                            shape: BoxShape.circle,
+                          ),
+                        ),
+                        const SizedBox(width: 4),
+                        const Text(
+                          '声学待命',
+                          style: TextStyle(
+                            color: Colors.white70,
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w600,
+                            height: 1.1,
+                          ),
+                        ),
+                      ],
+                    ),
+                  )
+                else
+                  MellowDynamicSpectrum(
+                    isPlaying: snap.isPlaying,
+                    color: theme.accentColor,
+                    maxHeight: 14,
+                  ),
+              ],
+            );
+          },
         ),
       ),
     );
@@ -704,6 +808,21 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
     double cardWidth,
   ) {
     final player = context.read<AudioPlayerService>();
+    final isDark = theme.isDarkMode;
+    final primaryTextColor = isDark ? Colors.white : theme.textPrimary;
+    final secondaryTextColor =
+        isDark ? Colors.white.withValues(alpha: 0.65) : theme.textSecondary;
+    final mutedTextColor =
+        isDark ? Colors.white.withValues(alpha: 0.55) : theme.textMuted;
+    final controlSurfaceColor = isDark
+        ? Colors.white.withValues(alpha: 0.12)
+        : MellowColors.recessedLight;
+    final inactiveTrackColor = isDark
+        ? Colors.white.withValues(alpha: 0.16)
+        : Colors.black.withValues(alpha: 0.12);
+    final previewTextColor =
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
+
     final isPreview =
         track.isPreview || track.source.toLowerCase().contains('itunes');
 
@@ -740,8 +859,8 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                               track.title,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                color: Colors.white,
+                              style: TextStyle(
+                                color: primaryTextColor,
                                 fontSize: 13.5,
                                 fontWeight: FontWeight.bold,
                               ),
@@ -756,13 +875,13 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                               ),
                               decoration: BoxDecoration(
                                 color: const Color(0xFFF59E0B)
-                                    .withValues(alpha: 0.2),
+                                    .withValues(alpha: isDark ? 0.2 : 0.14),
                                 borderRadius: BorderRadius.circular(6),
                               ),
-                              child: const Text(
+                              child: Text(
                                 '30s 试听',
                                 style: TextStyle(
-                                  color: Color(0xFFFBBF24),
+                                  color: previewTextColor,
                                   fontSize: 9,
                                   fontWeight: FontWeight.bold,
                                 ),
@@ -777,7 +896,7 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.65),
+                          color: secondaryTextColor,
                           fontSize: 11,
                         ),
                       ),
@@ -791,13 +910,15 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                                 ? line
                                 : (track.album.isNotEmpty
                                     ? track.album
-                                    : '沉浸声学播放中'),
+                                    : (snap.isLoadingTrack
+                                        ? '正在解析高保真音频...'
+                                        : '沉浸声学播放中')),
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
                               color: line.isNotEmpty
                                   ? theme.accentColor.withValues(alpha: 0.95)
-                                  : Colors.white.withValues(alpha: 0.5),
+                                  : mutedTextColor,
                               fontSize: 11,
                               fontWeight: line.isNotEmpty
                                   ? FontWeight.w600
@@ -822,12 +943,12 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                     width: 30,
                     height: 30,
                     decoration: BoxDecoration(
-                      color: Colors.white.withValues(alpha: 0.12),
+                      color: controlSurfaceColor,
                       shape: BoxShape.circle,
                     ),
-                    child: const Icon(
+                    child: Icon(
                       Icons.open_in_full_rounded,
-                      color: Colors.white,
+                      color: primaryTextColor,
                       size: 15,
                     ),
                   ),
@@ -851,7 +972,7 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                       Text(
                         _formatDurationMs(currentMs.toInt()),
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.6),
+                          color: mutedTextColor,
                           fontSize: 10,
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
@@ -861,9 +982,8 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                           data: SliderTheme.of(context).copyWith(
                             trackHeight: 2.6,
                             activeTrackColor: theme.accentColor,
-                            inactiveTrackColor:
-                                Colors.white.withValues(alpha: 0.16),
-                            thumbColor: Colors.white,
+                            inactiveTrackColor: inactiveTrackColor,
+                            thumbColor: isDark ? Colors.white : theme.accentColor,
                             thumbShape: const RoundSliderThumbShape(
                               enabledThumbRadius: 4.8,
                             ),
@@ -888,7 +1008,7 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                       Text(
                         _formatDurationMs(snap.durationMs),
                         style: TextStyle(
-                          color: Colors.white.withValues(alpha: 0.6),
+                          color: mutedTextColor,
                           fontSize: 10,
                           fontFeatures: const [FontFeature.tabularFigures()],
                         ),
@@ -918,7 +1038,7 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                           : Icons.favorite_border_rounded,
                       color: snap.isFavorite
                           ? const Color(0xFFEF4444)
-                          : Colors.white70,
+                          : secondaryTextColor,
                       size: 20,
                     ),
                     onPressed: () => player.toggleFavorite(track.id, track),
@@ -931,9 +1051,9 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                         padding: EdgeInsets.zero,
                         constraints:
                             const BoxConstraints(minWidth: 38, minHeight: 38),
-                        icon: const Icon(
+                        icon: Icon(
                           Icons.skip_previous_rounded,
-                          color: Colors.white,
+                          color: primaryTextColor,
                           size: 24,
                         ),
                         onPressed: () => player.previous(),
@@ -957,13 +1077,25 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                               ),
                             ],
                           ),
-                          child: Icon(
-                            snap.isPlaying
-                                ? Icons.pause_rounded
-                                : Icons.play_arrow_rounded,
-                            color: Colors.white,
-                            size: 22,
-                          ),
+                          child: snap.isLoadingTrack
+                              ? const Center(
+                                  child: SizedBox(
+                                    width: 17,
+                                    height: 17,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                          Colors.white),
+                                    ),
+                                  ),
+                                )
+                              : Icon(
+                                  snap.isPlaying
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded,
+                                  color: Colors.white,
+                                  size: 22,
+                                ),
                         ),
                       ),
                       const SizedBox(width: 8),
@@ -972,9 +1104,9 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                         padding: EdgeInsets.zero,
                         constraints:
                             const BoxConstraints(minWidth: 38, minHeight: 38),
-                        icon: const Icon(
+                        icon: Icon(
                           Icons.skip_next_rounded,
-                          color: Colors.white,
+                          color: primaryTextColor,
                           size: 24,
                         ),
                         onPressed: () => player.next(),
@@ -986,9 +1118,9 @@ class _MellowDynamicIslandOverlayState extends State<MellowDynamicIslandOverlay>
                     padding: EdgeInsets.zero,
                     constraints:
                         const BoxConstraints(minWidth: 36, minHeight: 36),
-                    icon: const Icon(
+                    icon: Icon(
                       Icons.keyboard_arrow_up_rounded,
-                      color: Colors.white70,
+                      color: secondaryTextColor,
                       size: 22,
                     ),
                     tooltip: '收起',

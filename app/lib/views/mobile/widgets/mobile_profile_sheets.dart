@@ -9,11 +9,13 @@ import '../../../core/sources/lx_source_model.dart';
 import '../../../core/storage/storage_service.dart';
 import '../../../core/sync/sync_data_model.dart';
 import '../../../core/sync/webdav_sync_service.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
 import '../../common/modals.dart';
+import 'mobile_confirm_dialog.dart';
 
 /// 系统灵动岛 / 澎湃超级岛 / 原子岛权限检测与一键设置卡片
 class MobileSystemIslandStatusCard extends StatefulWidget {
@@ -88,10 +90,10 @@ class _MobileSystemIslandStatusCardState
       if (mounted) {
         setState(() => _hasNotificationPermission = granted);
         if (granted != true) {
-          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-            const SnackBar(
-              content: Text('未获得系统通知授权，可点击「系统设置」手动开启媒体通知权限'),
-            ),
+          showMellowToast(
+            context,
+            '未获得系统通知授权，可点击「系统设置」手动开启媒体通知权限',
+            icon: Icons.notifications_none_rounded,
           );
         }
       }
@@ -105,56 +107,29 @@ class _MobileSystemIslandStatusCardState
       await _androidAudioChannel.invokeMethod<bool>('openNotificationSettings');
     } catch (_) {
       if (mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          const SnackBar(content: Text('当前环境无法拉起系统通知设置面板')),
+        showMellowToast(
+          context,
+          '当前环境无法拉起系统通知设置面板',
+          icon: Icons.settings_outlined,
         );
       }
     }
   }
 
   void _showIslandGuideDialog(BuildContext context) {
-    final theme = context.read<ThemeProvider>();
-    showDialog<void>(
-      context: context,
-      builder: (dlgCtx) => AlertDialog(
-        title: const Text('系统灵动岛 / 超级岛开启指南'),
-        content: SingleChildScrollView(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text(
-                '1. 小米澎湃 OS（HyperOS 超级岛）：\n'
-                '• 开启本应用「通知权限」及「锁屏通知 / 焦点通知」权限；\n'
-                '• 播放音乐并按返回键或切换后台，即可实时触发澎湃焦点超级岛胶囊与歌词联动。\n\n'
-                '2. vivo OriginOS（原子岛）/ ColorOS（流体云）：\n'
-                '• 确保「允许通知」处于开启状态，并在多任务栏为润音加锁防后台清理。\n\n'
-                '3. Apple iOS（Dynamic Island）：\n'
-                '• 系统原生自动接入 MediaSession / Now Playing 控制中心与灵动岛显示。',
-                style: TextStyle(
-                  fontSize: 13,
-                  color: theme.textSecondary,
-                  height: 1.5,
-                ),
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          if (_isAndroid)
-            TextButton(
-              onPressed: () {
-                Navigator.of(dlgCtx).pop();
-                _openNotificationSettings();
-              },
-              child: const Text('前往系统设置'),
-            ),
-          TextButton(
-            onPressed: () => Navigator.of(dlgCtx).pop(),
-            child: const Text('知道了'),
-          ),
-        ],
-      ),
+    showMobileInfoDialog(
+      context,
+      title: '系统灵动岛 / 超级岛开启指南',
+      icon: Icons.help_outline_rounded,
+      body: '1. 小米澎湃 OS（HyperOS 超级岛）：\n'
+          '• 开启本应用「通知权限」及「锁屏通知 / 焦点通知」权限；\n'
+          '• 播放音乐并按返回键或切换后台，即可实时触发澎湃焦点超级岛胶囊与歌词联动。\n\n'
+          '2. vivo OriginOS（原子岛）/ ColorOS（流体云）：\n'
+          '• 确保「允许通知」处于开启状态，并在多任务栏为润音加锁防后台清理。\n\n'
+          '3. Apple iOS（Dynamic Island）：\n'
+          '• 系统原生自动接入 MediaSession / Now Playing 控制中心与灵动岛显示。',
+      secondaryActionText: _isAndroid ? '前往系统设置' : null,
+      onSecondaryAction: _isAndroid ? _openNotificationSettings : null,
     );
   }
 
@@ -177,8 +152,8 @@ class _MobileSystemIslandStatusCardState
         statusDesc = '已接入澎湃超级岛 / 原子岛焦点媒体通知，退后台可保活上岛';
         statusColor = const Color(0xFF10B981);
       } else if (_hasNotificationPermission == false) {
-        statusTitle = '系统通知权限未开启（超级岛受限）';
-        statusDesc = '需授权通知权限，才可在退后台时显示超级岛与锁屏控制';
+        statusTitle = '系统媒体超级岛已就绪（锁屏/退后台可上岛）';
+        statusDesc = '开启通知权限可额外启用状态栏歌词';
         statusColor = const Color(0xFFF59E0B);
       } else {
         statusTitle = '系统媒体控制通道已就绪';
@@ -232,7 +207,7 @@ class _MobileSystemIslandStatusCardState
                   children: [
                     Text(
                       statusTitle,
-                      maxLines: 1,
+                      maxLines: 2,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontWeight: FontWeight.bold,
@@ -627,12 +602,11 @@ Future<void> triggerMobileWebDavQuickSync(BuildContext context) async {
 
   final player = context.read<AudioPlayerService>();
   final eq = context.read<EqualizerManager>();
-  final messenger = ScaffoldMessenger.maybeOf(context);
-  messenger?.showSnackBar(
-    const SnackBar(
-      content: Text('正在与 WebDAV 云端同步曲库快照...'),
-      duration: Duration(seconds: 2),
-    ),
+  showMellowToast(
+    context,
+    '正在与 WebDAV 云端同步曲库快照...',
+    duration: const Duration(seconds: 2),
+    icon: Icons.cloud_sync_rounded,
   );
 
   final service = WebDavSyncService(config: config);
@@ -645,19 +619,21 @@ Future<void> triggerMobileWebDavQuickSync(BuildContext context) async {
         player: player,
         eqManager: eq,
       );
-      messenger?.hideCurrentSnackBar();
-      messenger?.showSnackBar(
-        SnackBar(
-          content: Text(
-            'WebDAV 同步成功！合并 ${res.snapshot!.favorites.length} 首红心、${res.snapshot!.playlists.length} 个歌单',
-          ),
-        ),
-      );
+      if (context.mounted) {
+        showMellowToast(
+          context,
+          'WebDAV 同步成功！合并 ${res.snapshot!.favorites.length} 首红心、${res.snapshot!.playlists.length} 个歌单',
+          icon: Icons.cloud_done_rounded,
+        );
+      }
     } else {
-      messenger?.hideCurrentSnackBar();
-      messenger?.showSnackBar(
-        SnackBar(content: Text('WebDAV 同步失败: ${res.message}')),
-      );
+      if (context.mounted) {
+        showMellowToast(
+          context,
+          'WebDAV 同步失败: ${res.message}',
+          isError: true,
+        );
+      }
     }
   } finally {
     service.dispose();

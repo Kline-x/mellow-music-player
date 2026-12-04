@@ -13,6 +13,7 @@ import '../../core/storage/storage_service.dart';
 import '../../core/sync/webdav_sync_service.dart';
 import '../../design_system/mellow_image.dart';
 import '../../design_system/mellow_logo.dart';
+import '../../design_system/mellow_toast.dart';
 import '../../design_system/soft_button.dart';
 import '../../design_system/soft_card.dart';
 import '../../design_system/theme_provider.dart';
@@ -51,42 +52,47 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
   }
 
   Future<void> _initCuratedPlaylists() async {
+    final hotCover =
+        toplistHotTracks.isNotEmpty ? toplistHotTracks.first.coverUrl : '';
+    final newCover =
+        toplistNewTracks.isNotEmpty ? toplistNewTracks.first.coverUrl : '';
+    final originCover =
+        toplistOriginTracks.isNotEmpty ? toplistOriginTracks.first.coverUrl : '';
+    final surgeCover =
+        toplistSurgeTracks.isNotEmpty ? toplistSurgeTracks.first.coverUrl : '';
+
     final mockFallback = [
       ImportedPlaylist(
         id: 'netease_3778678',
         title: '云音乐热歌榜 · 甄选精选集',
-        coverUrl:
-            'https://p1.music.126.net/GhhuF6Ep5Tq9IEvLndCN6w==/18708190348409091.jpg',
+        coverUrl: hotCover,
         description: '全网超高人气的甄选流行歌曲，随旋律开启沉浸心流',
         trackCount: 200,
-        tracks: getAllKnownTracks(),
+        tracks: List<Track>.from(toplistHotTracks),
       ),
       ImportedPlaylist(
         id: 'netease_3779629',
         title: '新歌风向标 · 官方新碟首发',
-        coverUrl:
-            'https://p1.music.126.net/N2HO5xfYEqyvEiqJvAueQQ==/18740076185638788.jpg',
+        coverUrl: newCover,
         description: '甄选每周最新华语高保真单曲与原创佳作',
         trackCount: 100,
-        tracks: getAllKnownTracks().reversed.toList(),
+        tracks: List<Track>.from(toplistNewTracks),
       ),
       ImportedPlaylist(
         id: 'netease_2884035',
         title: '宝藏原创榜 · 独立声学精粹',
-        coverUrl:
-            'https://p1.music.126.net/sBzD11nforcuh1jdLSgX7g==/18740076185638788.jpg',
+        coverUrl: originCover,
         description: '挖掘极具生命力的小众优质旋律与好声音',
         trackCount: 100,
-        tracks: getAllKnownTracks(),
+        tracks: List<Track>.from(toplistOriginTracks),
       ),
       ImportedPlaylist(
         id: 'netease_19723756',
         title: '官方飙升榜 · 今日潮流热浪',
-        coverUrl:
-            'https://p1.music.126.net/DrrB9-Kq-4bKHgU4s_kOyw==/18740076185638788.jpg',
+        coverUrl: surgeCover,
         description: '100首每日急速上升的潜质金曲与爆款',
         trackCount: 98,
-        tracks: getAllKnownTracks(),
+        tracks: List<Track>.from(toplistSurgeTracks),
       ),
     ];
 
@@ -148,7 +154,9 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
             _buildSearchPill(context),
             const SizedBox(height: 20),
             _buildKingKongSection(context),
-            const SizedBox(height: 26),
+            const SizedBox(height: 18),
+            _buildPersonalFmEntry(context),
+            const SizedBox(height: 22),
             _buildDailyRecommendSection(context),
             const SizedBox(height: 26),
             _buildCuratedPlaylistsSection(context),
@@ -213,23 +221,27 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
                 ),
               ),
               const SizedBox(width: 10),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: BoxDecoration(
-                    border: Border.all(
-                      color: theme.accentColor.withValues(alpha: 0.3),
-                      width: 1.2,
-                    ),
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: const MellowImage(
-                    url:
-                        'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
+              GestureDetector(
+                key: const Key('discover_avatar_to_profile'),
+                onTap: () => MobileShellNavScope.maybeOf(context)?.switchTab?.call(3),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(12),
+                  child: Container(
                     width: 36,
                     height: 36,
+                    decoration: BoxDecoration(
+                      border: Border.all(
+                        color: theme.accentColor.withValues(alpha: 0.3),
+                        width: 1.2,
+                      ),
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                    child: const MellowImage(
+                      url:
+                          'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
+                      width: 36,
+                      height: 36,
+                    ),
                   ),
                 ),
               ),
@@ -264,7 +276,7 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
             const SizedBox(width: 10),
             Expanded(
               child: Text(
-                '搜索歌曲、歌手、专辑、播客...',
+                '搜索歌曲、歌手、专辑...',
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -394,6 +406,122 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
               fontSize: 11,
               fontWeight: FontWeight.w600,
               color: theme.textPrimary,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// 私人漫游 FM 快捷入口卡片
+  Widget _buildPersonalFmEntry(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final isDark = theme.isDarkMode;
+
+    return SoftCard(
+      key: const Key('mobile_discover_fm_entry'),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      borderRadius: MellowRadii.borderR20,
+      onTap: () => widget.onNavigatePage('fm'),
+      child: Row(
+        children: [
+          Container(
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                colors: [
+                  theme.accentColor,
+                  theme.accentColor.withValues(alpha: 0.72),
+                ],
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+              ),
+              borderRadius: BorderRadius.circular(13),
+              boxShadow: [
+                BoxShadow(
+                  color: theme.accentColor.withValues(alpha: isDark ? 0.3 : 0.24),
+                  blurRadius: 8,
+                  offset: const Offset(0, 3),
+                ),
+              ],
+            ),
+            child: const Icon(
+              Icons.podcasts_rounded,
+              color: Colors.white,
+              size: 22,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Text(
+                      '私人漫游 FM',
+                      style: TextStyle(
+                        fontSize: 14,
+                        fontWeight: FontWeight.w800,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 6, vertical: 1.5),
+                      decoration: BoxDecoration(
+                        color: theme.accentColor.withValues(alpha: 0.12),
+                        borderRadius: MellowRadii.borderPill,
+                      ),
+                      child: Text(
+                        '无线漫游',
+                        style: TextStyle(
+                          fontSize: 9.5,
+                          fontWeight: FontWeight.bold,
+                          color: theme.accentColor,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  '根据你的音乐品味实时推荐心动好歌',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    color: theme.textMuted,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 8),
+          Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+            decoration: BoxDecoration(
+              color: theme.accentColor.withValues(alpha: 0.12),
+              borderRadius: MellowRadii.borderPill,
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Icon(Icons.play_arrow_rounded,
+                    size: 16, color: theme.accentColor),
+                const SizedBox(width: 2),
+                Text(
+                  '开启',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.bold,
+                    color: theme.accentColor,
+                  ),
+                ),
+              ],
             ),
           ),
         ],
@@ -1867,12 +1995,11 @@ class MobileLibraryTab extends StatelessWidget {
                         player.playPlaylist(player.favoriteTracks,
                             startIndex: 0);
                       } else {
-                        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                          const SnackBar(
-                            content: Text('暂无收藏歌曲，快去探索并添加心动单曲吧'),
-                            duration: Duration(seconds: 1),
-                            behavior: SnackBarBehavior.floating,
-                          ),
+                        showMellowToast(
+                          context,
+                          '暂无收藏歌曲，快去探索并添加心动单曲吧',
+                          duration: const Duration(seconds: 1),
+                          icon: Icons.favorite_border_rounded,
                         );
                       }
                     },
@@ -2087,8 +2214,10 @@ class MobileLibraryTab extends StatelessWidget {
                               _openPlaylistDetail(context, pl);
                             } else if (action == 'delete') {
                               player.deletePlaylist(pl.id);
-                              ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-                                SnackBar(content: Text('已删除歌单「${pl.title}」')),
+                              showMellowToast(
+                                context,
+                                '已删除歌单「${pl.title}」',
+                                icon: Icons.delete_outline_rounded,
                               );
                             }
                           },
@@ -2540,30 +2669,51 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                 mainAxisAlignment: MainAxisAlignment.spaceAround,
                 children: AccentColorType.values.map((type) {
                   final isSelected = theme.accentType == type;
+                  final swatchColor = type.getColor(isDark);
                   return GestureDetector(
                     onTap: () => theme.setAccentType(type),
-                    child: Container(
-                      width: 40,
-                      height: 40,
+                    child: AnimatedContainer(
+                      duration: const Duration(milliseconds: 180),
+                      padding: EdgeInsets.all(isSelected ? 3 : 0),
                       decoration: BoxDecoration(
-                        color: type.getColor(isDark),
                         shape: BoxShape.circle,
+                        // 亮色模式双层高对比外环防隐身
                         border: Border.all(
-                          color: isSelected ? Colors.white : Colors.transparent,
-                          width: 2.5,
+                          color: isSelected
+                              ? (isDark
+                                  ? Colors.white.withValues(alpha: 0.92)
+                                  : swatchColor.withValues(alpha: 0.92))
+                              : Colors.transparent,
+                          width: 2.0,
                         ),
-                        boxShadow: [
-                          BoxShadow(
-                              color: type
-                                  .getColor(isDark)
-                                  .withValues(alpha: 0.35),
-                              blurRadius: 8),
-                        ],
                       ),
-                      child: isSelected
-                          ? const Icon(Icons.check,
-                              color: Colors.white, size: 20)
-                          : null,
+                      child: Container(
+                        width: isSelected ? 36 : 40,
+                        height: isSelected ? 36 : 40,
+                        decoration: BoxDecoration(
+                          color: swatchColor,
+                          shape: BoxShape.circle,
+                          border: Border.all(
+                            color: isSelected
+                                ? Colors.white
+                                : (isDark
+                                    ? Colors.white.withValues(alpha: 0.14)
+                                    : Colors.black.withValues(alpha: 0.08)),
+                            width: isSelected ? 2.0 : 1.0,
+                          ),
+                          boxShadow: [
+                            BoxShadow(
+                              color: swatchColor
+                                  .withValues(alpha: isSelected ? 0.42 : 0.25),
+                              blurRadius: isSelected ? 10 : 6,
+                            ),
+                          ],
+                        ),
+                        child: isSelected
+                            ? const Icon(Icons.check,
+                                color: Colors.white, size: 19)
+                            : null,
+                      ),
                     ),
                   );
                 }).toList(),
@@ -2583,7 +2733,6 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                 onTap: _isCheckingUpdateMobile
                     ? null
                     : () async {
-                        final messenger = ScaffoldMessenger.maybeOf(context);
                         setTileState(() => _isCheckingUpdateMobile = true);
                         try {
                           final service = VersionCheckService();
@@ -2592,29 +2741,18 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                           if (newVersion != null) {
                             await UpdateDialog.show(context, newVersion);
                           } else {
-                            messenger?.showSnackBar(
-                              SnackBar(
-                                content: Text(
-                                    '已是最新版本 (v${service.currentVersionName})'),
-                                behavior: SnackBarBehavior.floating,
-                                margin:
-                                    const EdgeInsets.fromLTRB(16, 0, 16, 85),
-                                shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14)),
-                              ),
+                            showMellowToast(
+                              context,
+                              '已是最新版本 (v${service.currentVersionName})',
+                              icon: Icons.verified_rounded,
                             );
                           }
                         } catch (e) {
                           if (context.mounted) {
-                            messenger?.showSnackBar(
-                              SnackBar(
-                                content: Text('检查更新失败: $e'),
-                                behavior: SnackBarBehavior.floating,
-                                margin:
-                                    const EdgeInsets.fromLTRB(16, 0, 16, 85),
-                                shape: RoundedRectangleBorder(
-                                    borderRadius: BorderRadius.circular(14)),
-                              ),
+                            showMellowToast(
+                              context,
+                              '检查更新失败: $e',
+                              isError: true,
                             );
                           }
                         } finally {

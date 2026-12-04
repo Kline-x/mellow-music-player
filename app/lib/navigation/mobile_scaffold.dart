@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:ui';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -10,6 +11,7 @@ import '../core/sync/lan_sync_service.dart';
 import '../core/sync/sync_data_model.dart';
 import '../design_system/acoustic_mesh_glow.dart';
 import '../design_system/mellow_image.dart';
+import '../design_system/mellow_toast.dart';
 import '../design_system/theme_provider.dart';
 import '../design_system/tokens.dart';
 import '../views/mobile/mobile_pages.dart';
@@ -54,14 +56,11 @@ class _MobileScaffoldState extends State<MobileScaffold> {
       final merged = local.merge(incoming);
       await SyncSnapshot.applyToAppState(merged, player: player, eqManager: eq);
       if (mounted) {
-        ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          SnackBar(
-            content: Text(
-              '收到局域网设备无线快照！已智能合并 ${merged.favorites.length} 首红心、${merged.playlists.length} 个歌单',
-            ),
-            backgroundColor: Colors.teal.shade700,
-          ),
+        showMellowToast(
+          context,
+          '收到局域网设备无线快照！已智能合并 ${merged.favorites.length} 首红心、${merged.playlists.length} 个歌单',
+          icon: Icons.cell_tower_rounded,
+          duration: const Duration(seconds: 3),
         );
         setState(() {});
       }
@@ -109,6 +108,14 @@ class _MobileScaffoldState extends State<MobileScaffold> {
       if (_subPageStack.isNotEmpty) {
         _subPageStack.removeLast();
       }
+    });
+  }
+
+  void _switchRootTab(int tabIndex) {
+    MellowDynamicIslandController.collapse();
+    setState(() {
+      _currentTab = tabIndex.clamp(0, 3);
+      _subPageStack.clear();
     });
   }
 
@@ -231,6 +238,21 @@ class _MobileScaffoldState extends State<MobileScaffold> {
               builder: (context, playerMeta, _) {
                 final bool hasFloatingDynamicIsland =
                     islandEnabled && playerMeta.hasTrack;
+                final bool hasMiniPlayer =
+                    playerMeta.hasTrack && !isPersonalFmActive;
+                final bool hasBottomNav = !hasSubPage;
+                final bool isKeyboardOpen =
+                    MediaQuery.viewInsetsOf(context).bottom > 0;
+                final double toastAvoidanceOffset;
+                if (hasMiniPlayer && hasBottomNav) {
+                  toastAvoidanceOffset = 154.0 + viewPaddingBottom;
+                } else if (hasMiniPlayer) {
+                  toastAvoidanceOffset = 94.0 + viewPaddingBottom;
+                } else if (hasBottomNav) {
+                  toastAvoidanceOffset = 84.0 + viewPaddingBottom;
+                } else {
+                  toastAvoidanceOffset = 24.0 + viewPaddingBottom;
+                }
                 final bool isAndroidBackgroundKeepAlive = !kIsWeb &&
                     defaultTargetPlatform == TargetPlatform.android &&
                     !hasSubPage &&
@@ -257,12 +279,18 @@ class _MobileScaffoldState extends State<MobileScaffold> {
                         _moveAndroidTaskToBack();
                       }
                     },
-                    child: MobileShellNavScope(
-                      pushRoute: _pushRoute,
-                      popRoute: _popSubPage,
-                      openFullPlayer: _openFullPlayerSheet,
-                      hasFloatingDynamicIsland: hasFloatingDynamicIsland,
-                      child: Scaffold(
+                    child: MellowToastAvoidanceScope(
+                      bottomAvoidanceOffset: toastAvoidanceOffset,
+                      hasBottomNav: hasBottomNav,
+                      hasMiniPlayer: hasMiniPlayer,
+                      child: MobileShellNavScope(
+                        pushRoute: _pushRoute,
+                        popRoute: _popSubPage,
+                        openFullPlayer: _openFullPlayerSheet,
+                        hasFloatingDynamicIsland: hasFloatingDynamicIsland,
+                        isAtRootTab: !hasSubPage,
+                        switchTab: _switchRootTab,
+                        child: Scaffold(
                         resizeToAvoidBottomInset: false,
                         backgroundColor: theme.canvasColor,
                         body: Stack(
@@ -355,6 +383,66 @@ class _MobileScaffoldState extends State<MobileScaffold> {
                                 ),
                               ),
 
+                            // 3.5. 顶部柔和状态栏渐变罩 & 底部 36dp 画布渐隐遮罩层（彻底防透字穿缝与文字重叠）
+                            Positioned(
+                              top: 0,
+                              left: 0,
+                              right: 0,
+                              height: MediaQuery.viewPaddingOf(context).top +
+                                  (hasFloatingDynamicIsland ? 44.0 : 18.0),
+                              child: IgnorePointer(
+                                child: DecoratedBox(
+                                  decoration: BoxDecoration(
+                                    gradient: LinearGradient(
+                                      begin: Alignment.topCenter,
+                                      end: Alignment.bottomCenter,
+                                      colors: [
+                                        theme.canvasColor
+                                            .withValues(alpha: 0.90),
+                                        theme.canvasColor
+                                            .withValues(alpha: 0.45),
+                                        theme.canvasColor.withValues(alpha: 0.0),
+                                      ],
+                                      stops: const [0.0, 0.55, 1.0],
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (!isKeyboardOpen)
+                              Positioned(
+                                left: 0,
+                                right: 0,
+                                bottom: 0,
+                                height: (hasBottomNav
+                                        ? 100.0
+                                        : (hasMiniPlayer ? 76.0 : 36.0)) +
+                                    viewPaddingBottom,
+                                child: IgnorePointer(
+                                  child: DecoratedBox(
+                                    decoration: BoxDecoration(
+                                      gradient: LinearGradient(
+                                        begin: Alignment.bottomCenter,
+                                        end: Alignment.topCenter,
+                                        colors: [
+                                          theme.canvasColor
+                                              .withValues(alpha: 0.94),
+                                          theme.canvasColor
+                                              .withValues(alpha: 0.72),
+                                          theme.canvasColor
+                                              .withValues(alpha: 0.0),
+                                        ],
+                                        stops: hasBottomNav
+                                            ? const [0.0, 0.64, 1.0]
+                                            : (hasMiniPlayer
+                                                ? const [0.0, 0.52, 1.0]
+                                                : const [0.0, 0.35, 1.0]),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+
                             // 4. 底部悬浮毛玻璃迷你播放条（私人 FM 页面自动隐藏防重复）
                             _MobileFloatingMiniPlayer(
                               bottom: (hasSubPage ? 16.0 : 72.0) +
@@ -385,7 +473,8 @@ class _MobileScaffoldState extends State<MobileScaffold> {
                       ),
                     ),
                   ),
-                );
+                ),
+              );
               },
             );
           },
@@ -405,27 +494,35 @@ class _MobileScaffoldState extends State<MobileScaffold> {
       left: 0,
       right: 0,
       bottom: 0,
-      child: Container(
-        padding: EdgeInsets.only(bottom: bottomInset),
-        decoration: BoxDecoration(
-          color: MellowColors.canvas(isDark).withValues(alpha: 0.92),
-          border: Border(
-            top: BorderSide(
-              color: theme.borderColor.withValues(alpha: 0.5),
-              width: 0.8,
+      child: ClipRect(
+        child: BackdropFilter(
+          filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+          child: Container(
+            padding: EdgeInsets.only(bottom: bottomInset),
+            decoration: BoxDecoration(
+              color: MellowColors.canvas(isDark)
+                  .withValues(alpha: isDark ? 0.78 : 0.84),
+              border: Border(
+                top: BorderSide(
+                  color: isDark
+                      ? Colors.white.withValues(alpha: 0.08)
+                      : MellowColors.borderLight.withValues(alpha: 0.85),
+                  width: 0.8,
+                ),
+              ),
             ),
-          ),
-        ),
-        child: SizedBox(
-          height: 64,
-          child: Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
-            children: [
-              _buildTabButton(0, '发现', Icons.explore_rounded, theme),
-              _buildTabButton(1, '探索', Icons.grid_view_rounded, theme),
-              _buildTabButton(2, '资料库', Icons.library_music_rounded, theme),
-              _buildTabButton(3, '我的', Icons.person_rounded, theme),
-            ],
+            child: SizedBox(
+              height: 64,
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceAround,
+                children: [
+                  _buildTabButton(0, '发现', Icons.explore_rounded, theme),
+                  _buildTabButton(1, '探索', Icons.grid_view_rounded, theme),
+                  _buildTabButton(2, '资料库', Icons.library_music_rounded, theme),
+                  _buildTabButton(3, '我的', Icons.person_rounded, theme),
+                ],
+              ),
+            ),
           ),
         ),
       ),
@@ -506,6 +603,7 @@ class _MobileFloatingMiniPlayer extends StatelessWidget {
         ({
           Track? track,
           bool isPlaying,
+          bool isLoadingTrack,
           bool isFav,
           int durationMs,
         })>(
@@ -514,6 +612,7 @@ class _MobileFloatingMiniPlayer extends StatelessWidget {
         return (
           track: t,
           isPlaying: p.isPlaying,
+          isLoadingTrack: p.isLoadingTrack,
           isFav: t != null && p.isFavorite(t.id),
           durationMs: p.duration.inMilliseconds,
         );
@@ -521,6 +620,7 @@ class _MobileFloatingMiniPlayer extends StatelessWidget {
       builder: (context, snap, _) {
         final track = snap.track;
         if (track == null) return const SizedBox.shrink();
+        final isDark = theme.isDarkMode;
 
         return Positioned(
           left: 14,
@@ -544,153 +644,181 @@ class _MobileFloatingMiniPlayer extends StatelessWidget {
                 player.previous();
               }
             },
-            child: Container(
-              clipBehavior: Clip.antiAlias,
+            child: DecoratedBox(
               decoration: BoxDecoration(
-                color: theme.cardColor.withValues(alpha: 0.95),
                 borderRadius: BorderRadius.circular(26),
-                border: Border.all(
-                  color: theme.borderColor.withValues(alpha: 0.6),
-                  width: 0.8,
-                ),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black
-                        .withValues(alpha: theme.isDarkMode ? 0.35 : 0.1),
-                    blurRadius: 18,
-                    offset: const Offset(0, 6),
-                  ),
-                ],
+                boxShadow: isDark
+                    ? MellowShadows.floatingPillDark
+                    : [
+                        BoxShadow(
+                          color: Colors.black.withValues(alpha: 0.10),
+                          blurRadius: 18,
+                          offset: const Offset(0, 6),
+                        ),
+                      ],
               ),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  // 2px 极细进度条仅局部监听 positionListenable
-                  ValueListenableBuilder<Duration>(
-                    valueListenable: player.positionListenable,
-                    builder: (context, pos, _) {
-                      final totalMs = snap.durationMs;
-                      final currMs = pos.inMilliseconds;
-                      final progress = (totalMs > 0)
-                          ? (currMs / totalMs).clamp(0.0, 1.0)
-                          : 0.0;
-                      return SizedBox(
-                        height: 2.2,
-                        child: LinearProgressIndicator(
-                          value: progress,
-                          backgroundColor:
-                              theme.borderColor.withValues(alpha: 0.3),
-                          valueColor:
-                              AlwaysStoppedAnimation<Color>(theme.accentColor),
-                        ),
-                      );
-                    },
-                  ),
-                  Padding(
-                    padding:
-                        const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
-                    child: Row(
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(26),
+                child: BackdropFilter(
+                  filter: ImageFilter.blur(sigmaX: 18, sigmaY: 18),
+                  child: Container(
+                    decoration: BoxDecoration(
+                      color: theme.cardColor
+                          .withValues(alpha: isDark ? 0.78 : 0.85),
+                      borderRadius: BorderRadius.circular(26),
+                      border: Border.all(
+                        color: isDark
+                            ? Colors.white.withValues(alpha: 0.12)
+                            : MellowColors.borderLight.withValues(alpha: 0.85),
+                        width: 0.9,
+                      ),
+                    ),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
-                        MellowImage(
-                          url: track.coverUrl,
-                          width: 38,
-                          height: 38,
-                          borderRadius: BorderRadius.circular(10),
+                        // 2px 极细进度条仅局部监听 positionListenable
+                        ValueListenableBuilder<Duration>(
+                          valueListenable: player.positionListenable,
+                          builder: (context, pos, _) {
+                            final totalMs = snap.durationMs;
+                            final currMs = pos.inMilliseconds;
+                            final progress = (totalMs > 0)
+                                ? (currMs / totalMs).clamp(0.0, 1.0)
+                                : 0.0;
+                            return SizedBox(
+                              height: 2.2,
+                              child: LinearProgressIndicator(
+                                value: progress,
+                                backgroundColor:
+                                    theme.borderColor.withValues(alpha: 0.3),
+                                valueColor: AlwaysStoppedAnimation<Color>(
+                                    theme.accentColor),
+                              ),
+                            );
+                          },
                         ),
-                        const SizedBox(width: 10),
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            mainAxisSize: MainAxisSize.min,
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 10, vertical: 7),
+                          child: Row(
                             children: [
-                              Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      track.title,
+                              MellowImage(
+                                url: track.coverUrl,
+                                width: 38,
+                                height: 38,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              const SizedBox(width: 10),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Flexible(
+                                          child: Text(
+                                            track.title,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontWeight: FontWeight.bold,
+                                              fontSize: 13,
+                                              color: theme.textPrimary,
+                                            ),
+                                          ),
+                                        ),
+                                        if (isPreviewTrack(track)) ...[
+                                          const SizedBox(width: 5),
+                                          const MobilePreviewBadge(),
+                                        ],
+                                      ],
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      track.artist,
                                       maxLines: 1,
                                       overflow: TextOverflow.ellipsis,
                                       style: TextStyle(
-                                        fontWeight: FontWeight.bold,
-                                        fontSize: 13,
-                                        color: theme.textPrimary,
+                                        fontSize: 11,
+                                        color: theme.textMuted,
                                       ),
                                     ),
-                                  ),
-                                  if (isPreviewTrack(track)) ...[
-                                    const SizedBox(width: 5),
-                                    const MobilePreviewBadge(),
                                   ],
-                                ],
-                              ),
-                              const SizedBox(height: 2),
-                              Text(
-                                track.artist,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: theme.textMuted,
                                 ),
+                              ),
+                              // 传入完整 Track 实体收藏
+                              IconButton(
+                                key: const Key('mini_player_fav_button'),
+                                icon: Icon(
+                                  snap.isFav
+                                      ? Icons.favorite_rounded
+                                      : Icons.favorite_border_rounded,
+                                  color: snap.isFav
+                                      ? const Color(0xFFEF4444)
+                                      : theme.textMuted,
+                                  size: 20,
+                                ),
+                                onPressed: () =>
+                                    player.toggleFavorite(track.id, track),
+                                visualDensity: VisualDensity.compact,
+                              ),
+                              GestureDetector(
+                                key: const Key('mini_player_play_button'),
+                                onTap: () => player.togglePlay(),
+                                child: Container(
+                                  width: 34,
+                                  height: 34,
+                                  decoration: BoxDecoration(
+                                    color: theme.accentColor,
+                                    shape: BoxShape.circle,
+                                    boxShadow: [
+                                      BoxShadow(
+                                        color: theme.accentColor
+                                            .withValues(alpha: 0.4),
+                                        blurRadius: 6,
+                                        offset: const Offset(0, 2),
+                                      ),
+                                    ],
+                                  ),
+                                  child: snap.isLoadingTrack
+                                      ? const Center(
+                                          child: SizedBox(
+                                            width: 16,
+                                            height: 16,
+                                            child: CircularProgressIndicator(
+                                              strokeWidth: 2,
+                                              valueColor:
+                                                  AlwaysStoppedAnimation<Color>(
+                                                      Colors.white),
+                                            ),
+                                          ),
+                                        )
+                                      : Icon(
+                                          snap.isPlaying
+                                              ? Icons.pause_rounded
+                                              : Icons.play_arrow_rounded,
+                                          color: Colors.white,
+                                          size: 20,
+                                        ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              IconButton(
+                                key: const Key('mini_player_next_button'),
+                                icon: const Icon(Icons.skip_next_rounded,
+                                    size: 22),
+                                color: theme.textSecondary,
+                                onPressed: () => player.next(),
+                                visualDensity: VisualDensity.compact,
                               ),
                             ],
                           ),
                         ),
-                        // 传入完整 Track 实体收藏
-                        IconButton(
-                          key: const Key('mini_player_fav_button'),
-                          icon: Icon(
-                            snap.isFav
-                                ? Icons.favorite_rounded
-                                : Icons.favorite_border_rounded,
-                            color: snap.isFav
-                                ? const Color(0xFFEF4444)
-                                : theme.textMuted,
-                            size: 20,
-                          ),
-                          onPressed: () =>
-                              player.toggleFavorite(track.id, track),
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        GestureDetector(
-                          key: const Key('mini_player_play_button'),
-                          onTap: () => player.togglePlay(),
-                          child: Container(
-                            width: 34,
-                            height: 34,
-                            decoration: BoxDecoration(
-                              color: theme.accentColor,
-                              shape: BoxShape.circle,
-                              boxShadow: [
-                                BoxShadow(
-                                  color:
-                                      theme.accentColor.withValues(alpha: 0.4),
-                                  blurRadius: 6,
-                                  offset: const Offset(0, 2),
-                                ),
-                              ],
-                            ),
-                            child: Icon(
-                              snap.isPlaying
-                                  ? Icons.pause_rounded
-                                  : Icons.play_arrow_rounded,
-                              color: Colors.white,
-                              size: 20,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 4),
-                        IconButton(
-                          key: const Key('mini_player_next_button'),
-                          icon: const Icon(Icons.skip_next_rounded, size: 22),
-                          color: theme.textSecondary,
-                          onPressed: () => player.next(),
-                          visualDensity: VisualDensity.compact,
-                        ),
                       ],
                     ),
                   ),
-                ],
+                ),
               ),
             ),
           ),
@@ -700,7 +828,7 @@ class _MobileFloatingMiniPlayer extends StatelessWidget {
   }
 }
 
-/// 独立局部订阅的全局悬浮播放通知胶囊
+/// 独立局部订阅的全局悬浮播放通知胶囊（自适应亮暗的柔和警示卡）
 class _MobilePlaybackNoticeBanner extends StatelessWidget {
   final bool hasFloatingDynamicIsland;
   final bool hasSubPage;
@@ -713,6 +841,10 @@ class _MobilePlaybackNoticeBanner extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final player = context.read<AudioPlayerService>();
+    final theme = context.watch<ThemeProvider>();
+    final isDark = theme.isDarkMode;
+    final warningColor =
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
 
     return Selector<AudioPlayerService, String?>(
       selector: (_, p) => p.playbackNotice,
@@ -744,31 +876,38 @@ class _MobilePlaybackNoticeBanner extends StatelessWidget {
             child: Container(
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
               decoration: BoxDecoration(
-                color: const Color(0xFF1E293B).withValues(alpha: 0.95),
+                color: MellowColors.card(isDark).withValues(alpha: 0.96),
                 borderRadius: BorderRadius.circular(20),
-                boxShadow: [
-                  BoxShadow(
-                    color: Colors.black.withValues(alpha: 0.25),
-                    blurRadius: 12,
-                    offset: const Offset(0, 4),
-                  ),
-                ],
+                boxShadow: isDark
+                    ? MellowShadows.floatingPillDark
+                    : MellowShadows.floatingPillLight,
                 border: Border.all(
-                  color: Colors.white.withValues(alpha: 0.15),
-                  width: 0.8,
+                  color: warningColor.withValues(alpha: isDark ? 0.42 : 0.48),
+                  width: 0.9,
                 ),
               ),
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  const Icon(Icons.info_outline_rounded,
-                      color: Colors.white, size: 16),
+                  Container(
+                    width: 20,
+                    height: 20,
+                    decoration: BoxDecoration(
+                      color: warningColor.withValues(alpha: 0.14),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(
+                      Icons.info_outline_rounded,
+                      color: warningColor,
+                      size: 13,
+                    ),
+                  ),
                   const SizedBox(width: 8),
                   Flexible(
                     child: Text(
                       notice,
-                      style: const TextStyle(
-                        color: Colors.white,
+                      style: TextStyle(
+                        color: theme.textPrimary,
                         fontSize: 12.5,
                         fontWeight: FontWeight.w500,
                       ),
@@ -778,8 +917,11 @@ class _MobilePlaybackNoticeBanner extends StatelessWidget {
                   const SizedBox(width: 10),
                   GestureDetector(
                     onTap: () => player.clearPlaybackNotice(),
-                    child: const Icon(Icons.close_rounded,
-                        color: Colors.white70, size: 16),
+                    child: Icon(
+                      Icons.close_rounded,
+                      color: theme.textMuted,
+                      size: 16,
+                    ),
                   ),
                 ],
               ),

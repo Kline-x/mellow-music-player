@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../../../core/audio/audio_player_service.dart';
 import '../../../core/audio/track_model.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
@@ -118,15 +119,10 @@ class _MobileTrackActionSheet extends StatelessWidget {
     this.onOpenArtist,
   });
 
-  void _showFeedback(BuildContext context, String msg) {
-    ScaffoldMessenger.maybeOf(context)?.hideCurrentSnackBar();
-    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-      SnackBar(
-        content: Text(msg),
-        duration: const Duration(milliseconds: 1600),
-        behavior: SnackBarBehavior.floating,
-      ),
-    );
+  void _showFeedback(BuildContext hostContext, String msg) {
+    if (hostContext.mounted) {
+      showMellowToast(hostContext, msg, duration: const Duration(milliseconds: 1600));
+    }
   }
 
   @override
@@ -249,12 +245,14 @@ class _MobileTrackActionSheet extends StatelessWidget {
                       title: '下一首播放',
                       subtitle: isCurrent ? '当前曲目已在播放中' : '插播到当前曲目之后',
                       onTap: () {
-                        Navigator.of(context).pop();
+                        final hostNav = Navigator.of(context);
+                        final hostCtx = hostNav.context;
+                        hostNav.pop();
                         if (isCurrent) {
-                          _showFeedback(context, '当前正在播放「${track.title}」');
+                          _showFeedback(hostCtx, '当前正在播放「${track.title}」');
                         } else {
                           insertTrackAsPlayNext(player, track);
-                          _showFeedback(context, '已将「${track.title}」设为下一首播放');
+                          _showFeedback(hostCtx, '已将「${track.title}」设为下一首播放');
                         }
                       },
                     ),
@@ -263,9 +261,11 @@ class _MobileTrackActionSheet extends StatelessWidget {
                       iconColor: theme.textSecondary,
                       title: '添加到播放队列',
                       onTap: () {
-                        Navigator.of(context).pop();
+                        final hostNav = Navigator.of(context);
+                        final hostCtx = hostNav.context;
+                        hostNav.pop();
                         player.addToQueue(track);
-                        _showFeedback(context, '已加入播放队列末尾');
+                        _showFeedback(hostCtx, '已加入播放队列末尾');
                       },
                     ),
                     _ActionTile(
@@ -288,10 +288,12 @@ class _MobileTrackActionSheet extends StatelessWidget {
                       iconColor: isFav ? const Color(0xFFEF4444) : theme.textSecondary,
                       title: isFav ? '取消红心收藏' : '红心收藏',
                       onTap: () {
+                        final hostNav = Navigator.of(context);
+                        final hostCtx = hostNav.context;
                         player.toggleFavorite(track.id, track);
-                        Navigator.of(context).pop();
+                        hostNav.pop();
                         _showFeedback(
-                          context,
+                          hostCtx,
                           isFav ? '已取消收藏「${track.title}」' : '已收藏「${track.title}」',
                         );
                       },
@@ -344,13 +346,15 @@ class _MobileTrackActionSheet extends StatelessWidget {
                           : const Color(0xFFEF4444),
                       title: isBlocked ? '取消屏蔽此歌曲' : '屏蔽此歌曲（跳过不再播放）',
                       onTap: () {
-                        Navigator.of(context).pop();
+                        final hostNav = Navigator.of(context);
+                        final hostCtx = hostNav.context;
+                        hostNav.pop();
                         if (isBlocked) {
                           player.unblockTrack(track.id);
-                          _showFeedback(context, '已解除对「${track.title}」的屏蔽');
+                          _showFeedback(hostCtx, '已解除对「${track.title}」的屏蔽');
                         } else {
                           player.blockTrack(track.id);
-                          _showFeedback(context, '已屏蔽「${track.title}」');
+                          _showFeedback(hostCtx, '已屏蔽「${track.title}」');
                         }
                       },
                     ),
@@ -440,10 +444,12 @@ class MobileTrackTile extends StatelessWidget {
     final theme = context.watch<ThemeProvider>();
     final player = context.read<AudioPlayerService>();
 
-    return Selector<AudioPlayerService, ({bool isCurrent, bool isPlaying, bool isFav, bool isBlocked})>(
+    return Selector<AudioPlayerService,
+        ({bool isCurrent, bool isPlaying, bool isLoading, bool isFav, bool isBlocked})>(
       selector: (_, p) => (
         isCurrent: p.currentTrack?.id == track.id,
         isPlaying: p.currentTrack?.id == track.id && p.isPlaying,
+        isLoading: p.currentTrack?.id == track.id && p.isLoadingTrack,
         isFav: p.isFavorite(track.id),
         isBlocked: p.isTrackBlocked(track.id),
       ),
@@ -506,13 +512,25 @@ class MobileTrackTile extends StatelessWidget {
                           color: Colors.black.withValues(alpha: 0.45),
                           borderRadius: MellowRadii.borderR8,
                         ),
-                        child: Icon(
-                          state.isPlaying
-                              ? Icons.graphic_eq_rounded
-                              : Icons.pause_rounded,
-                          color: theme.accentColor,
-                          size: 19,
-                        ),
+                        child: state.isLoading
+                            ? Center(
+                                child: SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    valueColor: AlwaysStoppedAnimation<Color>(
+                                        theme.accentColor),
+                                  ),
+                                ),
+                              )
+                            : Icon(
+                                state.isPlaying
+                                    ? Icons.graphic_eq_rounded
+                                    : Icons.pause_rounded,
+                                color: theme.accentColor,
+                                size: 19,
+                              ),
                       ),
                   ],
                 ),

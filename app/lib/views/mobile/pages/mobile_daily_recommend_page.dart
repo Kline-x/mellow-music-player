@@ -124,23 +124,26 @@ class MobileDailyRecommendPage extends StatelessWidget {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Container(
-                                    padding: const EdgeInsets.symmetric(
-                                        horizontal: 7, vertical: 2),
-                                    decoration: BoxDecoration(
-                                      color: const Color(0xFFFF3366)
-                                          .withValues(alpha: 0.12),
-                                      borderRadius: MellowRadii.borderPill,
-                                    ),
-                                    child: const Text(
-                                      '专属声学日推 · 每日 06:00 更新',
-                                      style: TextStyle(
-                                        color: Color(0xFFFF3366),
-                                        fontSize: 10,
-                                        fontWeight: FontWeight.bold,
+                                  FittedBox(
+                                    fit: BoxFit.scaleDown,
+                                    alignment: Alignment.centerLeft,
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 7, vertical: 2),
+                                      decoration: BoxDecoration(
+                                        color: const Color(0xFFFF3366)
+                                            .withValues(alpha: 0.12),
+                                        borderRadius: MellowRadii.borderPill,
                                       ),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
+                                      child: const Text(
+                                        '专属声学日推 · 每日 06:00 更新',
+                                        style: TextStyle(
+                                          color: Color(0xFFFF3366),
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                        maxLines: 1,
+                                      ),
                                     ),
                                   ),
                                   const SizedBox(height: 6),
@@ -148,7 +151,8 @@ class MobileDailyRecommendPage extends StatelessWidget {
                                     greeting,
                                     style: TextStyle(
                                       fontWeight: FontWeight.bold,
-                                      fontSize: 13,
+                                      fontSize: 13.5,
+                                      height: 1.35,
                                       color: theme.textPrimary,
                                     ),
                                     maxLines: 2,
@@ -179,7 +183,7 @@ class MobileDailyRecommendPage extends StatelessWidget {
                             },
                           ),
                           Text(
-                            '今日契合度 99.8%',
+                            '精选专属声学曲目',
                             style: TextStyle(
                               fontSize: 12,
                               color: theme.textMuted,

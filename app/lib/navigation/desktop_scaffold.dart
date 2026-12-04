@@ -102,32 +102,6 @@ class ContextAwareShortcuts extends StatelessWidget {
   }
 }
 
-/// 兼容 audio-core 分支合并前后的高频播放进度订阅助手
-ValueListenable<Duration>? _resolvePositionListenable(
-    AudioPlayerService player) {
-  try {
-    final dynamic dyn = player;
-    final dynamic candidate = dyn.positionListenable;
-    if (candidate is ValueListenable<Duration>) {
-      return candidate;
-    }
-  } catch (_) {}
-  return null;
-}
-
-/// 兼容 audio-core 分支合并前后的睡眠定时器倒计时订阅助手
-ValueListenable<Duration?>? _resolveSleepRemainingListenable(
-    AudioPlayerService player) {
-  try {
-    final dynamic dyn = player;
-    final dynamic candidate = dyn.sleepRemainingListenable;
-    if (candidate is ValueListenable<Duration?>) {
-      return candidate;
-    }
-  } catch (_) {}
-  return null;
-}
-
 /// 桌面端完整工作台脚手架 (DesktopScaffold)
 class DesktopScaffold extends StatefulWidget {
   const DesktopScaffold({super.key});
@@ -274,13 +248,21 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
       const SingleActivator(LogicalKeyboardKey.keyK, meta: true): () {
         _navigateTo('search');
       },
-      // 3. 快退 5 秒 / 快进 5 秒
+      // 3. 快退 5 秒 / 快进 5 秒，及 Cmd/Ctrl + 左右方向键切歌
       const SingleActivator(LogicalKeyboardKey.arrowLeft): () {
         player.seek(player.currentPosition - const Duration(seconds: 5));
       },
       const SingleActivator(LogicalKeyboardKey.arrowRight): () {
         player.seek(player.currentPosition + const Duration(seconds: 5));
       },
+      const SingleActivator(LogicalKeyboardKey.arrowLeft, control: true): () =>
+          player.previous(),
+      const SingleActivator(LogicalKeyboardKey.arrowLeft, meta: true): () =>
+          player.previous(),
+      const SingleActivator(LogicalKeyboardKey.arrowRight, control: true): () =>
+          player.next(),
+      const SingleActivator(LogicalKeyboardKey.arrowRight, meta: true): () =>
+          player.next(),
       // 4. 音量调节
       const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
           player.setVolume(player.volume + 0.05),
@@ -516,8 +498,8 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
               ),
               const SizedBox(width: 10),
 
-              // 居中/全局全网即时搜索栏
-              if (_activeView != 'search' && _activeView != 'scenarios')
+              // 居中/全局全网即时搜索栏（场景页保持保留，避免标题栏两侧按钮位移）
+              if (_activeView != 'search')
                 Expanded(
                   child: Center(
                     child: ConstrainedBox(
@@ -624,25 +606,44 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
                               child: AnimatedContainer(
                                 duration: const Duration(milliseconds: 180),
                                 margin:
-                                    const EdgeInsets.symmetric(horizontal: 4),
-                                width: isCurrent ? 16 : 12,
-                                height: isCurrent ? 16 : 12,
+                                    const EdgeInsets.symmetric(horizontal: 3),
+                                padding: EdgeInsets.all(isCurrent ? 2 : 0),
                                 decoration: BoxDecoration(
-                                  color: color,
                                   shape: BoxShape.circle,
+                                  // 亮色模式双层高对比外环防隐身
                                   border: isCurrent
                                       ? Border.all(
-                                          color: Colors.white, width: 2)
+                                          color: isDark
+                                              ? Colors.white
+                                                  .withValues(alpha: 0.92)
+                                              : color.withValues(alpha: 0.92),
+                                          width: 1.6,
+                                        )
                                       : null,
-                                  boxShadow: isCurrent
-                                      ? [
-                                          BoxShadow(
-                                            color: color.withValues(alpha: 0.6),
-                                            blurRadius: 6,
-                                            offset: const Offset(0, 1),
+                                ),
+                                child: Container(
+                                  width: isCurrent ? 14 : 12,
+                                  height: isCurrent ? 14 : 12,
+                                  decoration: BoxDecoration(
+                                    color: color,
+                                    shape: BoxShape.circle,
+                                    border: isCurrent
+                                        ? Border.all(
+                                            color: Colors.white,
+                                            width: 1.4,
                                           )
-                                        ]
-                                      : null,
+                                        : null,
+                                    boxShadow: isCurrent
+                                        ? [
+                                            BoxShadow(
+                                              color:
+                                                  color.withValues(alpha: 0.45),
+                                              blurRadius: 6,
+                                              offset: const Offset(0, 1),
+                                            )
+                                          ]
+                                        : null,
+                                  ),
                                 ),
                               ),
                             ),
@@ -816,45 +817,61 @@ class _DesktopScaffoldState extends State<DesktopScaffold> {
   }
 }
 
-/// 独立局部订阅：异常提示横幅，绝不引起桌面根脚手架重建
+/// 独立局部订阅：异常提示横幅，绝不引起桌面根脚手架重建（自适应亮暗柔和警示卡）
 class _DesktopPlaybackNoticeBanner extends StatelessWidget {
   const _DesktopPlaybackNoticeBanner();
 
   @override
   Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final isDark = theme.isDarkMode;
+    final warningColor =
+        isDark ? const Color(0xFFFBBF24) : const Color(0xFFD97706);
+
     return Selector<AudioPlayerService, String?>(
       selector: (_, p) => p.playbackNotice,
       builder: (context, notice, _) {
-        if (notice == null) {
+        if (notice == null || notice.isEmpty) {
           return const IgnorePointer(child: SizedBox.shrink());
         }
         final player = context.read<AudioPlayerService>();
         return Center(
           child: Container(
             constraints: const BoxConstraints(maxWidth: 580),
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
             decoration: BoxDecoration(
-              color: Colors.amber.shade900.withValues(alpha: 0.92),
+              color: MellowColors.card(isDark).withValues(alpha: 0.96),
               borderRadius: MellowRadii.borderPill,
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.25),
-                  blurRadius: 12,
-                  offset: const Offset(0, 4),
-                ),
-              ],
+              border: Border.all(
+                color: warningColor.withValues(alpha: isDark ? 0.42 : 0.48),
+                width: 0.9,
+              ),
+              boxShadow: isDark
+                  ? MellowShadows.floatingPillDark
+                  : MellowShadows.floatingPillLight,
             ),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const Icon(Icons.info_outline_rounded,
-                    color: Colors.white, size: 17),
-                const SizedBox(width: 8),
+                Container(
+                  width: 22,
+                  height: 22,
+                  decoration: BoxDecoration(
+                    color: warningColor.withValues(alpha: 0.14),
+                    shape: BoxShape.circle,
+                  ),
+                  child: Icon(
+                    Icons.info_outline_rounded,
+                    color: warningColor,
+                    size: 14,
+                  ),
+                ),
+                const SizedBox(width: 9),
                 Flexible(
                   child: Text(
                     notice,
-                    style: const TextStyle(
-                      color: Colors.white,
+                    style: TextStyle(
+                      color: theme.textPrimary,
                       fontSize: 12.5,
                       fontWeight: FontWeight.w500,
                     ),
@@ -864,8 +881,11 @@ class _DesktopPlaybackNoticeBanner extends StatelessWidget {
                 const SizedBox(width: 10),
                 GestureDetector(
                   onTap: () => player.clearPlaybackNotice(),
-                  child: const Icon(Icons.close_rounded,
-                      color: Colors.white70, size: 16),
+                  child: Icon(
+                    Icons.close_rounded,
+                    color: theme.textMuted,
+                    size: 16,
+                  ),
                 ),
               ],
             ),
@@ -932,18 +952,8 @@ class _NativeFloatingLyricSyncBridge extends StatelessWidget {
         return Selector<AudioPlayerService, Track?>(
           selector: (_, p) => p.currentTrack,
           builder: (context, track, _) {
-            final posListenable = _resolvePositionListenable(player);
-            if (posListenable != null) {
-              return ValueListenableBuilder<Duration>(
-                valueListenable: posListenable,
-                builder: (context, pos, _) {
-                  _pushLyricSnapshot(track, pos);
-                  return const SizedBox.shrink();
-                },
-              );
-            }
-            return Selector<AudioPlayerService, Duration>(
-              selector: (_, p) => p.currentPosition,
+            return ValueListenableBuilder<Duration>(
+              valueListenable: player.positionListenable,
               builder: (context, pos, _) {
                 _pushLyricSnapshot(track, pos);
                 return const SizedBox.shrink();
@@ -986,8 +996,10 @@ class DesktopBottomPlayerDock extends StatelessWidget {
         color: MellowColors.card(isDark).withValues(alpha: 0.96),
         border: Border(
           top: BorderSide(
-            color: isDark ? Colors.white.withValues(alpha: 0.08) : Colors.white,
-            width: 0.6,
+            color: isDark
+                ? Colors.white.withValues(alpha: 0.08)
+                : MellowColors.borderLight.withValues(alpha: 0.85),
+            width: 0.8,
           ),
         ),
         boxShadow: [
@@ -1058,7 +1070,7 @@ class _DockTrackInfo extends StatelessWidget {
     final player = context.read<AudioPlayerService>();
 
     return Selector<AudioPlayerService,
-        (Track?, String?, String?, String?, bool, String)>(
+        (Track?, String?, String?, String?, bool, String, bool)>(
       selector: (_, p) {
         final t = p.currentTrack;
         return (
@@ -1068,12 +1080,15 @@ class _DockTrackInfo extends StatelessWidget {
           t?.coverUrl,
           t != null ? p.isFavorite(t.id) : false,
           p.actualQualityLabel,
+          t != null &&
+              (t.isPreview || t.source.toLowerCase().contains('itunes')),
         );
       },
       builder: (context, data, _) {
         final track = data.$1;
         final isFav = data.$5;
         final qualityLabel = data.$6;
+        final isPreview = data.$7;
 
         return SizedBox(
           width: screenWidth < 900 ? 220 : 280,
@@ -1140,7 +1155,7 @@ class _DockTrackInfo extends StatelessWidget {
                         children: [
                           Row(
                             children: [
-                              Expanded(
+                              Flexible(
                                 child: Text(
                                   track.title,
                                   maxLines: 1,
@@ -1152,7 +1167,33 @@ class _DockTrackInfo extends StatelessWidget {
                                   ),
                                 ),
                               ),
-                              const SizedBox(width: 4),
+                              if (isPreview) ...[
+                                const SizedBox(width: 5),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(
+                                      horizontal: 5, vertical: 1),
+                                  decoration: BoxDecoration(
+                                    color: const Color(0xFFF59E0B)
+                                        .withValues(alpha: 0.14),
+                                    borderRadius: BorderRadius.circular(4),
+                                    border: Border.all(
+                                      color: const Color(0xFFF59E0B)
+                                          .withValues(alpha: 0.45),
+                                      width: 0.6,
+                                    ),
+                                  ),
+                                  child: const Text(
+                                    '试听',
+                                    style: TextStyle(
+                                      fontSize: 9,
+                                      fontWeight: FontWeight.bold,
+                                      color: Color(0xFFD97706),
+                                      height: 1.1,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                              const SizedBox(width: 6),
                               GestureDetector(
                                 onTap: () =>
                                     player.toggleFavorite(track.id, track),
@@ -1293,12 +1334,14 @@ class _DockPlayControls extends StatelessWidget {
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
     final player = context.read<AudioPlayerService>();
+    final isMac = Theme.of(context).platform == TargetPlatform.macOS;
 
-    return Selector<AudioPlayerService, (PlaybackMode, bool)>(
-      selector: (_, p) => (p.playbackMode, p.isPlaying),
+    return Selector<AudioPlayerService, (PlaybackMode, bool, bool)>(
+      selector: (_, p) => (p.playbackMode, p.isPlaying, p.isLoadingTrack),
       builder: (context, state, _) {
         final mode = state.$1;
         final isPlaying = state.$2;
+        final isLoadingTrack = state.$3;
 
         return FittedBox(
           fit: BoxFit.scaleDown,
@@ -1325,7 +1368,7 @@ class _DockPlayControls extends StatelessWidget {
               IconButton(
                 icon: const Icon(Icons.skip_previous_rounded, size: 22),
                 color: theme.textPrimary,
-                tooltip: '上一首',
+                tooltip: '上一首 (${isMac ? "⌘←" : "Ctrl+←"})',
                 onPressed: () => player.previous(),
                 visualDensity: VisualDensity.compact,
               ),
@@ -1354,20 +1397,32 @@ class _DockPlayControls extends StatelessWidget {
                       ),
                     ],
                   ),
-                  child: Icon(
-                    isPlaying
-                        ? Icons.pause_rounded
-                        : Icons.play_arrow_rounded,
-                    color: Colors.white,
-                    size: 23,
-                  ),
+                  child: isLoadingTrack
+                      ? const Center(
+                          child: SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2.2,
+                              valueColor:
+                                  AlwaysStoppedAnimation<Color>(Colors.white),
+                            ),
+                          ),
+                        )
+                      : Icon(
+                          isPlaying
+                              ? Icons.pause_rounded
+                              : Icons.play_arrow_rounded,
+                          color: Colors.white,
+                          size: 23,
+                        ),
                 ),
               ),
               const SizedBox(width: 10),
               IconButton(
                 icon: const Icon(Icons.skip_next_rounded, size: 22),
                 color: theme.textPrimary,
-                tooltip: '下一首',
+                tooltip: '下一首 (${isMac ? "⌘→" : "Ctrl+→"})',
                 onPressed: () => player.next(),
                 visualDensity: VisualDensity.compact,
               ),
@@ -1476,22 +1531,8 @@ class _DockProgressBarState extends State<_DockProgressBar> {
       builder: (context, trackInfo, _) {
         final track = trackInfo.$1;
         final totalDuration = trackInfo.$2;
-        final posListenable = _resolvePositionListenable(player);
-        if (posListenable != null) {
-          return ValueListenableBuilder<Duration>(
-            valueListenable: posListenable,
-            builder: (context, pos, _) => _buildSliderRow(
-              context,
-              player,
-              theme,
-              track,
-              pos,
-              totalDuration,
-            ),
-          );
-        }
-        return Selector<AudioPlayerService, Duration>(
-          selector: (_, p) => p.currentPosition,
+        return ValueListenableBuilder<Duration>(
+          valueListenable: player.positionListenable,
           builder: (context, pos, _) => _buildSliderRow(
             context,
             player,
@@ -1567,20 +1608,15 @@ class _DockRightTools extends StatelessWidget {
             selector: (_, p) =>
                 (p.sleepTimerMinutes, p.sleepTimerRemainingSeconds),
             builder: (context, sleepInfo, _) {
-              final sleepListenable = _resolveSleepRemainingListenable(player);
-              if (sleepListenable != null) {
-                return ValueListenableBuilder<Duration?>(
-                  valueListenable: sleepListenable,
-                  builder: (context, rem, _) => _buildSleepButton(
-                    context,
-                    theme,
-                    sleepInfo.$1,
-                    rem?.inSeconds ?? sleepInfo.$2,
-                  ),
-                );
-              }
-              return _buildSleepButton(
-                  context, theme, sleepInfo.$1, sleepInfo.$2);
+              return ValueListenableBuilder<Duration?>(
+                valueListenable: player.sleepRemainingListenable,
+                builder: (context, rem, _) => _buildSleepButton(
+                  context,
+                  theme,
+                  sleepInfo.$1,
+                  rem?.inSeconds ?? sleepInfo.$2,
+                ),
+              );
             },
           ),
           Container(
@@ -1594,7 +1630,7 @@ class _DockRightTools extends StatelessWidget {
           icon: const Icon(Icons.lyrics_rounded, size: 17),
           color:
               isFullscreenLyrics ? theme.accentColor : theme.textSecondary,
-          tooltip: '展开巨幕全屏歌词',
+          tooltip: isFullscreenLyrics ? '退出巨幕全屏歌词 (L)' : '展开巨幕全屏歌词 (L)',
           visualDensity: VisualDensity.compact,
           onPressed: onOpenFullscreenLyrics,
         ),
@@ -1632,14 +1668,17 @@ class _DockRightTools extends StatelessWidget {
           builder: (context, volume, _) => Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              GestureDetector(
-                onTap: () => player.toggleMute(),
-                child: Icon(
-                  volume == 0
-                      ? Icons.volume_off_rounded
-                      : Icons.volume_up_rounded,
-                  size: 17,
-                  color: theme.textSecondary,
+              Tooltip(
+                message: volume == 0 ? '取消静音 (M)' : '静音 (M)',
+                child: GestureDetector(
+                  onTap: () => player.toggleMute(),
+                  child: Icon(
+                    volume == 0
+                        ? Icons.volume_off_rounded
+                        : Icons.volume_up_rounded,
+                    size: 17,
+                    color: theme.textSecondary,
+                  ),
                 ),
               ),
               const SizedBox(width: 4),

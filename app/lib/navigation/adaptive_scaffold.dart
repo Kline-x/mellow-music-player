@@ -8,9 +8,6 @@ class AdaptiveScaffold extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-
-    // ignore: avoid_print
-    print('>>> [STEP 8] AdaptiveScaffold build called');
     return LayoutBuilder(
       builder: (context, constraints) {
         // 在桌面平台（Windows/macOS/Linux）或视口宽度 >= 720 时，保持现代桌面级工作台架构

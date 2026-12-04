@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/audio/audio_player_service.dart';
 import '../../../core/audio/track_model.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/theme_provider.dart';
@@ -27,30 +28,19 @@ class _MobileLocalMusicPageState extends State<MobileLocalMusicPage> {
     try {
       final added = await player.scanDeviceMusicDirectories();
       if (!context.mounted) return;
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(
-          content: Text(
-            added > 0 ? '扫描完毕，新增 $added 首本地音乐' : '扫描完成，暂未在通用媒体目录中发现新增音频',
-            style: const TextStyle(fontSize: 13),
-          ),
-          duration: const Duration(seconds: 2),
-          behavior: SnackBarBehavior.floating,
-          margin: const EdgeInsets.fromLTRB(16, 0, 16, 85),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        ),
+      showMellowToast(
+        context,
+        added > 0 ? '扫描完毕，新增 $added 首本地音乐' : '扫描完成，暂未在通用媒体目录中发现新增音频',
+        duration: const Duration(seconds: 2),
+        icon: Icons.folder_special_rounded,
       );
     } catch (e) {
       if (!context.mounted) return;
-      ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-        SnackBar(
-          content: Text('扫描本地音频出错: $e'),
-          duration: const Duration(seconds: 2),
-          behavior: SnackBarBehavior.floating,
-          margin: const EdgeInsets.fromLTRB(16, 0, 16, 85),
-          shape:
-              RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-        ),
+      showMellowToast(
+        context,
+        '扫描本地音频出错: $e',
+        duration: const Duration(seconds: 2),
+        isError: true,
       );
     } finally {
       if (mounted) setState(() => _isScanning = false);
