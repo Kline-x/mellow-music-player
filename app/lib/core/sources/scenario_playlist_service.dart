@@ -1,4 +1,5 @@
 import 'dart:io';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import '../audio/track_model.dart';
 import '../storage/storage_service.dart';
@@ -232,7 +233,7 @@ class ScenarioPlaylistService extends ChangeNotifier {
     }
 
     // 单测环境离线隔离夹具：保证 0 网络依赖并满足特定场景断言
-    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
       final mockList = _generateTestScenarioPlaylists(clean);
       _cache[cacheKey] = mockList;
       return mockList;
@@ -261,7 +262,7 @@ class ScenarioPlaylistService extends ChangeNotifier {
     final cleanId = playlistId.trim().replaceAll('netease_', '');
     if (cleanId.isEmpty) return null;
 
-    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
       final tracks = getAllKnownTracks();
       return ImportedPlaylist(
         id: 'netease_$cleanId',

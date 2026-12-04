@@ -121,6 +121,8 @@ class StorageService {
   static const _keyFloatingLyricPosX = 'mellow_floating_lyric_pos_x';
   static const _keyFloatingLyricPosY = 'mellow_floating_lyric_pos_y';
   static const _keyFloatingLyricFontSize = 'mellow_floating_lyric_font_size';
+  static const _keyLockscreenLyricEnabled = 'mellow_lockscreen_lyric_enabled';
+  static const _keyLocalScanFilterConfig = 'mellow_local_scan_filter_config_v1';
   static const _keyLocalTracks = 'mellow_audio_local_tracks';
   static const _keyLocalDirectories = 'mellow_audio_local_directories';
   static const _keyMinimizeToTray = 'mellow_minimize_to_tray';
@@ -461,7 +463,38 @@ class StorageService {
     return (await _prefs?.setStringList(_keyLocalDirectories, dirs)) ?? false;
   }
 
-  // --- 桌面悬浮歌词偏好 ---
+  static Map<String, dynamic> _defaultLocalScanFilterConfig() =>
+      <String, dynamic>{
+        'enabled': true,
+        'minDurationSeconds': 5,
+        'minSizeKb': 64,
+      };
+
+  /// 获取本地音频扫描过滤规则配置（默认开启防短音频碎片过滤）
+  Map<String, dynamic> getLocalScanFilterConfig() {
+    final raw = _prefs?.getString(_keyLocalScanFilterConfig);
+    if (raw == null || raw.isEmpty) {
+      return _defaultLocalScanFilterConfig();
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is Map) {
+        return Map<String, dynamic>.from(decoded);
+      }
+    } catch (_) {}
+    return _defaultLocalScanFilterConfig();
+  }
+
+  /// 持久化本地音频扫描过滤规则配置
+  Future<bool> saveLocalScanFilterConfig(Map<String, dynamic> config) async {
+    if (_prefs == null) return false;
+    return await _prefs!.setString(
+      _keyLocalScanFilterConfig,
+      jsonEncode(config),
+    );
+  }
+
+  // --- 桌面悬浮歌词与锁屏歌词偏好 ---
   bool? getFloatingLyricEnabled() => _prefs?.getBool(_keyFloatingLyricEnabled);
   Future<bool> saveFloatingLyricEnabled(bool value) async =>
       (await _prefs?.setBool(_keyFloatingLyricEnabled, value)) ?? false;
@@ -487,6 +520,14 @@ class StorageService {
       _prefs?.getString(_keyFloatingLyricFontSize);
   Future<bool> saveFloatingLyricFontSize(String size) async =>
       (await _prefs?.setString(_keyFloatingLyricFontSize, size)) ?? false;
+
+  /// 获取锁屏/蓝牙车载实时歌词开关状态（默认开启 true）
+  bool getLockscreenLyricEnabled() =>
+      _prefs?.getBool(_keyLockscreenLyricEnabled) ?? true;
+
+  /// 持久化锁屏/蓝牙车载实时歌词开关状态
+  Future<bool> saveLockscreenLyricEnabled(bool value) async =>
+      (await _prefs?.setBool(_keyLockscreenLyricEnabled, value)) ?? false;
 
   // --- 主题偏好 ---
 

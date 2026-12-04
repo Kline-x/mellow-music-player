@@ -21,6 +21,7 @@ class ShardedIoDriver {
     // 在 Flutter 测试环境下若未显式传入隔离测试目录，必须强制回退内存 + SharedPreferences，
     // 防止 macOS 等端通过 FFI 返回真实 Application Support 路径并在 testWidgets FakeAsync 下产生 I/O 死锁或污染宿主机数据
     if ((overridePath == null || overridePath.trim().isEmpty) &&
+        !kIsWeb &&
         Platform.environment.containsKey('FLUTTER_TEST')) {
       return false;
     }

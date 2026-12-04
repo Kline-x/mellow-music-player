@@ -646,9 +646,8 @@ class LxCustomScriptDriver implements LxSourceDriver {
   }
 
   static bool get _isRunningInTest {
-    if (kIsWeb) return false;
     try {
-      return Platform.environment.containsKey('FLUTTER_TEST');
+      return !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
     } catch (_) {
       return false;
     }

@@ -111,12 +111,12 @@ class LxOfficialSourceDriver implements LxSourceDriver {
       }
     }
 
-    // 2. 直接通过持有的 _client 请求酷我公开直链接口（严禁反向调用 OnlineMusicService.resolvePlayableAudioUrl 成环）
+    // 2. 直接通过持有的 _client 请求酷我 mobi.s 签名直链接口（严禁反向调用 OnlineMusicService.resolvePlayableAudioUrl 成环）
     if (song.id.startsWith('kw_') || song.source == 'kw') {
       final kwMid = song.id.startsWith('kw_')
           ? song.id.substring(3).trim()
           : song.songMid.replaceAll('kw_', '').trim();
-      final direct = await _fetchKuwoDirectUrl(kwMid);
+      final direct = await _fetchKuwoMobiStream(kwMid, quality);
       if (direct != null && direct.isNotEmpty) {
         return direct;
       }
@@ -124,7 +124,7 @@ class LxOfficialSourceDriver implements LxSourceDriver {
 
     final keyword = '${song.title} ${song.artist}'.trim();
     if (keyword.isNotEmpty) {
-      // 2.1 按标题+歌手直接检索酷我并取直链
+      // 2.1 按标题+歌手直接检索酷我并走 mobi.s 阶梯取直链
       try {
         final searchUri = Uri.parse(
           'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent(keyword)}&pn=0&rn=3&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1',
@@ -136,12 +136,15 @@ class LxOfficialSourceDriver implements LxSourceDriver {
         if (searchResp.statusCode == 200) {
           final data = jsonDecode(utf8.decode(searchResp.bodyBytes));
           final songs = data['abslist'] as List?;
-          if (songs != null && songs.isNotEmpty && songs.first is Map) {
-            final rawMid = (songs.first['DC_TARGETID'] ?? songs.first['MUSICRID'] ?? '').toString();
-            final mid = rawMid.replaceAll('MUSIC_', '').trim();
-            final direct = await _fetchKuwoDirectUrl(mid);
-            if (direct != null && direct.isNotEmpty) {
-              return direct;
+          if (songs != null && songs.isNotEmpty) {
+            for (final item in songs.take(3)) {
+              if (item is! Map) continue;
+              final rawMid = (item['DC_TARGETID'] ?? item['MUSICRID'] ?? '').toString();
+              final mid = rawMid.replaceAll('MUSIC_', '').trim();
+              final direct = await _fetchKuwoMobiStream(mid, quality);
+              if (direct != null && direct.isNotEmpty) {
+                return direct;
+              }
             }
           }
         }
@@ -151,24 +154,53 @@ class LxOfficialSourceDriver implements LxSourceDriver {
     return null;
   }
 
-  Future<String?> _fetchKuwoDirectUrl(String mid) async {
-    if (mid.isEmpty) return null;
-    try {
-      final antiUri = Uri.parse(
-        'http://antiserver.kuwo.cn/anti.s?type=convert_url&rid=$mid&format=mp3&response=url',
-      );
-      final resp = await _client.get(
-        antiUri,
-        headers: const {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
-      ).timeout(const Duration(seconds: 3));
-      if (resp.statusCode == 200) {
-        final url = resp.body.trim();
-        if ((url.startsWith('http://') || url.startsWith('https://')) &&
-            !OnlineMusicService.isPoisonedAudioUrl(url)) {
-          return OnlineMusicService.upgradeToSecureUrl(url);
-        }
-      }
-    } catch (_) {}
+  static List<String> _kuwoMobiBrLadder(AudioQuality preferred) {
+    switch (preferred) {
+      case AudioQuality.flac24bit:
+      case AudioQuality.flac:
+        return const ['2000kflac', '320kmp3', '128kmp3'];
+      case AudioQuality.k320k:
+        return const ['320kmp3', '128kmp3'];
+      case AudioQuality.k128k:
+        return const ['128kmp3'];
+    }
+  }
+
+  /// 通过酷我 mobi.s 签名接口按音质阶梯取流，并过滤 duration<=15s 或黑名单防盗链短音频
+  Future<String?> _fetchKuwoMobiStream(String mid, AudioQuality preferred) async {
+    final cleanMid = mid.trim();
+    if (cleanMid.isEmpty) return null;
+
+    for (final br in _kuwoMobiBrLadder(preferred)) {
+      try {
+        final mobiUri = Uri.parse(
+          'http://mobi.kuwo.cn/mobi.s?f=web&user=0&source=kwplayer_ar_5.1.0.0_B_jiakong_vh.apk&type=convert_url_with_sign&rid=$cleanMid&br=$br',
+        );
+        final resp = await _client.get(
+          mobiUri,
+          headers: const {'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'},
+        ).timeout(const Duration(seconds: 3));
+        if (resp.statusCode != 200) continue;
+
+        final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+        if (decoded is! Map) continue;
+        final payload = decoded['data'] is Map ? decoded['data'] as Map : decoded;
+        final url = (payload['url'] ?? '').toString().trim();
+        if (!url.startsWith('http://') && !url.startsWith('https://')) continue;
+        if (OnlineMusicService.isPoisonedAudioUrl(url)) continue;
+
+        final hasDuration = payload.containsKey('duration') && payload['duration'] != null;
+        final durationSec = (payload['duration'] as num?)?.toInt() ??
+            int.tryParse(payload['duration']?.toString() ?? '') ??
+            0;
+        if (hasDuration && durationSec <= 15) continue;
+
+        final bitrate = (payload['bitrate'] as num?)?.toInt() ?? 0;
+        final format = (payload['format'] ?? '').toString().trim().toLowerCase();
+        if (format == 'html' || format == 'txt' || bitrate < 0) continue;
+        return OnlineMusicService.upgradeToSecureUrl(url);
+      } catch (_) {}
+    }
     return null;
   }
 

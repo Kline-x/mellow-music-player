@@ -324,12 +324,20 @@ void main() {
               ],
             }),
           );
-        } else if (origHost.contains('antiserver.kuwo.cn') ||
-            path == '/anti.s') {
+        } else if (origHost.contains('mobi.kuwo.cn') ||
+            path == '/mobi.s') {
           final rid = request.uri.queryParameters['rid'] ?? '1001';
           request.response.statusCode = HttpStatus.ok;
-          request.response.headers.contentType = ContentType.text;
-          request.response.write('http://127.0.0.1:${server.port}/audio/$rid.mp3');
+          request.response.headers.contentType = ContentType.json;
+          request.response.write(jsonEncode({
+            'code': 200,
+            'data': {
+              'bitrate': 320,
+              'duration': 240,
+              'format': 'mp3',
+              'url': 'http://127.0.0.1:${server.port}/audio/$rid.mp3',
+            },
+          }));
         } else if (path.startsWith('/audio/')) {
           request.response.statusCode = HttpStatus.ok;
           request.response.headers.set('content-type', 'audio/mpeg');

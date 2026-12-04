@@ -34,11 +34,14 @@ class WindowsSmtcService {
   bool? _lastIsPlaying;
   Duration? _lastPosition;
   Duration? _lastDuration;
+  String? _lastLyricLine;
+  bool? _lastLockscreenLyricEnabled;
 
   Track? get lastTrack => _lastTrack;
   bool? get lastIsPlaying => _lastIsPlaying;
   Duration? get lastPosition => _lastPosition;
   Duration? get lastDuration => _lastDuration;
+  String? get lastLyricLine => _lastLyricLine;
   bool get isInitialized => _initialized;
 
   /// 当前是否运行在支持系统级媒体控制中心的桌面端 (Windows / macOS)
@@ -178,12 +181,50 @@ class WindowsSmtcService {
     }
   }
 
+  /// 向系统媒体中心同步实时歌词行（支持锁屏/状态栏歌词，关闭或空词时恢复原曲元数据）
+  Future<void> updateLyricLine(
+    String lyric, {
+    String nextLine = '',
+    bool lockscreenEnabled = true,
+    Track? track,
+  }) async {
+    final clean = lyric.trim();
+    if (_lastLyricLine == clean &&
+        _lastLockscreenLyricEnabled == lockscreenEnabled) {
+      return;
+    }
+    _lastLyricLine = clean;
+    _lastLockscreenLyricEnabled = lockscreenEnabled;
+    if (track != null) {
+      _lastTrack = track;
+    }
+    if (!_isSupportedPlatform) return;
+
+    try {
+      final activeTrack = track ?? _lastTrack;
+      await _channel.invokeMethod('updateLyricLine', {
+        'lyric': clean,
+        'nextLine': nextLine.trim(),
+        'enabled': lockscreenEnabled,
+        if (activeTrack != null) ...{
+          'title': activeTrack.title,
+          'artist': activeTrack.artist,
+          'album': activeTrack.album,
+        },
+      });
+    } catch (e) {
+      debugPrint('[WindowsSmtcService] updateLyricLine 失败或受限: $e');
+    }
+  }
+
   /// 清除当前系统媒体中心状态
   Future<void> clear() async {
     _lastTrack = null;
     _lastIsPlaying = false;
     _lastPosition = Duration.zero;
     _lastDuration = Duration.zero;
+    _lastLyricLine = null;
+    _lastLockscreenLyricEnabled = null;
 
     if (!_isSupportedPlatform) return;
 
