@@ -472,105 +472,201 @@ class _MobileSourceManagerSheet extends StatelessWidget {
                   itemCount: sources.length,
                   separatorBuilder: (_, __) => const SizedBox(height: 8),
                   itemBuilder: (context, idx) {
+                    const builtinPlaceholderIds = <String>{
+                      'lx_default_aggregate',
+                      'lx_sixyin',
+                      'lx_huibq',
+                      'lx_ikun',
+                    };
                     final src = sources[idx];
                     final isActive = src.id == activeId;
-                    return SoftCard(
-                      padding: const EdgeInsets.symmetric(
-                          horizontal: 12, vertical: 10),
-                      color: isActive
-                          ? theme.accentColor.withValues(alpha: 0.1)
-                          : null,
-                      onTap: () {
-                        if (!src.isEnabled) {
-                          engine.setSourceEnabled(src.id, true);
-                        }
-                        engine.setActiveSource(src.id);
-                      },
-                      child: Row(
-                        children: [
-                          Icon(
-                            isActive
-                                ? Icons.radio_button_checked_rounded
-                                : Icons.radio_button_unchecked_rounded,
-                            color:
-                                isActive ? theme.accentColor : theme.textMuted,
-                            size: 20,
-                          ),
-                          const SizedBox(width: 10),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Row(
-                                  children: [
-                                    Flexible(
-                                      child: Text(
-                                        src.name,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontWeight: FontWeight.bold,
-                                          fontSize: 13.5,
-                                          color: isActive
-                                              ? theme.accentColor
-                                              : theme.textPrimary,
-                                        ),
-                                      ),
-                                    ),
-                                    const SizedBox(width: 6),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 5, vertical: 1),
-                                      decoration: BoxDecoration(
-                                        color: theme.borderColor
-                                            .withValues(alpha: 0.4),
-                                        borderRadius: BorderRadius.circular(6),
-                                      ),
-                                      child: Text(
-                                        src.isBuiltIn ? '内置' : '自定义',
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          color: theme.textSecondary,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  src.description.isNotEmpty
-                                      ? src.description
-                                      : 'v${src.version} · ${src.author}',
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    color: theme.textMuted,
-                                  ),
-                                ),
-                              ],
+                    final driver = engine.getDriver(src.id);
+                    final isPlaceholder = driver is LxCustomScriptDriver
+                        ? driver.isTemplatePlaceholder
+                        : src.isTemplatePlaceholder;
+                    final isCustom = !src.isBuiltIn &&
+                        !builtinPlaceholderIds.contains(src.id);
+                    final isSandboxActive = driver is LxCustomScriptDriver &&
+                        !isPlaceholder &&
+                        (driver.isSandboxInited ||
+                            driver.endpoint != null ||
+                            driver.config != null ||
+                            !src.isTemplatePlaceholder);
+                    final String badgeText;
+                    final Color badgeBg;
+                    final Color badgeFg;
+                    if (isPlaceholder) {
+                      badgeText = '未配端点 · 模板';
+                      badgeBg = Colors.amber.withValues(alpha: 0.16);
+                      badgeFg = theme.isDarkMode
+                          ? const Color(0xFFFBBF24)
+                          : const Color(0xFFD97706);
+                    } else if (isCustom) {
+                      badgeText = isSandboxActive ? 'JS 沙箱' : '自定义';
+                      badgeBg = theme.accentColor.withValues(alpha: 0.14);
+                      badgeFg = theme.accentColor;
+                    } else {
+                      badgeText = '内置';
+                      badgeBg = theme.borderColor.withValues(alpha: 0.4);
+                      badgeFg = theme.textSecondary;
+                    }
+
+                    return Opacity(
+                      opacity: isPlaceholder ? 0.68 : 1.0,
+                      child: SoftCard(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 12, vertical: 10),
+                        color: isActive
+                            ? theme.accentColor.withValues(alpha: 0.1)
+                            : null,
+                        onTap: () {
+                          if (isPlaceholder) {
+                            showMellowToast(
+                              context,
+                              '该项为空白模板占位，请先点击右上角「导入脚本」加载真实音源',
+                              isError: true,
+                            );
+                            return;
+                          }
+                          if (!src.isEnabled) {
+                            engine.setSourceEnabled(src.id, true);
+                          }
+                          engine.setActiveSource(src.id);
+                          showMellowToast(
+                            context,
+                            '已切换主音源为「${src.name}」',
+                            icon: Icons.check_circle_rounded,
+                          );
+                        },
+                        child: Row(
+                          children: [
+                            Icon(
+                              isActive
+                                  ? Icons.radio_button_checked_rounded
+                                  : Icons.radio_button_unchecked_rounded,
+                              color: isActive
+                                  ? theme.accentColor
+                                  : theme.textMuted,
+                              size: 20,
                             ),
-                          ),
-                          IconButton(
-                            tooltip: '查看脚本信息',
-                            visualDensity: VisualDensity.compact,
-                            icon: Icon(Icons.code_rounded,
-                                size: 18, color: theme.textMuted),
-                            onPressed: () {
-                              showDialog(
-                                context: context,
-                                builder: (_) =>
-                                    ViewScriptSourceModal(metadata: src),
-                              );
-                            },
-                          ),
-                          Switch(
-                            value: src.isEnabled,
-                            activeThumbColor: theme.accentColor,
-                            onChanged: (val) =>
-                                engine.setSourceEnabled(src.id, val),
-                          ),
-                        ],
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
+                                    children: [
+                                      Flexible(
+                                        child: Text(
+                                          src.name,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontWeight: FontWeight.bold,
+                                            fontSize: 13.5,
+                                            color: isActive
+                                                ? theme.accentColor
+                                                : theme.textPrimary,
+                                          ),
+                                        ),
+                                      ),
+                                      const SizedBox(width: 6),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                            horizontal: 5, vertical: 1),
+                                        decoration: BoxDecoration(
+                                          color: badgeBg,
+                                          borderRadius:
+                                              BorderRadius.circular(6),
+                                        ),
+                                        child: Text(
+                                          badgeText,
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: isPlaceholder || isCustom
+                                                ? FontWeight.w600
+                                                : FontWeight.normal,
+                                            color: badgeFg,
+                                          ),
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  const SizedBox(height: 2),
+                                  Text(
+                                    src.description.isNotEmpty
+                                        ? src.description
+                                        : 'v${src.version} · ${src.author}',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      color: theme.textMuted,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: '查看脚本信息',
+                              visualDensity: VisualDensity.compact,
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                  minWidth: 32, minHeight: 32),
+                              icon: Icon(Icons.code_rounded,
+                                  size: 18, color: theme.textMuted),
+                              onPressed: () {
+                                showDialog(
+                                  context: context,
+                                  builder: (_) =>
+                                      ViewScriptSourceModal(metadata: src),
+                                );
+                              },
+                            ),
+                            if (isCustom)
+                              IconButton(
+                                key: Key('mobile_delete_source_${src.id}'),
+                                tooltip: '卸载自定义音源',
+                                visualDensity: VisualDensity.compact,
+                                padding: EdgeInsets.zero,
+                                constraints: const BoxConstraints(
+                                    minWidth: 32, minHeight: 32),
+                                icon: const Icon(
+                                  Icons.delete_outline_rounded,
+                                  size: 18,
+                                  color: Color(0xFFEF4444),
+                                ),
+                                onPressed: () async {
+                                  final confirmed =
+                                      await showMobileConfirmDialog(
+                                    context,
+                                    title: '卸载自定义音源',
+                                    message:
+                                        '确定卸载「${src.name}」？卸载后将从本地存储永久移除该解析脚本。',
+                                    confirmText: '卸载',
+                                    icon: Icons.delete_outline_rounded,
+                                    isDestructive: true,
+                                  );
+                                  if (confirmed == true) {
+                                    engine.unregisterDriver(src.id);
+                                    if (context.mounted) {
+                                      showMellowToast(
+                                        context,
+                                        '已卸载自定义音源「${src.name}」',
+                                        icon: Icons.delete_outline_rounded,
+                                      );
+                                    }
+                                  }
+                                },
+                              ),
+                            Switch(
+                              value: src.isEnabled,
+                              activeThumbColor: theme.accentColor,
+                              onChanged: (val) =>
+                                  engine.setSourceEnabled(src.id, val),
+                            ),
+                          ],
+                        ),
                       ),
                     );
                   },

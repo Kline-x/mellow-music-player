@@ -7,6 +7,7 @@ import '../../../core/audio/track_model.dart';
 import '../../../core/sources/lx_script_runner.dart';
 import '../../../core/sources/lx_script_sandbox.dart';
 import '../../../core/sources/lx_source_model.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
@@ -87,7 +88,19 @@ send(EVENT_NAMES.inited, {
       return;
     }
     try {
-      final meta = LxSourceMetadata.fromScriptHeader(text);
+      final header = LxScriptRunner.parseScriptHeader(text);
+      final meta = LxSourceMetadata(
+        id: header.id ?? 'custom_${header.name.hashCode.abs().toRadixString(16)}',
+        name: header.name,
+        description: header.description,
+        version: header.version,
+        author: header.author,
+        homepage: header.homepage,
+        isBuiltIn: false,
+        isEnabled: true,
+        isTemplatePlaceholder: false,
+        scriptContent: text,
+      );
       final hasCapability = LxScriptRunner.hasSandboxEventHandlers(text) ||
           LxScriptRunner.extractScriptEndpoint(text) != null ||
           LxScriptRunner.isAlgerJsonConfig(text.trim());
@@ -133,14 +146,14 @@ send(EVENT_NAMES.inited, {
     try {
       final meta = await LxSourceEngine.instance.importScriptFromUrl(url);
       if (mounted) {
+        final navigator = Navigator.of(context);
         widget.onImportSuccess?.call();
-        Navigator.of(context).pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('成功导入并挂载音源: ${meta.name} (v${meta.version})'),
-            backgroundColor: Colors.teal.shade700,
-          ),
+        showMellowToast(
+          context,
+          '成功导入并挂载音源: ${meta.name} (v${meta.version})',
+          icon: Icons.check_circle_rounded,
         );
+        navigator.pop();
       }
     } catch (e) {
       if (mounted) {
@@ -166,14 +179,14 @@ send(EVENT_NAMES.inited, {
     try {
       final meta = LxSourceEngine.instance.importScript(script);
       if (mounted) {
+        final navigator = Navigator.of(context);
         widget.onImportSuccess?.call();
-        Navigator.of(context).pop();
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('已成功导入并加载自定义音源: ${meta.name} (v${meta.version})'),
-            backgroundColor: Colors.teal.shade700,
-          ),
+        showMellowToast(
+          context,
+          '已成功导入并加载自定义音源: ${meta.name} (v${meta.version})',
+          icon: Icons.check_circle_rounded,
         );
+        navigator.pop();
       }
     } catch (e) {
       if (mounted) {
@@ -405,6 +418,7 @@ send(EVENT_NAMES.inited, {
                                 ? theme.accentColor
                                 : Colors.amber.shade700,
                           ),
+                          maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                         const SizedBox(height: 2),
@@ -601,8 +615,10 @@ class _ViewScriptSourceModalState extends State<ViewScriptSourceModal> {
                     icon: Icons.copy_rounded,
                     onTap: () {
                       Clipboard.setData(ClipboardData(text: metadata.scriptContent!));
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        const SnackBar(content: Text('脚本源码已复制到剪贴板')),
+                      showMellowToast(
+                        context,
+                        '脚本源码已复制到剪贴板',
+                        icon: Icons.copy_rounded,
                       );
                     },
                   )
@@ -814,7 +830,7 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
             child: ListView.builder(
               controller: _scrollController,
               itemCount: sources.length,
-              itemBuilder: (context, idx) {
+              itemBuilder: (itemCtx, idx) {
                 final s = sources[idx];
                 final id = s['id'] as String;
                 final name = s['name'] as String;
@@ -823,13 +839,21 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
                 final icon = s['icon'] as IconData;
                 final color = s['color'] as Color;
                 final isAvailable = s['available'] as bool? ?? true;
-                final matchKey = id
-                    .replaceAll('-sq', '')
-                    .replaceAll('-online', '')
-                    .replaceAll('-preview', '')
-                    .replaceAll('-preset', '')
-                    .toLowerCase();
-                final isCurrent = currentSource.toLowerCase().contains(matchKey);
+                final bool isCurrent;
+                if (id.startsWith('lx-') || id.startsWith('lx_')) {
+                  final rawId = id.startsWith('lx-') ? id.substring(3) : id;
+                  final currLower = currentSource.toLowerCase();
+                  isCurrent = currLower == rawId.toLowerCase() ||
+                      currLower == id.toLowerCase();
+                } else {
+                  final matchKey = id
+                      .replaceAll('-sq', '')
+                      .replaceAll('-online', '')
+                      .replaceAll('-preview', '')
+                      .replaceAll('-preset', '')
+                      .toLowerCase();
+                  isCurrent = currentSource.toLowerCase().contains(matchKey);
+                }
                 final isTarget = _switchingTarget == id;
 
                 return Padding(
@@ -843,8 +867,6 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
                           ? null
                           : () async {
                               final navigator = Navigator.of(context);
-                              final messenger = ScaffoldMessenger.of(context);
-                              final safeMargin = mellowDialogSafeMargin(context);
                               setState(() {
                                 _isSwitching = true;
                                 _switchingTarget = id;
@@ -855,18 +877,15 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
                               } catch (e) {
                                 debugPrint('切换音源异常: $e');
                               }
-                              if (!mounted) return;
-                              navigator.pop();
-                              messenger.showSnackBar(
-                                SnackBar(
-                                  content: Text(ok
-                                      ? '已成功切换至【${AudioPlayerService.formatSourceDisplayName(id)}】'
-                                      : '切换失败，该源未匹配到「${widget.track.title}」有效音频'),
-                                  behavior: SnackBarBehavior.floating,
-                                  margin: safeMargin,
-                                  duration: const Duration(seconds: 2),
-                                ),
+                              if (!mounted || !context.mounted) return;
+                              showMellowToast(
+                                context,
+                                ok
+                                    ? '已成功切换至【${AudioPlayerService.formatSourceDisplayName(id)}】'
+                                    : '切换失败，该源未匹配到「${widget.track.title}」有效音频',
+                                isError: !ok,
                               );
+                              navigator.pop();
                             },
                       child: Row(
                         children: [
@@ -922,6 +941,8 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
                                 const SizedBox(height: 3),
                                 Text(
                                   desc,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
                                       fontSize: 11, color: theme.textMuted),
                                 ),

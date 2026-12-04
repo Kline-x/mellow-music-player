@@ -203,6 +203,7 @@ class _MobileScaffoldState extends State<MobileScaffold> {
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
+    final viewPaddingTop = MediaQuery.viewPaddingOf(context).top;
     final viewPaddingBottom = MediaQuery.viewPaddingOf(context).bottom;
     final hasSubPage = _subPageStack.isNotEmpty;
     final isPersonalFmActive = _topRoute?.page == MobileSubPage.personalFm;
@@ -383,27 +384,44 @@ class _MobileScaffoldState extends State<MobileScaffold> {
                                 ),
                               ),
 
-                            // 3.5. 顶部柔和状态栏渐变罩 & 底部 36dp 画布渐隐遮罩层（彻底防透字穿缝与文字重叠）
+                            // 3.5. 顶部状态栏/灵动岛渐变遮罩 & 底部底栏/MiniPlayer 夹缝渐变遮罩层（彻底防滚动内容穿缝与重叠）
                             Positioned(
                               top: 0,
                               left: 0,
                               right: 0,
-                              height: MediaQuery.viewPaddingOf(context).top +
-                                  (hasFloatingDynamicIsland ? 44.0 : 18.0),
+                              height: hasFloatingDynamicIsland
+                                  ? (viewPaddingTop > 0
+                                          ? viewPaddingTop
+                                          : 8.0) +
+                                      64.0
+                                  : viewPaddingTop + 24.0,
                               child: IgnorePointer(
                                 child: DecoratedBox(
+                                  key: const Key('mobile_top_island_scrim'),
                                   decoration: BoxDecoration(
                                     gradient: LinearGradient(
                                       begin: Alignment.topCenter,
                                       end: Alignment.bottomCenter,
-                                      colors: [
-                                        theme.canvasColor
-                                            .withValues(alpha: 0.90),
-                                        theme.canvasColor
-                                            .withValues(alpha: 0.45),
-                                        theme.canvasColor.withValues(alpha: 0.0),
-                                      ],
-                                      stops: const [0.0, 0.55, 1.0],
+                                      colors: hasFloatingDynamicIsland
+                                          ? [
+                                              theme.canvasColor,
+                                              theme.canvasColor
+                                                  .withValues(alpha: 0.98),
+                                              theme.canvasColor
+                                                  .withValues(alpha: 0.62),
+                                              theme.canvasColor
+                                                  .withValues(alpha: 0.0),
+                                            ]
+                                          : [
+                                              theme.canvasColor,
+                                              theme.canvasColor
+                                                  .withValues(alpha: 0.88),
+                                              theme.canvasColor
+                                                  .withValues(alpha: 0.0),
+                                            ],
+                                      stops: hasFloatingDynamicIsland
+                                          ? const [0.0, 0.62, 0.82, 1.0]
+                                          : const [0.0, 0.72, 1.0],
                                     ),
                                   ),
                                 ),
@@ -414,29 +432,74 @@ class _MobileScaffoldState extends State<MobileScaffold> {
                                 left: 0,
                                 right: 0,
                                 bottom: 0,
-                                height: (hasBottomNav
-                                        ? 100.0
-                                        : (hasMiniPlayer ? 76.0 : 36.0)) +
+                                height: (hasBottomNav && hasMiniPlayer
+                                        ? 152.0
+                                        : (hasBottomNav
+                                            ? 88.0
+                                            : (hasMiniPlayer ? 96.0 : 36.0))) +
                                     viewPaddingBottom,
                                 child: IgnorePointer(
                                   child: DecoratedBox(
+                                    key: const Key('mobile_bottom_bar_scrim'),
                                     decoration: BoxDecoration(
                                       gradient: LinearGradient(
                                         begin: Alignment.bottomCenter,
                                         end: Alignment.topCenter,
-                                        colors: [
-                                          theme.canvasColor
-                                              .withValues(alpha: 0.94),
-                                          theme.canvasColor
-                                              .withValues(alpha: 0.72),
-                                          theme.canvasColor
-                                              .withValues(alpha: 0.0),
-                                        ],
-                                        stops: hasBottomNav
-                                            ? const [0.0, 0.64, 1.0]
-                                            : (hasMiniPlayer
-                                                ? const [0.0, 0.52, 1.0]
-                                                : const [0.0, 0.35, 1.0]),
+                                        colors: hasBottomNav && hasMiniPlayer
+                                            ? [
+                                                theme.canvasColor,
+                                                theme.canvasColor
+                                                    .withValues(alpha: 0.99),
+                                                theme.canvasColor
+                                                    .withValues(alpha: 0.72),
+                                                theme.canvasColor
+                                                    .withValues(alpha: 0.0),
+                                              ]
+                                            : (hasBottomNav
+                                                ? [
+                                                    theme.canvasColor,
+                                                    theme.canvasColor
+                                                        .withValues(
+                                                            alpha: 0.98),
+                                                    theme.canvasColor
+                                                        .withValues(alpha: 0.0),
+                                                  ]
+                                                : (hasMiniPlayer
+                                                    ? [
+                                                        theme.canvasColor,
+                                                        theme.canvasColor
+                                                            .withValues(
+                                                                alpha: 0.98),
+                                                        theme.canvasColor
+                                                            .withValues(
+                                                                alpha: 0.68),
+                                                        theme.canvasColor
+                                                            .withValues(
+                                                                alpha: 0.0),
+                                                      ]
+                                                    : [
+                                                        theme.canvasColor
+                                                            .withValues(
+                                                                alpha: 0.96),
+                                                        theme.canvasColor
+                                                            .withValues(
+                                                                alpha: 0.55),
+                                                        theme.canvasColor
+                                                            .withValues(
+                                                                alpha: 0.0),
+                                                      ])),
+                                        stops: hasBottomNav && hasMiniPlayer
+                                            ? const [0.0, 0.60, 0.84, 1.0]
+                                            : (hasBottomNav
+                                                ? const [0.0, 0.74, 1.0]
+                                                : (hasMiniPlayer
+                                                    ? const [
+                                                        0.0,
+                                                        0.45,
+                                                        0.78,
+                                                        1.0,
+                                                      ]
+                                                    : const [0.0, 0.45, 1.0])),
                                       ),
                                     ),
                                   ),

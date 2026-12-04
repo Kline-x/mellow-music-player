@@ -1205,12 +1205,25 @@ class LxSourceEngine extends ChangeNotifier {
       _preferredQuality = AudioQuality.fromString(savedQuality);
     }
 
-    // 2. 恢复保存的第三方脚本
+    // 2. 恢复保存的第三方脚本（过滤并自动净化覆盖升级遗留的旧内置死链模板污染）
     final savedScripts = storage.getCustomScripts();
+    bool hadLegacyBuiltinPollution = false;
     if (savedScripts != null && savedScripts.isNotEmpty) {
       for (final script in savedScripts) {
         try {
           final customDriver = LxCustomScriptDriver.fromScript(script);
+          final isLegacyBuiltin =
+              _builtinPlaceholderIds.contains(customDriver.metadata.id) ||
+                  customDriver.metadata.author.contains('Mellow Community') ||
+                  customDriver.metadata.author == 'MellowLxCommunity';
+          if (isLegacyBuiltin) {
+            hadLegacyBuiltinPollution = true;
+            final existing = _drivers.remove(customDriver.metadata.id);
+            if (existing is LxCustomScriptDriver) {
+              existing.dispose();
+            }
+            continue;
+          }
           _drivers[customDriver.metadata.id] = customDriver;
           if (!customDriver.isTemplatePlaceholder &&
               LxScriptRunner.hasSandboxEventHandlers(script)) {
@@ -1257,6 +1270,11 @@ class LxSourceEngine extends ChangeNotifier {
     // 挂载落雪官方内置音源驱动 (真实网络直连)
     if (!_drivers.containsKey('lx_official_builtin')) {
       _drivers['lx_official_builtin'] = LxOfficialSourceDriver();
+    }
+
+    // 若检测到覆盖升级遗留的旧内置死链模板污染，立即覆写净化本地持久化
+    if (hadLegacyBuiltinPollution) {
+      _persistCustomScripts();
     }
 
     // 3. 恢复主活跃音源
