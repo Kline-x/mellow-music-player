@@ -144,7 +144,7 @@ void main() {
     verifyPageRendered('个性化设置', find.text('个性化设置'));
 
     // 9. 展开巨幕全屏歌词 (Lyrics)
-    await tester.tap(find.byTooltip('展开巨幕全屏歌词'));
+    await tester.tap(find.byTooltip('展开巨幕全屏歌词 (L)'));
     await tester.pump(const Duration(milliseconds: 120));
     verifyPageRendered(
       '巨幕全屏歌词',
