@@ -390,9 +390,7 @@ class WebDavSyncService extends ChangeNotifier {
     try {
       return await service.uploadSnapshot(snapshot);
     } finally {
-      if (client == null) {
-        service.dispose();
-      }
+      service.dispose();
     }
   }
 
@@ -412,9 +410,7 @@ class WebDavSyncService extends ChangeNotifier {
         return WebDavSyncResult.failed('云端暂无备份快照或已被清理');
       }
     } finally {
-      if (client == null) {
-        service.dispose();
-      }
+      service.dispose();
     }
   }
 
@@ -427,6 +423,8 @@ class WebDavSyncService extends ChangeNotifier {
   DateTime? _lastSyncTime;
   Timer? _autoSyncTimer;
   bool _isSyncing = false;
+  bool _isDisposed = false;
+  int _autoSyncGeneration = 0;
 
   WebDavSyncService({
     required this.config,
@@ -438,8 +436,10 @@ class WebDavSyncService extends ChangeNotifier {
   String? get errorMessage => _errorMessage;
   DateTime? get lastSyncTime => _lastSyncTime;
   bool get isSyncing => _isSyncing;
+  bool get isDisposed => _isDisposed;
 
   void updateConfig(WebDavConfig newConfig) {
+    if (_isDisposed) return;
     config = newConfig;
     notifyListeners();
   }
@@ -447,6 +447,7 @@ class WebDavSyncService extends ChangeNotifier {
   void _setStatus(WebDavSyncStatus newStatus, {String? error}) {
     _status = newStatus;
     _errorMessage = error;
+    if (_isDisposed) return;
     notifyListeners();
   }
 
@@ -457,6 +458,9 @@ class WebDavSyncService extends ChangeNotifier {
     Map<String, String>? extraHeaders,
     Duration timeout = const Duration(seconds: 10),
   }) async {
+    if (_isDisposed) {
+      throw StateError('WebDavSyncService 已释放，无法发送请求');
+    }
     final request = http.Request(method, uri)
       ..headers.addAll({
         ...config.authHeaders,
@@ -472,6 +476,7 @@ class WebDavSyncService extends ChangeNotifier {
 
   /// 测试 WebDAV 连接与鉴权可用性
   Future<bool> testConnection() async {
+    if (_isDisposed) return false;
     final secWarning = config.securityWarning;
     if (secWarning != null) {
       _setStatus(WebDavSyncStatus.failed, error: secWarning);
@@ -489,10 +494,12 @@ class WebDavSyncService extends ChangeNotifier {
           extraHeaders: const {'Depth': '0'},
         );
       } catch (_) {
+        if (_isDisposed) return false;
         // 部分 WebDAV 服务器不支持根 PROPFIND，使用 HEAD 重试
         final headRes = await _client
             .head(uri, headers: config.authHeaders)
             .timeout(const Duration(seconds: 10));
+        if (_isDisposed) return false;
         if (headRes.statusCode >= 200 && headRes.statusCode < 400) {
           _setStatus(WebDavSyncStatus.idle);
           return true;
@@ -504,6 +511,7 @@ class WebDavSyncService extends ChangeNotifier {
         return false;
       }
 
+      if (_isDisposed) return false;
       if (statusCode >= 200 && statusCode < 400) {
         _setStatus(WebDavSyncStatus.idle);
         return true;
@@ -522,6 +530,7 @@ class WebDavSyncService extends ChangeNotifier {
         return false;
       }
     } catch (e) {
+      if (_isDisposed) return false;
       _setStatus(WebDavSyncStatus.failed, error: '无法连接到 WebDAV 服务器: $e');
       return false;
     }
@@ -529,6 +538,7 @@ class WebDavSyncService extends ChangeNotifier {
 
   /// 确保远程目录存在（若不存在则尝试创建 MKCOL）
   Future<bool> _ensureRemoteDirectory() async {
+    if (_isDisposed) return false;
     try {
       final statusCode = await _sendWithoutBody('MKCOL', config.remoteDirectoryUri);
       // 201 Created 代表创建成功，405 Method Not Allowed 代表目录已存在
@@ -542,6 +552,7 @@ class WebDavSyncService extends ChangeNotifier {
 
   /// 删除远程备份文件（供清理或测试使用，同样强制 drain 释放流）
   Future<bool> deleteRemoteBackup() async {
+    if (_isDisposed) return false;
     final secWarning = config.securityWarning;
     if (secWarning != null) {
       _setStatus(WebDavSyncStatus.failed, error: secWarning);
@@ -557,6 +568,9 @@ class WebDavSyncService extends ChangeNotifier {
 
   /// 上传数据快照到 WebDAV
   Future<WebDavSyncResult> uploadSnapshot(SyncSnapshot snapshot) async {
+    if (_isDisposed) {
+      return WebDavSyncResult.failed('WebDAV 同步服务已释放');
+    }
     final secWarning = config.securityWarning;
     if (secWarning != null) {
       _setStatus(WebDavSyncStatus.failed, error: secWarning);
@@ -566,6 +580,9 @@ class WebDavSyncService extends ChangeNotifier {
     _setStatus(WebDavSyncStatus.uploading);
     try {
       await _ensureRemoteDirectory();
+      if (_isDisposed) {
+        return WebDavSyncResult.failed('WebDAV 同步服务已释放');
+      }
       final targetUri = config.fullBackupUri;
       final rawData = snapshot.toRawJson();
 
@@ -580,6 +597,9 @@ class WebDavSyncService extends ChangeNotifier {
           )
           .timeout(const Duration(seconds: 25));
 
+      if (_isDisposed) {
+        return WebDavSyncResult.failed('WebDAV 同步服务已释放');
+      }
       if (res.statusCode >= 200 && res.statusCode < 300) {
         _lastSyncTime = DateTime.now();
         _setStatus(WebDavSyncStatus.success);
@@ -591,13 +611,16 @@ class WebDavSyncService extends ChangeNotifier {
       }
     } catch (e) {
       final errMsg = '上传快照网络异常: $e';
-      _setStatus(WebDavSyncStatus.failed, error: errMsg);
+      if (!_isDisposed) {
+        _setStatus(WebDavSyncStatus.failed, error: errMsg);
+      }
       return WebDavSyncResult.failed(errMsg);
     }
   }
 
   /// 从 WebDAV 拉取最新快照
   Future<SyncSnapshot?> downloadSnapshot() async {
+    if (_isDisposed) return null;
     final secWarning = config.securityWarning;
     if (secWarning != null) {
       _setStatus(WebDavSyncStatus.failed, error: secWarning);
@@ -614,6 +637,7 @@ class WebDavSyncService extends ChangeNotifier {
           )
           .timeout(const Duration(seconds: 25));
 
+      if (_isDisposed) return null;
       if (res.statusCode == 200) {
         final bodyStr = utf8.decode(res.bodyBytes);
         final snapshot = SyncSnapshot.fromRawJson(bodyStr);
@@ -631,13 +655,18 @@ class WebDavSyncService extends ChangeNotifier {
         return null;
       }
     } catch (e) {
-      _setStatus(WebDavSyncStatus.failed, error: '拉取快照网络异常: $e');
+      if (!_isDisposed) {
+        _setStatus(WebDavSyncStatus.failed, error: '拉取快照网络异常: $e');
+      }
       return null;
     }
   }
 
   /// 核心双向同步（拉取 -> Last-Write-Wins 冲突合并 -> 回传最新快照）
   Future<WebDavSyncResult> sync(SyncSnapshot localSnapshot) async {
+    if (_isDisposed) {
+      return WebDavSyncResult.failed('WebDAV 同步服务已释放');
+    }
     final secWarning = config.securityWarning;
     if (secWarning != null) {
       _setStatus(WebDavSyncStatus.failed, error: secWarning);
@@ -651,6 +680,9 @@ class WebDavSyncService extends ChangeNotifier {
     try {
       // 1. 尝试下载云端快照
       final remoteSnapshot = await downloadSnapshot();
+      if (_isDisposed) {
+        return WebDavSyncResult.failed('WebDAV 同步服务已释放');
+      }
 
       SyncSnapshot mergedSnapshot;
       if (remoteSnapshot == null) {
@@ -667,6 +699,9 @@ class WebDavSyncService extends ChangeNotifier {
 
       // 3. 上传合并后的全量数据快照
       final uploadRes = await uploadSnapshot(mergedSnapshot);
+      if (_isDisposed) {
+        return WebDavSyncResult.failed('WebDAV 同步服务已释放');
+      }
       if (uploadRes.isSuccess) {
         _lastSyncTime = DateTime.now();
         _setStatus(WebDavSyncStatus.success);
@@ -679,7 +714,9 @@ class WebDavSyncService extends ChangeNotifier {
       }
     } catch (e) {
       final msg = '双向同步异常: $e';
-      _setStatus(WebDavSyncStatus.failed, error: msg);
+      if (!_isDisposed) {
+        _setStatus(WebDavSyncStatus.failed, error: msg);
+      }
       return WebDavSyncResult.failed(msg);
     } finally {
       _isSyncing = false;
@@ -692,13 +729,18 @@ class WebDavSyncService extends ChangeNotifier {
     required Future<void> Function(SyncSnapshot merged) onMerged,
   }) {
     stopAutoSync();
-    if (!config.isAutoSyncEnabled) return;
+    if (_isDisposed || !config.isAutoSyncEnabled) return;
 
+    final generation = ++_autoSyncGeneration;
     _autoSyncTimer = Timer.periodic(config.autoSyncInterval, (timer) async {
-      if (_isSyncing) return;
+      if (_isDisposed || _autoSyncGeneration != generation || _isSyncing) {
+        return;
+      }
       try {
         final local = await localSnapshotProvider();
+        if (_isDisposed || _autoSyncGeneration != generation) return;
         final result = await sync(local);
+        if (_isDisposed || _autoSyncGeneration != generation) return;
         if (result.isSuccess && result.snapshot != null) {
           await onMerged(result.snapshot!);
         }
@@ -708,14 +750,17 @@ class WebDavSyncService extends ChangeNotifier {
     });
   }
 
-  /// 停止自动定时同步
+  /// 停止自动定时同步（同步递增代数使在途回调立即失效）
   void stopAutoSync() {
+    _autoSyncGeneration++;
     _autoSyncTimer?.cancel();
     _autoSyncTimer = null;
   }
 
   @override
   void dispose() {
+    if (_isDisposed) return;
+    _isDisposed = true;
     stopAutoSync();
     if (!_isCustomClient) {
       _client.close();

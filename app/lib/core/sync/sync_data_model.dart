@@ -1,6 +1,5 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'package:flutter/foundation.dart';
 import '../audio/track_model.dart';
 import '../audio/equalizer_manager.dart';
@@ -8,7 +7,7 @@ import '../audio/audio_player_service.dart';
 import '../sources/online_music_service.dart';
 import '../storage/storage_service.dart';
 
-/// 可同步的歌曲元数据快照（完整保留 source 与双语歌词翻译）
+/// 可同步的歌曲元数据快照（完整保留 source、isPreview 与双语歌词翻译）
 class SyncTrack {
   final String id;
   final String title;
@@ -20,6 +19,7 @@ class SyncTrack {
   final String? audioUrl;
   final String? localPath;
   final List<LyricLine> lyrics;
+  final bool isPreview;
 
   const SyncTrack({
     required this.id,
@@ -32,6 +32,7 @@ class SyncTrack {
     this.audioUrl,
     this.localPath,
     this.lyrics = const [],
+    this.isPreview = false,
   });
 
   factory SyncTrack.fromTrack(Track track) {
@@ -46,6 +47,7 @@ class SyncTrack {
       audioUrl: track.audioUrl,
       localPath: track.localPath,
       lyrics: track.lyrics,
+      isPreview: track.isPreview,
     );
   }
 
@@ -62,6 +64,7 @@ class SyncTrack {
       localPath: localPath,
       lyrics: lyrics,
       isFavorite: isFavorite,
+      isPreview: isPreview,
     );
   }
 
@@ -75,6 +78,7 @@ class SyncTrack {
         'source': source,
         'audioUrl': audioUrl,
         'localPath': localPath,
+        'isPreview': isPreview,
         if (lyrics.isNotEmpty)
           'lyrics': lyrics
               .map((l) => {
@@ -124,6 +128,7 @@ class SyncTrack {
       audioUrl: json['audioUrl'] as String?,
       localPath: json['localPath'] as String?,
       lyrics: parsedLyrics,
+      isPreview: json['isPreview'] as bool? ?? false,
     );
   }
 
@@ -435,6 +440,8 @@ class SyncPlaybackState {
 
 /// Mellow Music 多端同步完整数据快照模型
 class SyncSnapshot {
+  static const Duration tombstoneRetention = Duration(days: 90);
+
   final String version;
   final String deviceId;
   final String deviceName;
@@ -458,6 +465,14 @@ class SyncSnapshot {
     required this.playbackState,
     this.extra = const {},
   });
+
+  /// 活跃红心收藏数量（过滤软删除墓碑）
+  int get activeFavoritesCount =>
+      favorites.where((f) => !f.isRemoved).length;
+
+  /// 活跃自建/导入歌单数量（过滤软删除墓碑）
+  int get activePlaylistsCount =>
+      playlists.where((p) => !p.isDeleted).length;
 
   static String _resolvePlatformDeviceName() {
     if (kIsWeb) return 'Mellow Web';
@@ -577,50 +592,98 @@ class SyncSnapshot {
     };
   }
 
-  /// 从 LX-Sync 报文导入构建快照
+  static DateTime _parseLxTimestamp(dynamic raw, DateTime fallback) {
+    if (raw is int) {
+      return DateTime.fromMillisecondsSinceEpoch(raw);
+    }
+    if (raw is num) {
+      return DateTime.fromMillisecondsSinceEpoch(raw.toInt());
+    }
+    if (raw != null) {
+      return DateTime.tryParse(raw.toString()) ?? fallback;
+    }
+    return fallback;
+  }
+
+  /// 从 LX-Sync 报文导入构建快照（严禁将 defaultList 试听列表强塞为红心，严禁伪造 DateTime.now() 击穿本地墓碑）
   factory SyncSnapshot.fromLxSyncPayload(
     Map<String, dynamic> payload, {
     required String deviceId,
     required String deviceName,
   }) {
     final data = payload['data'] as Map<String, dynamic>? ?? {};
-    final now = DateTime.now();
+    final epochZero = DateTime.fromMillisecondsSinceEpoch(0);
+    DateTime maxObserved = epochZero;
 
-    final loveListJson = (data['loveList'] as List<dynamic>?) ??
-        (data['defaultList'] as List<dynamic>?) ??
-        [];
-    final favorites = loveListJson.map((item) {
-      final track = SyncTrack.fromJson(item as Map<String, dynamic>);
-      return SyncFavoriteItem(track: track, updatedAt: now);
+    void observe(DateTime dt) {
+      if (dt.isAfter(maxObserved)) {
+        maxObserved = dt;
+      }
+    }
+
+    // 仅从 loveList 解析红心收藏，严禁回退读取 defaultList（试听列表）
+    final loveListJson = (data['loveList'] as List<dynamic>?) ?? const [];
+    final favorites = loveListJson.whereType<Map>().map((rawItem) {
+      final map = Map<String, dynamic>.from(rawItem);
+      final track = SyncTrack.fromJson(map);
+      final itemUpdatedAt =
+          _parseLxTimestamp(map['updatedAt'] ?? map['addedAt'], epochZero);
+      observe(itemUpdatedAt);
+      return SyncFavoriteItem(
+        track: track,
+        updatedAt: itemUpdatedAt,
+        isRemoved: map['isRemoved'] as bool? ?? false,
+      );
     }).toList();
 
-    final userListJson = (data['userList'] as List<dynamic>?) ?? [];
-    final playlists = userListJson.map((pl) {
-      final map = pl as Map<String, dynamic>;
-      final songsList = (map['list'] as List<dynamic>?) ?? [];
+    final userListJson = (data['userList'] as List<dynamic>?) ?? const [];
+    final playlists = userListJson.whereType<Map>().map((rawPl) {
+      final map = Map<String, dynamic>.from(rawPl);
+      final songsList = (map['list'] as List<dynamic>?) ?? const [];
+      final title = map['name'] as String? ?? '导入歌单';
+      final rawId = (map['id'] as String?)?.trim();
+      final plId = (rawId != null && rawId.isNotEmpty)
+          ? rawId
+          : 'lx-pl-${title.hashCode.toUnsigned(32)}';
+      final plUpdatedAt = _parseLxTimestamp(map['updatedAt'], epochZero);
+      observe(plUpdatedAt);
       return SyncPlaylist(
-        id: map['id'] as String? ?? 'lx-pl-${Random().nextInt(10000)}',
-        name: map['name'] as String? ?? '导入歌单',
+        id: plId,
+        name: title,
         songs: songsList
-            .map((s) => SyncTrack.fromJson(s as Map<String, dynamic>))
+            .whereType<Map>()
+            .map((s) => SyncTrack.fromJson(Map<String, dynamic>.from(s)))
             .toList(),
-        updatedAt: now,
+        updatedAt: plUpdatedAt,
+        isDeleted: map['isDeleted'] as bool? ?? false,
       );
     }).toList();
 
-    final defaultListJson = (data['defaultList'] as List<dynamic>?) ?? [];
-    final history = defaultListJson.map((item) {
+    final defaultListJson =
+        (data['defaultList'] as List<dynamic>?) ?? const [];
+    final history = defaultListJson.whereType<Map>().map((rawItem) {
+      final map = Map<String, dynamic>.from(rawItem);
+      final playedAt = _parseLxTimestamp(
+        map['playedAt'] ?? map['updatedAt'],
+        epochZero,
+      );
+      observe(playedAt);
       return SyncHistoryItem(
-        track: SyncTrack.fromJson(item as Map<String, dynamic>),
-        playedAt: now,
+        track: SyncTrack.fromJson(map),
+        playedAt: playedAt,
       );
     }).toList();
+
+    final payloadTs = _parseLxTimestamp(
+      payload['timestamp'] ?? data['timestamp'],
+      maxObserved,
+    );
 
     return SyncSnapshot(
       version: payload['version'] as String? ?? '1.0.0',
       deviceId: deviceId,
       deviceName: deviceName,
-      timestamp: now,
+      timestamp: payloadTs,
       favorites: favorites,
       playlists: playlists,
       history: history,
@@ -629,9 +692,93 @@ class SyncSnapshot {
     );
   }
 
-  /// 冲突解决算法 (Last-Write-Wins, LWW)
-  SyncSnapshot merge(SyncSnapshot other) {
-    // 1. 收藏列表细粒度 LWW 合并（含软删除墓碑）
+  /// 对同 ID 且双方均未删除的歌单执行增量合并（保留较新元信息 + 曲目有序并集）
+  static SyncPlaylist _mergeActivePlaylist(
+    SyncPlaylist localPl,
+    SyncPlaylist remotePl,
+  ) {
+    final remoteIsNewer = remotePl.updatedAt.isAfter(localPl.updatedAt);
+    final newer = remoteIsNewer ? remotePl : localPl;
+    final older = remoteIsNewer ? localPl : remotePl;
+
+    String trackKey(SyncTrack t) =>
+        t.id.isNotEmpty ? t.id : '${t.title}|${t.artist}';
+
+    final mergedSongs = <SyncTrack>[];
+    final seenTrackKeys = <String>{};
+    for (final s in newer.songs) {
+      if (seenTrackKeys.add(trackKey(s))) {
+        mergedSongs.add(s);
+      }
+    }
+    for (final s in older.songs) {
+      if (seenTrackKeys.add(trackKey(s))) {
+        mergedSongs.add(s);
+      }
+    }
+
+    final mergedAllTrackIds = <String>[];
+    final seenIds = <String>{};
+    for (final id in newer.allTrackIds) {
+      if (id.isNotEmpty && seenIds.add(id)) {
+        mergedAllTrackIds.add(id);
+      }
+    }
+    for (final id in older.allTrackIds) {
+      if (id.isNotEmpty && seenIds.add(id)) {
+        mergedAllTrackIds.add(id);
+      }
+    }
+
+    return newer.copyWith(
+      songs: mergedSongs,
+      allTrackIds: mergedAllTrackIds,
+    );
+  }
+
+  /// 冲突解决算法 (Last-Write-Wins, LWW + 同歌单曲目并集 + 90 天过期墓碑 GC)
+  SyncSnapshot merge(SyncSnapshot other, {DateTime? now}) {
+    // 计算本轮合并的基准参考时间，用于在生产中清理超过 90 天的旧墓碑且不误伤全量历史基准单测
+    DateTime maxObserved = timestamp.isAfter(other.timestamp)
+        ? timestamp
+        : other.timestamp;
+    void observe(DateTime dt) {
+      if (dt.isAfter(maxObserved)) {
+        maxObserved = dt;
+      }
+    }
+
+    for (final f in favorites) {
+      observe(f.updatedAt);
+    }
+    for (final f in other.favorites) {
+      observe(f.updatedAt);
+    }
+    for (final p in playlists) {
+      observe(p.updatedAt);
+    }
+    for (final p in other.playlists) {
+      observe(p.updatedAt);
+    }
+    for (final h in history) {
+      observe(h.playedAt);
+    }
+    for (final h in other.history) {
+      observe(h.playedAt);
+    }
+    observe(equalizer.updatedAt);
+    observe(other.equalizer.updatedAt);
+    observe(playbackState.updatedAt);
+    observe(other.playbackState.updatedAt);
+
+    final effectiveNow = now ??
+        (maxObserved.millisecondsSinceEpoch > 0 ? maxObserved : DateTime.now());
+
+    bool isExpiredTombstone(DateTime updatedAt) {
+      return effectiveNow.difference(updatedAt) > tombstoneRetention;
+    }
+
+    // 1. 收藏列表细粒度 LWW 合并（含软删除墓碑与 90 天 GC）
     final Map<String, SyncFavoriteItem> favMap = {};
     for (final item in favorites) {
       favMap[item.track.id] = item;
@@ -642,21 +789,29 @@ class SyncSnapshot {
         favMap[otherItem.track.id] = otherItem;
       }
     }
-    final mergedFavorites = favMap.values.toList()
+    final mergedFavorites = favMap.values
+        .where((f) => !(f.isRemoved && isExpiredTombstone(f.updatedAt)))
+        .toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
-    // 2. 自建与导入歌单细粒度 LWW 合并（含软删除墓碑）
+    // 2. 自建与导入歌单细粒度 LWW 合并（双方均未删除时做曲目有序并集，含 90 天墓碑 GC）
     final Map<String, SyncPlaylist> playlistMap = {};
     for (final p in playlists) {
       playlistMap[p.id] = p;
     }
     for (final otherP in other.playlists) {
       final existing = playlistMap[otherP.id];
-      if (existing == null || otherP.updatedAt.isAfter(existing.updatedAt)) {
+      if (existing == null) {
+        playlistMap[otherP.id] = otherP;
+      } else if (!existing.isDeleted && !otherP.isDeleted) {
+        playlistMap[otherP.id] = _mergeActivePlaylist(existing, otherP);
+      } else if (otherP.updatedAt.isAfter(existing.updatedAt)) {
         playlistMap[otherP.id] = otherP;
       }
     }
-    final mergedPlaylists = playlistMap.values.toList()
+    final mergedPlaylists = playlistMap.values
+        .where((p) => !(p.isDeleted && isExpiredTombstone(p.updatedAt)))
+        .toList()
       ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
     // 3. 播放历史合并 (按播放时间降序排重，保留前 300 条)
@@ -864,7 +1019,7 @@ class SyncSnapshot {
 
     return SyncSnapshot(
       version: '1.0.0',
-      deviceId: deviceId ?? 'mellow-client-${Random.secure().nextInt(90000) + 10000}',
+      deviceId: deviceId ?? storage.getDeviceId(),
       deviceName: deviceName ?? _resolvePlatformDeviceName(),
       timestamp: snapshotTs,
       favorites: favItems,
@@ -982,7 +1137,56 @@ class SyncSnapshot {
     await storage
         .saveEqualizerUpdatedAt(snapshot.equalizer.updatedAt.millisecondsSinceEpoch);
 
-    // 5. 触发 AudioPlayerService 全量热刷新
-    player.reloadFromStorage();
+    // 5. 按 LWW 同步还原播放状态（PlaybackMode 与适用场景下的进度）并严格保留远端真实 updatedAt
+    final localPlaybackUpdatedMs = storage.getPlaybackStateUpdatedAt();
+    final remotePlaybackUpdatedMs =
+        snapshot.playbackState.updatedAt.millisecondsSinceEpoch;
+    final shouldApplyPlaybackState = remotePlaybackUpdatedMs > 0 &&
+        (localPlaybackUpdatedMs <= 0 ||
+            remotePlaybackUpdatedMs > localPlaybackUpdatedMs);
+
+    if (shouldApplyPlaybackState) {
+      final matchedMode = PlaybackMode.values
+          .where((m) => m.name == snapshot.playbackState.playbackMode)
+          .firstOrNull;
+      if (matchedMode != null) {
+        await storage.savePlaybackMode(matchedMode.name);
+      }
+
+      final remoteTrackId = snapshot.playbackState.currentTrackId;
+      final remotePosMs = snapshot.playbackState.positionMs;
+      int? clampedPosMs;
+      if (remoteTrackId != null &&
+          remoteTrackId.isNotEmpty &&
+          remotePosMs >= 0) {
+        final maxDurationMs = snapshot.playbackState.durationMs > 0
+            ? snapshot.playbackState.durationMs
+            : player.duration.inMilliseconds;
+        clampedPosMs = maxDurationMs > 0
+            ? remotePosMs.clamp(0, maxDurationMs).toInt()
+            : remotePosMs;
+
+        final currentQueue = storage.getPlaybackQueue();
+        final currentIdx = storage.getPlaybackQueueIndex();
+        if (currentQueue.isNotEmpty &&
+            currentIdx >= 0 &&
+            currentIdx < currentQueue.length &&
+            currentQueue[currentIdx].id == remoteTrackId) {
+          await storage.savePlaybackQueuePositionMs(clampedPosMs);
+        }
+      }
+
+      await storage.savePlaybackStateUpdatedAt(remotePlaybackUpdatedMs);
+      player.reloadFromStorage();
+
+      if (clampedPosMs != null &&
+          !player.isPlaying &&
+          player.currentTrack?.id == remoteTrackId) {
+        player.seek(Duration(milliseconds: clampedPosMs));
+      }
+    } else {
+      // 触发 AudioPlayerService 全量热刷新
+      player.reloadFromStorage();
+    }
   }
 }
