@@ -11,6 +11,8 @@ final class FloatingLyricPanel: NSPanel {
 
     private static let posXKey = "mellow_floating_lyric_pos_x"
     private static let posYKey = "mellow_floating_lyric_pos_y"
+    private static let minVisibleIntersectionWidth: CGFloat = 80.0
+    private static let minVisibleIntersectionHeight: CGFloat = 40.0
 
     private let backgroundEffectView = NSVisualEffectView()
     private let borderOverlayView = NSView()
@@ -21,6 +23,7 @@ final class FloatingLyricPanel: NSPanel {
     private var isClickThroughEnabled: Bool = false
     private var isHovering: Bool = false
     private var trackingArea: NSTrackingArea?
+    private var isApplyingProgrammaticMove: Bool = false
 
     var onPositionChanged: ((CGPoint) -> Void)?
 
@@ -35,10 +38,55 @@ final class FloatingLyricPanel: NSPanel {
         configurePanelBehavior()
         setupContentViews()
         applyFontSize(17.5, level: "normal")
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowDidMove(_:)),
+            name: NSWindow.didMoveNotification,
+            object: self
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged(_:)),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+    }
+
+    private static func hasSufficientVisibleIntersection(_ rect: NSRect) -> Bool {
+        let requiredWidth = min(minVisibleIntersectionWidth, rect.width)
+        let requiredHeight = min(minVisibleIntersectionHeight, rect.height)
+        return NSScreen.screens.contains { screen in
+            let intersection = screen.visibleFrame.intersection(rect)
+            return !intersection.isNull
+                && intersection.width >= requiredWidth
+                && intersection.height >= requiredHeight
+        }
+    }
+
+    private static func clampFrameToVisibleScreen(_ candidate: NSRect) -> NSRect {
+        if hasSufficientVisibleIntersection(candidate) {
+            return candidate
+        }
+        let targetVisible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let minX = targetVisible.minX
+        let maxX = max(targetVisible.minX, targetVisible.maxX - candidate.width)
+        let clampedX = min(max(candidate.origin.x, minX), maxX)
+
+        let minY = targetVisible.minY
+        let maxY = max(targetVisible.minY, targetVisible.maxY - candidate.height)
+        let clampedY = min(max(candidate.origin.y, minY), maxY)
+        return NSRect(x: clampedX, y: clampedY, width: candidate.width, height: candidate.height)
     }
 
     private static func loadInitialFrame() -> NSRect {
-        let screen = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let screen = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let width: CGFloat = 680
         let height: CGFloat = 92
 
@@ -47,10 +95,11 @@ final class FloatingLyricPanel: NSPanel {
             let x = CGFloat(defaults.double(forKey: posXKey))
             let y = CGFloat(defaults.double(forKey: posYKey))
             let saved = NSRect(x: x, y: y, width: width, height: height)
-            // 确保记忆坐标仍在当前屏幕可视范围内
-            if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(saved) }) {
+            // 确保记忆坐标与当前屏幕至少保留 80x40pt 可见交集，否则拉回主屏可见区
+            if hasSufficientVisibleIntersection(saved) {
                 return saved
             }
+            return clampFrameToVisibleScreen(saved)
         }
 
         let defaultX = screen.origin.x + (screen.width - width) / 2.0
@@ -169,9 +218,19 @@ final class FloatingLyricPanel: NSPanel {
         updateBackdropVisibility()
     }
 
-    override func mouseUp(with event: NSEvent) {
-        super.mouseUp(with: event)
+    @objc private func handleWindowDidMove(_ notification: Notification) {
+        guard !isApplyingProgrammaticMove else { return }
         persistCurrentPosition()
+    }
+
+    @objc private func handleScreenParametersChanged(_ notification: Notification) {
+        let safeFrame = Self.clampFrameToVisibleScreen(frame)
+        if safeFrame.origin != frame.origin {
+            isApplyingProgrammaticMove = true
+            setFrameOrigin(safeFrame.origin)
+            isApplyingProgrammaticMove = false
+            persistCurrentPosition()
+        }
     }
 
     // MARK: - 对外控制 API
@@ -250,8 +309,11 @@ final class FloatingLyricPanel: NSPanel {
     }
 
     func setPanelPosition(x: CGFloat, y: CGFloat) {
-        let target = NSPoint(x: x, y: y)
-        setFrameOrigin(target)
+        let candidate = NSRect(x: x, y: y, width: frame.width, height: frame.height)
+        let safeFrame = Self.clampFrameToVisibleScreen(candidate)
+        isApplyingProgrammaticMove = true
+        setFrameOrigin(safeFrame.origin)
+        isApplyingProgrammaticMove = false
         persistCurrentPosition()
     }
 

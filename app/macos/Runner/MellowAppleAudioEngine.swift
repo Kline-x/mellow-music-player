@@ -207,14 +207,10 @@ private final class DspParameterHub {
         s.enabled = enabled
 
         var mask: UInt16 = 0
-        var maxPositiveGain = 0.0
         for i in 0..<10 {
             let g = bandGainsDb[i]
             if abs(g) > 0.05 {
                 mask |= (1 << i)
-            }
-            if g > maxPositiveGain {
-                maxPositiveGain = g
             }
         }
         s.activeBandMask = mask
@@ -235,14 +231,28 @@ private final class DspParameterHub {
         s.hasBassBoost = bassDb > 0.05
         s.bassCoeffs = BiquadCoeffs.lowShelf(frequency: 85.0, sampleRate: sr, gainDb: bassDb)
 
-        // 前置防破音增益补偿：高增幅时自动预留动态余量，再结合软削波限幅
-        let totalPeak = maxPositiveGain + bassDb * 0.6
-        let preampDb = totalPeak > 4.0 ? -min(5.5, (totalPeak - 4.0) * 0.42) : 0.0
+        // 前置防破音动态余量：补齐相邻倍频程 (Q=1.414) 侧翼耦合及 Low-Shelf 低频叠加余量
+        let lowShelfWeights: [Double] = [1.0, 0.85, 0.35, 0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        let adjacentOctaveCoupling = 0.25
+        var coupledPeakDb = bassDb
+        for i in 0..<10 {
+            let selfPos = max(0.0, bandGainsDb[i])
+            let leftPos = i > 0 ? max(0.0, bandGainsDb[i - 1]) : 0.0
+            let rightPos = i < 9 ? max(0.0, bandGainsDb[i + 1]) : 0.0
+            let localEffectiveDb = selfPos + (leftPos + rightPos) * adjacentOctaveCoupling + bassDb * lowShelfWeights[i]
+            if localEffectiveDb > coupledPeakDb {
+                coupledPeakDb = localEffectiveDb
+            }
+        }
+        let preampDb = coupledPeakDb > 2.0 ? -min(14.0, (coupledPeakDb - 2.0) * 0.72) : 0.0
         s.preampLinear = Float(pow(10.0, preampDb / 20.0))
 
-        // Mid-Side 3D 环绕声场矩阵参数
-        s.stereoWidth = Float(1.0 + spatializer * 0.75)
-        s.midGain = Float(1.0 - spatializer * 0.08)
+        // Mid-Side 3D 环绕声场矩阵：宽度上限收紧为 1.0 ~ 1.40，并实施 M/S 等功率归一化
+        let rawMidGain = 1.0 - spatializer * 0.08
+        let rawSideGain = 1.0 + spatializer * 0.40
+        let msPowerNorm = 1.0 / sqrt(0.5 * (rawMidGain * rawMidGain + rawSideGain * rawSideGain))
+        s.midGain = Float(rawMidGain * msPowerNorm)
+        s.stereoWidth = Float(rawSideGain * msPowerNorm)
 
         snapshot = s
     }
@@ -303,12 +313,12 @@ private final class TapDspContext {
     @inline(__always)
     private func softClipLimiter(_ x: Float) -> Float {
         let absX = abs(x)
-        if absX <= 0.75 {
+        if absX <= 0.88 {
             return x
         }
         let sign: Float = x >= 0.0 ? 1.0 : -1.0
-        let excess = (absX - 0.75) / 0.235
-        return sign * (0.75 + 0.235 * tanhf(excess))
+        let excess = (absX - 0.88) / 0.105
+        return sign * (0.88 + 0.105 * tanhf(excess))
     }
 
     func processAudioBufferList(_ bufferListPtr: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
@@ -458,6 +468,7 @@ final class MellowAppleAudioEngine: NSObject {
     private weak var fallbackSmtcChannel: FlutterMethodChannel?
 
     private var player: AVPlayer?
+    private var currentAsset: AVURLAsset?
     private var currentItem: AVPlayerItem?
     private var timeObserver: Any?
     private var itemStatusObserver: NSKeyValueObservation?
@@ -466,11 +477,14 @@ final class MellowAppleAudioEngine: NSObject {
 
     private var currentVolume: Float = 0.85
     private var isPrepared: Bool = false
+    private var wantToPlay: Bool = false
+    private var wasPlayingBeforeInterruption: Bool = false
     private var pendingSeekMs: Int64?
     private var remoteCommandsRegistered: Bool = false
     private var audioSessionObserversRegistered: Bool = false
 
     // Now Playing 元数据缓存
+    private var npTrackId: String = ""
     private var npTitle: String = ""
     private var npArtist: String = ""
     private var npAlbum: String = ""
@@ -515,11 +529,28 @@ final class MellowAppleAudioEngine: NSObject {
                 result(FlutterError(code: "INVALID_ARGS", message: "url cannot be empty", details: nil))
                 return
             }
+            var customHeaders: [String: String]? = nil
+            if let rawHeaders = args?["headers"] as? [String: Any] {
+                var cleaned: [String: String] = [:]
+                for (k, v) in rawHeaders {
+                    let trimmedKey = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if trimmedKey.isEmpty { continue }
+                    if let s = v as? String {
+                        cleaned[trimmedKey] = s
+                    } else if !(v is NSNull) {
+                        cleaned[trimmedKey] = "\(v)"
+                    }
+                }
+                if !cleaned.isEmpty {
+                    customHeaders = cleaned
+                }
+            }
             isAppleAudioActive = true
-            play(urlString: urlStr)
+            play(urlString: urlStr, headers: customHeaders)
             result(true)
 
         case "pause":
+            wasPlayingBeforeInterruption = false
             pause()
             result(true)
 
@@ -551,6 +582,7 @@ final class MellowAppleAudioEngine: NSObject {
             result(true)
 
         case "updateNowPlaying":
+            let trackId = args?["trackId"] as? String ?? ""
             let title = args?["title"] as? String ?? ""
             let artist = args?["artist"] as? String ?? ""
             let album = args?["album"] as? String ?? ""
@@ -559,6 +591,7 @@ final class MellowAppleAudioEngine: NSObject {
             let positionMs = (args?["positionMs"] as? NSNumber)?.int64Value ?? 0
             let isPlaying = (args?["isPlaying"] as? Bool) ?? false
             updateNowPlaying(
+                trackId: trackId,
                 title: title,
                 artist: artist,
                 album: album,
@@ -583,14 +616,18 @@ final class MellowAppleAudioEngine: NSObject {
 
     // MARK: - 播放与音频管线构建
 
-    func play(urlString: String) {
+    func play(urlString: String, headers: [String: String]? = nil) {
         let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let mediaUrl = resolveMediaURL(trimmed) else {
+            wantToPlay = false
+            wasPlayingBeforeInterruption = false
             emitPlaybackError(code: "INVALID_URL", message: "无效音频地址: \(trimmed)")
             return
         }
 
         if mediaUrl.isFileURL && !FileManager.default.fileExists(atPath: mediaUrl.path) {
+            wantToPlay = false
+            wasPlayingBeforeInterruption = false
             emitPlaybackError(code: "FILE_NOT_FOUND", message: "本地音频文件不存在: \(mediaUrl.path)")
             return
         }
@@ -599,22 +636,37 @@ final class MellowAppleAudioEngine: NSObject {
         let sessionToken = playSessionToken
         isPrepared = false
         pendingSeekMs = nil
+        wantToPlay = true
+        wasPlayingBeforeInterruption = false
 
-        activateAudioSession()
+        // 取消前一次尚未完成加载的异步资源，避免旧请求回调串音或占用网络
+        currentAsset?.cancelLoading()
+        currentAsset = nil
         cleanupPlayerObservers()
         player?.pause()
 
         var assetOptions: [String: Any] = [:]
         if !mediaUrl.isFileURL {
-            var headers: [String: String] = ["User-Agent": Self.desktopUserAgent]
+            var mergedHeaders: [String: String] = ["User-Agent": Self.desktopUserAgent]
             let host = mediaUrl.host?.lowercased() ?? ""
             if host.contains("music.126.net") || host.contains("163.com") {
-                headers["Referer"] = "https://music.163.com/"
+                mergedHeaders["Referer"] = "https://music.163.com/"
             }
-            assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = headers
+            if let customHeaders = headers, !customHeaders.isEmpty {
+                for (k, v) in customHeaders {
+                    let key = k.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if key.isEmpty { continue }
+                    if let dupKey = mergedHeaders.keys.first(where: { $0.caseInsensitiveCompare(key) == .orderedSame }) {
+                        mergedHeaders.removeValue(forKey: dupKey)
+                    }
+                    mergedHeaders[key] = v
+                }
+            }
+            assetOptions["AVURLAssetHTTPHeaderFieldsKey"] = mergedHeaders
         }
 
         let asset = AVURLAsset(url: mediaUrl, options: assetOptions)
+        currentAsset = asset
         asset.loadValuesAsynchronously(forKeys: ["tracks"]) { [weak self] in
             DispatchQueue.main.async {
                 guard let self = self, self.playSessionToken == sessionToken else { return }
@@ -624,7 +676,7 @@ final class MellowAppleAudioEngine: NSObject {
     }
 
     private func startPlayerWithAsset(_ asset: AVURLAsset, sessionToken: UInt64) {
-        guard playSessionToken == sessionToken else { return }
+        guard playSessionToken == sessionToken, asset === currentAsset else { return }
 
         let item = AVPlayerItem(asset: asset)
         if let audioMix = buildDspAudioMix(for: asset) {
@@ -645,7 +697,15 @@ final class MellowAppleAudioEngine: NSObject {
         avPlayer.automaticallyWaitsToMinimizeStalling = true
 
         attachObservers(to: avPlayer, item: item, sessionToken: sessionToken)
-        avPlayer.play()
+        // 仅当用户仍期望播放时才激活 AVAudioSession 并起播，彻底防止加载期暂停后的“幽灵自启”
+        if wantToPlay {
+            activateAudioSession()
+            avPlayer.play()
+        } else {
+            avPlayer.pause()
+            npIsPlaying = false
+            refreshNowPlayingInfoDictionary()
+        }
     }
 
     private func buildDspAudioMix(for asset: AVAsset) -> AVAudioMix? {
@@ -722,6 +782,13 @@ final class MellowAppleAudioEngine: NSObject {
                 guard let self = self, self.playSessionToken == sessionToken else { return }
                 switch p.timeControlStatus {
                 case .playing:
+                    if !self.wantToPlay {
+                        p.pause()
+                        self.npIsPlaying = false
+                        self.emitPlayingChanged(false)
+                        self.refreshNowPlayingInfoDictionary()
+                        return
+                    }
                     self.npIsPlaying = true
                     self.emitPlayingChanged(true)
                     self.refreshNowPlayingInfoDictionary()
@@ -784,6 +851,7 @@ final class MellowAppleAudioEngine: NSObject {
     }
 
     func pause() {
+        wantToPlay = false
         player?.pause()
         npIsPlaying = false
         emitPlayingChanged(false)
@@ -791,17 +859,24 @@ final class MellowAppleAudioEngine: NSObject {
     }
 
     func resume() {
-        activateAudioSession()
-        player?.play()
-        npIsPlaying = true
-        emitPlayingChanged(true)
-        refreshNowPlayingInfoDictionary()
+        wantToPlay = true
+        if player?.currentItem != nil {
+            activateAudioSession()
+            player?.play()
+            npIsPlaying = true
+            emitPlayingChanged(true)
+            refreshNowPlayingInfoDictionary()
+        }
     }
 
     func stop() {
         playSessionToken &+= 1
+        wantToPlay = false
+        wasPlayingBeforeInterruption = false
         isPrepared = false
         pendingSeekMs = nil
+        currentAsset?.cancelLoading()
+        currentAsset = nil
         cleanupPlayerObservers()
         player?.pause()
         player?.replaceCurrentItem(with: nil)
@@ -837,6 +912,7 @@ final class MellowAppleAudioEngine: NSObject {
     // MARK: - 系统灵动岛 (iOS Dynamic Island) & macOS 控制中心 (Now Playing)
 
     func updateNowPlaying(
+        trackId: String = "",
         title: String,
         artist: String,
         album: String,
@@ -845,11 +921,20 @@ final class MellowAppleAudioEngine: NSObject {
         positionMs: Int64,
         isPlaying: Bool? = nil
     ) {
+        let normalizedTrackId = trackId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isNewTrack = !normalizedTrackId.isEmpty && normalizedTrackId != npTrackId
+        if !normalizedTrackId.isEmpty {
+            npTrackId = normalizedTrackId
+        }
         let coverChanged = coverUrl != npCoverUrl
         npTitle = title
         npArtist = artist
         npAlbum = album
-        if durationMs > 0 { npDurationMs = durationMs }
+        if durationMs > 0 {
+            npDurationMs = durationMs
+        } else if isNewTrack {
+            npDurationMs = 0
+        }
         if positionMs >= 0 { npPositionMs = positionMs }
         if let playing = isPlaying {
             npIsPlaying = playing
@@ -886,10 +971,13 @@ final class MellowAppleAudioEngine: NSObject {
 
     func clearNowPlaying() {
         npIsPlaying = false
+        npTrackId = ""
         npTitle = ""
         npArtist = ""
         npAlbum = ""
         npCoverUrl = ""
+        npDurationMs = 0
+        npPositionMs = 0
         npArtwork = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
         #if os(macOS)
@@ -1024,7 +1112,7 @@ final class MellowAppleAudioEngine: NSObject {
 
     private func setupAudioSessionIfNeeded() {
         #if os(iOS)
-        activateAudioSession()
+        // 仅注册系统音频会话状态监听，禁止在冷启动 init 阶段强占 AVAudioSession.setActive(true)
         guard !audioSessionObserversRegistered else { return }
         audioSessionObserversRegistered = true
 
@@ -1065,11 +1153,17 @@ final class MellowAppleAudioEngine: NSObject {
             guard let self = self else { return }
             switch type {
             case .began:
-                self.pause()
-                self.dispatchMediaButton("pause")
+                let wasPlaying = self.npIsPlaying || self.wantToPlay || (self.player?.timeControlStatus == .playing)
+                self.wasPlayingBeforeInterruption = wasPlaying
+                if wasPlaying {
+                    self.pause()
+                    self.dispatchMediaButton("pause")
+                }
             case .ended:
+                let shouldResume = self.wasPlayingBeforeInterruption
+                self.wasPlayingBeforeInterruption = false
                 let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume) {
+                if shouldResume && options.contains(.shouldResume) {
                     self.resume()
                     self.dispatchMediaButton("play")
                 }
@@ -1088,8 +1182,11 @@ final class MellowAppleAudioEngine: NSObject {
         if reason == .oldDeviceUnavailable {
             DispatchQueue.main.async { [weak self] in
                 guard let self = self else { return }
-                self.pause()
-                self.dispatchMediaButton("pause")
+                if self.npIsPlaying || self.wantToPlay || (self.player?.timeControlStatus == .playing) {
+                    self.wasPlayingBeforeInterruption = false
+                    self.pause()
+                    self.dispatchMediaButton("pause")
+                }
             }
         }
     }
