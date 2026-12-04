@@ -68,6 +68,7 @@ class AudioPlayerService extends ChangeNotifier {
   Duration _duration = Duration.zero;
   PlaybackMode _mode = PlaybackMode.sequence;
   double _volume = 0.85;
+  double? _duckVolume;
 
   /// Fisher-Yates 随机播放序列与历史游标
   List<int> _shuffledOrder = [];
@@ -158,7 +159,8 @@ class AudioPlayerService extends ChangeNotifier {
   Duration get duration => _duration > Duration.zero ? _duration : (currentTrack?.duration ?? Duration.zero);
   bool get isPlaying => _isPlaying;
   PlaybackMode get playbackMode => _mode;
-  double get volume => _volume;
+  double get volume => _duckVolume ?? _volume;
+  double get baseVolume => _volume;
   int? get sleepTimerMinutes => _sleepTimerMinutes;
   int get sleepTimerRemainingSeconds => _sleepTimerRemainingSeconds;
   bool get pauseAfterCurrent => _pauseAfterCurrent;
@@ -1290,7 +1292,7 @@ class AudioPlayerService extends ChangeNotifier {
       _consecutiveFailures = 0;
     });
 
-    await _backend.setVolume(_usesSystemMediaVolumeOnly ? 1.0 : _volume);
+    await _backend.setVolume(volume);
     if (_isDisposed || session != _playSessionId) return false;
 
     _syncAudioEffectsToBackend();
@@ -1354,7 +1356,7 @@ class AudioPlayerService extends ChangeNotifier {
           _currentLoadedTrackId = track.id;
           _consecutiveFailures = 0;
         });
-        await _backend.setVolume(_usesSystemMediaVolumeOnly ? 1.0 : _volume);
+        await _backend.setVolume(volume);
         if (_isDisposed || session != _playSessionId) return;
         _syncAudioEffectsToBackend();
         _syncNowPlayingMetadata(true, overrideTrack: track);
@@ -1940,8 +1942,9 @@ class AudioPlayerService extends ChangeNotifier {
 
   bool isFavorite(String trackId) => _favoriteIds.contains(trackId);
 
-  void setVolume(double val) {
-    if (_usesSystemMediaVolumeOnly) {
+  void setVolume(double val, {bool allowMobileOverride = false}) {
+    _duckVolume = null;
+    if (_usesSystemMediaVolumeOnly && !allowMobileOverride) {
       _volume = 1.0;
       _lastNonZeroVolume = 1.0;
       _backend.setVolume(1.0);
@@ -1951,15 +1954,35 @@ class AudioPlayerService extends ChangeNotifier {
     _volume = val.clamp(0.0, 1.0);
     if (_volume > 0) _lastNonZeroVolume = _volume;
     _backend.setVolume(_volume);
-    StorageService.instance.saveVolume(_volume);
+    if (!_usesSystemMediaVolumeOnly) {
+      StorageService.instance.saveVolume(_volume);
+    }
     notifyListeners();
   }
 
-  void toggleMute() {
-    if (_volume > 0) {
-      setVolume(0);
+  /// 应用语音闪避临时衰减音量（跨平台作用于音频流增益，不持久化覆盖用户基础音量）
+  void applyDuckVolume(double targetVolume) {
+    if (_isDisposed) return;
+    _duckVolume = targetVolume.clamp(0.0, 1.0);
+    _backend.setVolume(_duckVolume!);
+    notifyListeners();
+  }
+
+  /// 解除语音闪避衰减并恢复基础音量
+  void clearDuckVolume({bool notify = true}) {
+    if (_isDisposed || _duckVolume == null) return;
+    _duckVolume = null;
+    _backend.setVolume(_volume);
+    if (notify) {
+      notifyListeners();
+    }
+  }
+
+  void toggleMute({bool allowMobileOverride = false}) {
+    if (volume > 0) {
+      setVolume(0, allowMobileOverride: allowMobileOverride);
     } else {
-      setVolume(_lastNonZeroVolume);
+      setVolume(_lastNonZeroVolume, allowMobileOverride: allowMobileOverride);
     }
   }
 

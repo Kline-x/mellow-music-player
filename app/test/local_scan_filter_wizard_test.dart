@@ -697,5 +697,35 @@ void main() {
       await tester.pump(const Duration(seconds: 3));
       await tester.pumpAndSettle();
     });
+
+    test('normalizeTrackPath 统一规范化 Android /sdcard 与 /storage/emulated/0 别名并生成一致稳定 ID', () {
+      const p1 = '/storage/emulated/0/Music/E2E_FlacTone.flac';
+      const p2 = '/sdcard/Music/E2E_FlacTone.flac';
+      const p3 = '/storage/self/primary/Music/E2E_FlacTone.flac';
+      const p4 = '/mnt/sdcard/Music/E2E_FlacTone.flac';
+
+      expect(LocalMusicService.normalizeTrackPath(p2), p1);
+      expect(LocalMusicService.normalizeTrackPath(p3), p1);
+      expect(LocalMusicService.normalizeTrackPath(p4), p1);
+      expect(
+        LocalMusicService.buildStableTrackId(p1),
+        equals(LocalMusicService.buildStableTrackId(p2)),
+      );
+      expect(
+        LocalMusicService.buildStableTrackId(p1),
+        equals(LocalMusicService.buildStableTrackId(p3)),
+      );
+
+      final service = LocalMusicService.instance;
+      service.debugForceAndroidOverride = true;
+      addTearDown(() => service.debugForceAndroidOverride = null);
+      final dirs = service.resolveScanDirectories(
+        customDirectories: ['/sdcard/Music', '/storage/emulated/0/Music'],
+        includeSystemDirectories: true,
+      );
+      final normDirs = dirs.map(LocalMusicService.normalizeTrackPath).toList();
+      expect(normDirs.toSet().length, normDirs.length);
+      expect(normDirs.where((d) => d == '/storage/emulated/0/Music').length, 1);
+    });
   });
 }

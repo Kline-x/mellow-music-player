@@ -170,6 +170,7 @@ class MellowPlaybackService : Service() {
     private var currentPositionMs: Long = 0L
     private var currentIsPlaying: Boolean = false
     private var lastLyricLine: String = ""
+    private var lastFloatingLyricLine: String = ""
     private var lastNextLyricLine: String = ""
     private var lockscreenLyricEnabled: Boolean = false
     private var hasActiveNowPlaying: Boolean = false
@@ -1119,6 +1120,7 @@ class MellowPlaybackService : Service() {
 
         if (trackIdentityChanged) {
             lastLyricLine = ""
+            lastFloatingLyricLine = ""
             lastNextLyricLine = ""
         }
         if (trackIdentityChanged || coverChanged) {
@@ -1140,16 +1142,38 @@ class MellowPlaybackService : Service() {
         syncMediaSessionAndNotification()
     }
 
+    fun updateFloatingLyric(
+        currentLine: String,
+        nextLine: String = "",
+        titleOverride: String? = null,
+        artistOverride: String? = null
+    ) {
+        val clean = currentLine.trim()
+        val cleanNext = nextLine.trim()
+        val effectiveTitle = titleOverride?.trim()?.takeIf { it.isNotEmpty() } ?: currentTitle
+        val effectiveArtist = artistOverride?.trim()?.takeIf { it.isNotEmpty() } ?: currentArtist
+
+        lastFloatingLyricLine = clean
+        lastNextLyricLine = cleanNext
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.updateLyric(
+                currentLine = clean,
+                nextLine = cleanNext,
+                title = effectiveTitle,
+                artist = effectiveArtist
+            )
+        }
+    }
+
     @JvmOverloads
     fun updateLyricLine(
         lyric: String,
-        nextLyric: String = "",
+        nextLyric: String? = null,
         lockscreenEnabled: Boolean? = null,
         titleOverride: String? = null,
         artistOverride: String? = null
     ) {
         val clean = lyric.trim()
-        val cleanNext = nextLyric.trim()
         val prevLockscreen = lockscreenLyricEnabled
         if (lockscreenEnabled != null) {
             lockscreenLyricEnabled = lockscreenEnabled
@@ -1160,18 +1184,22 @@ class MellowPlaybackService : Service() {
 
         val contentChanged =
             clean != lastLyricLine ||
-                cleanNext != lastNextLyricLine ||
+                (nextLyric != null && nextLyric.trim() != lastNextLyricLine) ||
                 prevLockscreen != lockscreenLyricEnabled
         lastLyricLine = clean
-        lastNextLyricLine = cleanNext
 
-        if (::floatingLyricOverlay.isInitialized) {
-            floatingLyricOverlay.updateLyric(
-                currentLine = clean,
-                nextLine = cleanNext,
-                title = effectiveTitle,
-                artist = effectiveArtist
-            )
+        if (nextLyric != null) {
+            val cleanNext = nextLyric.trim()
+            lastFloatingLyricLine = clean
+            lastNextLyricLine = cleanNext
+            if (::floatingLyricOverlay.isInitialized) {
+                floatingLyricOverlay.updateLyric(
+                    currentLine = clean,
+                    nextLine = cleanNext,
+                    title = effectiveTitle,
+                    artist = effectiveArtist
+                )
+            }
         }
 
         if (!hasActiveNowPlaying || !contentChanged) return
@@ -1205,7 +1233,7 @@ class MellowPlaybackService : Service() {
             if (shown) {
                 floatingLyricOverlay.setPlaying(currentIsPlaying)
                 floatingLyricOverlay.updateLyric(
-                    currentLine = lastLyricLine,
+                    currentLine = lastFloatingLyricLine.ifEmpty { lastLyricLine },
                     nextLine = lastNextLyricLine,
                     title = currentTitle,
                     artist = currentArtist
@@ -1256,6 +1284,7 @@ class MellowPlaybackService : Service() {
         hasActiveNowPlaying = false
         currentIsPlaying = false
         lastLyricLine = ""
+        lastFloatingLyricLine = ""
         lastNextLyricLine = ""
         if (::floatingLyricOverlay.isInitialized) {
             floatingLyricOverlay.setPlaying(false)

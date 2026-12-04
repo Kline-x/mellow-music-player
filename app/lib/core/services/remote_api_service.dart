@@ -1633,7 +1633,7 @@ class RemoteApiService extends ChangeNotifier {
                     page: page, limit: limit));
         final onlineResults = await searchFn(query, page: 1, limit: 20)
             .timeout(const Duration(seconds: 6));
-        for (final t in onlineResults) {
+        for (final t in _rankOnlineQueryMatches(onlineResults, query)) {
           addUnique(t);
         }
       } catch (_) {}
@@ -2066,7 +2066,7 @@ class RemoteApiService extends ChangeNotifier {
           );
         }
         _clearDuckStateOnly();
-        player!.setVolume(targetVol);
+        player!.setVolume(targetVol, allowMobileOverride: true);
         return (
           ok: true,
           speech: '已将音量调至 ${(player.volume * 100).round()}%',
@@ -2081,7 +2081,10 @@ class RemoteApiService extends ChangeNotifier {
       case 'volume_up':
         final step = _parseVolumeStep(params, defaultStep: 0.10);
         _clearDuckStateOnly();
-        player!.setVolume((player.volume + step).clamp(0.0, 1.0));
+        player!.setVolume(
+          (player.volume + step).clamp(0.0, 1.0),
+          allowMobileOverride: true,
+        );
         return (
           ok: true,
           speech: '音量已调高至 ${(player.volume * 100).round()}%',
@@ -2096,7 +2099,10 @@ class RemoteApiService extends ChangeNotifier {
       case 'volume_down':
         final step = _parseVolumeStep(params, defaultStep: 0.10);
         _clearDuckStateOnly();
-        player!.setVolume((player.volume - step).clamp(0.0, 1.0));
+        player!.setVolume(
+          (player.volume - step).clamp(0.0, 1.0),
+          allowMobileOverride: true,
+        );
         return (
           ok: true,
           speech: '音量已调低至 ${(player.volume * 100).round()}%',
@@ -2114,10 +2120,10 @@ class RemoteApiService extends ChangeNotifier {
         if (explicitMute is bool) {
           final isCurrentlyMuted = player!.volume <= 0.001;
           if (explicitMute != isCurrentlyMuted) {
-            player.toggleMute();
+            player.toggleMute(allowMobileOverride: true);
           }
         } else {
-          player!.toggleMute();
+          player!.toggleMute(allowMobileOverride: true);
         }
         final muted = player.volume <= 0.001;
         return (
@@ -2420,7 +2426,7 @@ class RemoteApiService extends ChangeNotifier {
     _duckTimer?.cancel();
     _isDucking = true;
     _duckExpiresAt = DateTime.now().add(Duration(milliseconds: timeoutMs));
-    player.setVolume(effectiveVol);
+    player.applyDuckVolume(effectiveVol);
 
     _duckTimer = Timer(Duration(milliseconds: timeoutMs), () {
       _restoreDuckIfActive();
@@ -2451,8 +2457,11 @@ class RemoteApiService extends ChangeNotifier {
     _duckOriginalVolume = null;
     _duckExpiresAt = null;
     final player = _player;
-    if (orig != null && player != null && !player.isDisposed) {
-      player.setVolume(orig);
+    if (player != null && !player.isDisposed) {
+      player.clearDuckVolume();
+      if (orig != null && (player.volume - orig).abs() > 0.001) {
+        player.setVolume(orig, allowMobileOverride: true);
+      }
     }
     notifyListeners();
     return true;
@@ -2464,6 +2473,10 @@ class RemoteApiService extends ChangeNotifier {
     _isDucking = false;
     _duckOriginalVolume = null;
     _duckExpiresAt = null;
+    final player = _player;
+    if (player != null && !player.isDisposed) {
+      player.clearDuckVolume(notify: false);
+    }
   }
 
   ({RemoteApiHttpResponse response, String summary}) _handlePlaylists(
@@ -2991,6 +3004,116 @@ class RemoteApiService extends ChangeNotifier {
     }
     scored.sort((a, b) => b.score.compareTo(a.score));
     return scored.map((e) => e.track).toList();
+  }
+
+  /// 对在线点歌搜索结果做原唱与词条贴合度稳定重排，避免点播“歌手 歌名”时误命中翻唱/治愈版
+  static String _normalizeSearchToken(String raw) {
+    return raw
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), '')
+        .replaceAll(RegExp(r'[·、,，.。!！?？()（）\[\]【】\-_/]'), '');
+  }
+
+  static const List<String> _derivativeKeywords = [
+    '治愈版',
+    '翻唱',
+    'cover',
+    '伴奏',
+    'inst',
+    'instrumental',
+    'dj',
+    'remix',
+    '降调',
+    '加速',
+    '片段',
+    'live',
+    '现场',
+    '童声',
+    '钢琴版',
+    '吉他版',
+    '3d环绕',
+    '女声版',
+    '男声版',
+  ];
+
+  List<Track> _rankOnlineQueryMatches(List<Track> tracks, String query) {
+    if (tracks.length <= 1) return tracks;
+    final rawTokens = query
+        .trim()
+        .toLowerCase()
+        .split(RegExp(r'\s+'))
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (rawTokens.isEmpty) return tracks;
+
+    final queryLower = query.trim().toLowerCase();
+    final normQuery = _normalizeSearchToken(query);
+    final normTokens = rawTokens
+        .map(_normalizeSearchToken)
+        .where((s) => s.isNotEmpty)
+        .toList();
+
+    final indexed = <({Track track, int score, int order})>[];
+    for (int i = 0; i < tracks.length; i++) {
+      final t = tracks[i];
+      final titleLower = t.title.trim().toLowerCase();
+      final artistLower = t.artist.trim().toLowerCase();
+      final albumLower = t.album.trim().toLowerCase();
+      final normTitle = _normalizeSearchToken(t.title);
+      final normArtist = _normalizeSearchToken(t.artist);
+
+      int score = 0;
+
+      // 1. 精确标题 / 歌手匹配奖励
+      if (normTitle == normQuery) {
+        score += 65;
+      } else if (normTokens.any((tk) => normTitle == tk)) {
+        score += 45;
+      } else if (normTokens.any((tk) => normTitle.contains(tk))) {
+        score += 18;
+      }
+
+      if (normArtist == normQuery || normTokens.any((tk) => normArtist == tk)) {
+        score += 55;
+      } else {
+        final artistParts = artistLower
+            .split(RegExp(r'[/&、,，]+'))
+            .map(_normalizeSearchToken)
+            .where((s) => s.isNotEmpty)
+            .toList();
+        if (artistParts.any((ap) => normTokens.contains(ap))) {
+          score += 32;
+        } else if (normTokens.any((tk) => normArtist.contains(tk))) {
+          score += 10;
+        }
+      }
+
+      // 2. 降权未在查询词中显式请求的翻唱/衍生/伴奏版本
+      final titleAndAlbum = '$titleLower $albumLower';
+      for (final kw in _derivativeKeywords) {
+        if (titleAndAlbum.contains(kw) && !queryLower.contains(kw)) {
+          score -= 60;
+          break;
+        }
+      }
+
+      // 3. 可播整曲源优先于 30s 试听片段或无版权占位
+      if (t.source == 'netease-unlicensed') {
+        score -= 45;
+      } else if (t.source == 'itunes-preview' || t.isPreview) {
+        score -= 30;
+      } else {
+        score += 15;
+      }
+
+      indexed.add((track: t, score: score, order: i));
+    }
+
+    indexed.sort((a, b) {
+      final cmp = b.score.compareTo(a.score);
+      return cmp != 0 ? cmp : a.order.compareTo(b.order);
+    });
+    return indexed.map((e) => e.track).toList(growable: false);
   }
 
   ImportedPlaylist? _findImportedPlaylist(

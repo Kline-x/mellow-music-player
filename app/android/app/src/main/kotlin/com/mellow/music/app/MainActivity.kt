@@ -317,13 +317,15 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
                         val title = call.argument<String>("title")
                         val artist = call.argument<String>("artist")
                         withPlaybackService {
-                            it.updateLyricLine(
-                                lyric = currentLine,
-                                nextLyric = nextLine,
-                                lockscreenEnabled = lockscreenEnabled,
+                            it.updateFloatingLyric(
+                                currentLine = currentLine,
+                                nextLine = nextLine,
                                 titleOverride = title,
                                 artistOverride = artist
                             )
+                            if (lockscreenEnabled != null) {
+                                it.setLockscreenLyricEnabled(lockscreenEnabled)
+                            }
                         }
                         result.success(true)
                     }
@@ -424,7 +426,11 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
                     }
                     "updateLyricLine" -> {
                         val lyric = call.argument<String>("lyric") ?: ""
-                        val nextLyric = call.argument<String>("nextLyric") ?: ""
+                        val nextLyric = if (call.hasArgument("nextLyric")) {
+                            call.argument<String>("nextLyric")
+                        } else {
+                            null
+                        }
                         val lockscreenEnabled = call.argument<Boolean>("lockscreenEnabled")
                             ?: call.argument<Boolean>("enabled")
                         withPlaybackService {

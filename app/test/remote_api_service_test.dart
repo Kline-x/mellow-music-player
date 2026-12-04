@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -769,6 +770,108 @@ void main() {
       expect(restoreRes.json['is_ducking'], isFalse);
       expect(restoreRes.json['restored'], isTrue);
       expect(player.volume, closeTo(0.75, 0.01));
+    });
+
+    test('Android 移动端显式支持 /api/v1/duck 闪避与恢复及远程 volume_set 实时调节',
+        () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.android;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+
+      final mobilePlayer = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      addTearDown(mobilePlayer.dispose);
+      expect(mobilePlayer.volume, closeTo(1.0, 0.01));
+
+      final mobileSvc = RemoteApiService.forTesting(
+        player: mobilePlayer,
+        adapters: RemoteApiDataAdapters(
+          searchTracks: (q, {int page = 1, int limit = 20}) async => [
+            const Track(
+              id: 'netease_fake',
+              title: '稻香(治愈版)',
+              artist: '周杰伦. / 街道办GDC',
+              album: '翻唱集',
+              coverUrl: '',
+              duration: Duration(minutes: 2),
+              source: 'netease-online',
+            ),
+            const Track(
+              id: 'kuwo_real',
+              title: '稻香',
+              artist: '周杰伦',
+              album: '魔杰座',
+              coverUrl: '',
+              duration: Duration(minutes: 3, seconds: 43),
+              source: 'kuwo-online',
+            ),
+          ],
+        ),
+      );
+      await mobileSvc.init(player: mobilePlayer, autoStartIfEnabled: false);
+      final started = await mobileSvc.start(
+        overridePort: 0,
+        bindAddress: InternetAddress.loopbackIPv4.address,
+      );
+      expect(started, isTrue);
+      addTearDown(() async {
+        await mobileSvc.stop();
+        mobileSvc.dispose();
+      });
+
+      // 1. 验证语音点播原唱优先命中《稻香 - 周杰伦》而非《稻香(治愈版)》
+      final playRes = await _sendHttpRequest(
+        method: 'POST',
+        port: mobileSvc.boundPort,
+        path: '/api/v1/tools/call',
+        body: {
+          'name': 'music_play',
+          'arguments': {'type': 'track', 'query': '周杰伦 稻香'},
+        },
+      );
+      expect(playRes.statusCode, 200);
+      expect(playRes.json['ok'], isTrue);
+      expect(mobilePlayer.currentTrack?.id, 'kuwo_real');
+      expect(mobilePlayer.currentTrack?.title, '稻香');
+      expect(mobilePlayer.currentTrack?.artist, '周杰伦');
+
+      // 2. 验证 Android 下 /api/v1/duck percent=20 真正将输出音量压低至 20% 并可恢复
+      final duckRes = await _sendHttpRequest(
+        method: 'POST',
+        port: mobileSvc.boundPort,
+        path: '/api/v1/duck',
+        body: {'action': 'duck', 'percent': 20, 'timeout_ms': 5000},
+      );
+      expect(duckRes.statusCode, 200);
+      expect(duckRes.json['is_ducking'], isTrue);
+      expect((duckRes.json['current_volume'] as num).toDouble(), closeTo(0.20, 0.01));
+      expect(mobilePlayer.volume, closeTo(0.20, 0.01));
+
+      final statusDuringDuck = await _sendHttpRequest(
+        method: 'GET',
+        port: mobileSvc.boundPort,
+        path: '/api/v1/status',
+      );
+      expect(statusDuringDuck.json['volume_percent'], 20);
+
+      final restoreRes = await _sendHttpRequest(
+        method: 'POST',
+        port: mobileSvc.boundPort,
+        path: '/api/v1/duck',
+        body: {'action': 'restore'},
+      );
+      expect(restoreRes.json['is_ducking'], isFalse);
+      expect((restoreRes.json['current_volume'] as num).toDouble(), closeTo(1.0, 0.01));
+      expect(mobilePlayer.volume, closeTo(1.0, 0.01));
+
+      // 3. 验证远程控歌 volume_set 也能在移动端临时调节音量
+      final volRes = await _sendHttpRequest(
+        method: 'POST',
+        port: mobileSvc.boundPort,
+        path: '/api/v1/control',
+        body: {'action': 'volume_set', 'value': 40},
+      );
+      expect(volRes.statusCode, 200);
+      expect(volRes.json['volume_percent'], 40);
+      expect(mobilePlayer.volume, closeTo(0.40, 0.01));
     });
 
     test('GET /api/v1/playlists、/queue、/search 与 POST /api/v1/resolve 正常工作',

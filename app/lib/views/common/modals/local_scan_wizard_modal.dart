@@ -893,6 +893,11 @@ class _LocalScanWizardModalState extends State<LocalScanWizardModal> {
       folderCounts[c.folderPath] = (folderCounts[c.folderPath] ?? 0) + 1;
     }
     final sortedFolders = folderCounts.keys.toList()..sort();
+    final baseNameFreq = <String, int>{};
+    for (final folder in sortedFolders) {
+      final bn = p.basename(folder).isNotEmpty ? p.basename(folder) : folder;
+      baseNameFreq[bn] = (baseNameFreq[bn] ?? 0) + 1;
+    }
 
     // 统计未被排除目录的后缀计数
     final nonExcluded = _nonExcludedCandidates;
@@ -948,47 +953,59 @@ class _LocalScanWizardModalState extends State<LocalScanWizardModal> {
         ),
         const SizedBox(height: 10),
 
-        // 按文件夹胶囊排除目录
+        // 按文件夹胶囊排除目录（限制最大高度可滚动，避免目录多时挤压下方候选歌曲列表）
         if (sortedFolders.isNotEmpty) ...[
           Text(
             '扫描文件夹（点击胶囊可排除或恢复该目录）',
             style: TextStyle(fontSize: 11.5, color: theme.textMuted),
           ),
           const SizedBox(height: 6),
-          Wrap(
-            spacing: 6,
-            runSpacing: 6,
-            children: sortedFolders.map((folder) {
-              final excluded = _excludedFolders.contains(folder);
-              final shortName =
-                  p.basename(folder).isNotEmpty ? p.basename(folder) : folder;
-              return Tooltip(
-                message: folder,
-                child: _SelectablePill(
-                  label: '$shortName (${folderCounts[folder]})',
-                  icon: excluded
-                      ? Icons.visibility_off_outlined
-                      : Icons.folder_outlined,
-                  isSelected: !excluded,
-                  strikethrough: excluded,
-                  theme: theme,
-                  onTap: () {
-                    setState(() {
-                      if (excluded) {
-                        _excludedFolders.remove(folder);
-                      } else {
-                        _excludedFolders.add(folder);
-                      }
-                      if (_previewExtFilter != null &&
-                          !_nonExcludedCandidates
-                              .any((c) => c.extension == _previewExtFilter)) {
-                        _previewExtFilter = null;
-                      }
-                    });
-                  },
-                ),
-              );
-            }).toList(growable: false),
+          ConstrainedBox(
+            constraints: const BoxConstraints(maxHeight: 84),
+            child: SingleChildScrollView(
+              child: Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: sortedFolders.map((folder) {
+                  final excluded = _excludedFolders.contains(folder);
+                  final rawBase =
+                      p.basename(folder).isNotEmpty ? p.basename(folder) : folder;
+                  final parentBase = p.basename(p.dirname(folder));
+                  final shortName = (baseNameFreq[rawBase] ?? 0) > 1 &&
+                          parentBase.isNotEmpty &&
+                          parentBase != '.' &&
+                          parentBase != '/'
+                      ? '$parentBase/$rawBase'
+                      : rawBase;
+                  return Tooltip(
+                    message: folder,
+                    child: _SelectablePill(
+                      label: '$shortName (${folderCounts[folder]})',
+                      icon: excluded
+                          ? Icons.visibility_off_outlined
+                          : Icons.folder_outlined,
+                      isSelected: !excluded,
+                      strikethrough: excluded,
+                      theme: theme,
+                      onTap: () {
+                        setState(() {
+                          if (excluded) {
+                            _excludedFolders.remove(folder);
+                          } else {
+                            _excludedFolders.add(folder);
+                          }
+                          if (_previewExtFilter != null &&
+                              !_nonExcludedCandidates
+                                  .any((c) => c.extension == _previewExtFilter)) {
+                            _previewExtFilter = null;
+                          }
+                        });
+                      },
+                    ),
+                  );
+                }).toList(growable: false),
+              ),
+            ),
           ),
           const SizedBox(height: 10),
         ],

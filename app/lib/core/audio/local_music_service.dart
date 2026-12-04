@@ -357,8 +357,6 @@ class LocalMusicService extends ChangeNotifier {
     '/storage/emulated/0/KuwoMusic/music',
     '/storage/emulated/0/kgmusic/download',
     '/storage/emulated/0/QQMusic/song',
-    '/sdcard/Music',
-    '/sdcard/Download',
   ];
 
   @visibleForTesting
@@ -425,9 +423,26 @@ class LocalMusicService extends ChangeNotifier {
     return '${gb.toStringAsFixed(2)} GB';
   }
 
-  /// 规范化路径（消除 `..` / 冗余斜杠，Windows 下小写归一化）
+  static const List<String> _androidPrimaryStorageAliases = [
+    '/sdcard',
+    '/storage/self/primary',
+    '/mnt/sdcard',
+    '/storage/sdcard0',
+  ];
+
+  /// 规范化路径（消除 `..` / 冗余斜杠，统一 Android 主存储别名 `/sdcard` 等为 `/storage/emulated/0`，Windows 下小写归一化）
   static String normalizeTrackPath(String rawPath) {
-    final normalized = p.normalize(rawPath);
+    var normalized = p.normalize(rawPath.trim());
+    for (final alias in _androidPrimaryStorageAliases) {
+      if (normalized == alias) {
+        normalized = '/storage/emulated/0';
+        break;
+      }
+      if (normalized.startsWith('$alias/')) {
+        normalized = '/storage/emulated/0${normalized.substring(alias.length)}';
+        break;
+      }
+    }
     if (!kIsWeb && Platform.isWindows) {
       return normalized.toLowerCase();
     }
@@ -673,7 +688,7 @@ class LocalMusicService extends ChangeNotifier {
                   : _defaultLocalLyrics(title, artist),
             );
 
-            final folderPath = p.dirname(path);
+            final folderPath = normalizeTrackPath(p.dirname(path));
             candidateByNormPath[normPath] = LocalScanCandidate(
               track: track,
               filePath: path,
@@ -748,7 +763,7 @@ class LocalMusicService extends ChangeNotifier {
             continue;
           }
 
-          final folderPath = p.dirname(filePath);
+          final folderPath = normalizeTrackPath(p.dirname(filePath));
           candidateByNormPath[normPath] = LocalScanCandidate(
             track: track,
             filePath: filePath,
