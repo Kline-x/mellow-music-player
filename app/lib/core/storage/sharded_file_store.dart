@@ -102,7 +102,7 @@ class ShardedFileStore {
   /// 同步读取内存缓存中的分片对象
   Object? readCached(String shardName) => _memoryCache[shardName];
 
-  /// 写入分片（立即刷新内存镜像 + 300ms 防抖后台异步落盘）
+  /// 写入分片（立即刷新内存镜像 + 默认 300ms 防抖或 [immediate] 立即入串行落盘队列）
   Future<bool> write(
     String shardName,
     Object payload, {
@@ -124,7 +124,8 @@ class ShardedFileStore {
       }
     }
 
-    _debounceTimers[shardName]?.cancel();
+    // 取消并移除旧防抖定时器，避免随后 flush() 时重复入队
+    _debounceTimers.remove(shardName)?.cancel();
     _pendingLegacyKeys[shardName] = legacyPrefsKey;
 
     if (immediate) {
@@ -147,19 +148,24 @@ class ShardedFileStore {
     return true;
   }
 
-  /// 等待在途防抖写入全部立即刷入磁盘
+  /// 等待在途防抖写入与串行写盘队列全部立即刷入磁盘
   Future<void> flush() async {
-    final pendingShards = _debounceTimers.keys.toList();
-    for (final shardName in pendingShards) {
-      _debounceTimers[shardName]?.cancel();
-      _debounceTimers.remove(shardName);
-      final payload = _memoryCache[shardName];
-      if (payload != null && _driver.isFileBackendActive) {
-        _enqueueWrite(shardName, payload);
+    while (_debounceTimers.isNotEmpty || _writeChains.isNotEmpty) {
+      final pendingShards = _debounceTimers.keys.toList();
+      for (final shardName in pendingShards) {
+        _debounceTimers.remove(shardName)?.cancel();
+        final payload = _memoryCache[shardName];
+        if (payload != null && _driver.isFileBackendActive) {
+          _enqueueWrite(shardName, payload);
+        }
       }
-    }
-    if (_writeChains.isNotEmpty) {
-      await Future.wait(_writeChains.values.toList());
+      final inFlight = _writeChains.values.toList();
+      if (inFlight.isEmpty) break;
+      try {
+        await Future.wait(inFlight);
+      } catch (e) {
+        debugPrint('[ShardedFileStore] 刷盘等待异常: $e');
+      }
     }
   }
 
@@ -168,15 +174,19 @@ class ShardedFileStore {
     String shardName, {
     required String legacyPrefsKey,
   }) async {
-    _debounceTimers[shardName]?.cancel();
-    _debounceTimers.remove(shardName);
+    _debounceTimers.remove(shardName)?.cancel();
     _pendingLegacyKeys.remove(shardName);
     _memoryCache.remove(shardName);
 
     if (_driver.isFileBackendActive) {
       final prev = _writeChains[shardName] ?? Future<void>.value();
-      final next = prev.catchError((_) {}).then((_) async {
+      late final Future<void> next;
+      next = prev.catchError((_) {}).then((_) async {
         await _driver.deleteFile(shardName);
+      }).whenComplete(() {
+        if (identical(_writeChains[shardName], next)) {
+          _writeChains.remove(shardName);
+        }
       });
       _writeChains[shardName] = next;
       await next;
@@ -191,12 +201,17 @@ class ShardedFileStore {
 
   Future<void> _enqueueWrite(String shardName, Object payload) {
     final prev = _writeChains[shardName] ?? Future<void>.value();
-    final next = prev.catchError((_) {}).then((_) async {
+    late final Future<void> next;
+    next = prev.catchError((_) {}).then((_) async {
       await _driver.encodeAndWriteAtomic(shardName, payload);
       final legacyKey = _pendingLegacyKeys.remove(shardName);
       final prefs = _prefs;
       if (legacyKey != null && prefs != null && prefs.containsKey(legacyKey)) {
         await prefs.remove(legacyKey);
+      }
+    }).whenComplete(() {
+      if (identical(_writeChains[shardName], next)) {
+        _writeChains.remove(shardName);
       }
     });
     _writeChains[shardName] = next;

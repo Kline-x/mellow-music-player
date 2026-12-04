@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:io';
+import 'dart:ui' show AppExitResponse;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -29,14 +31,10 @@ class MellowHttpOverrides extends HttpOverrides {
 }
 
 void main() async {
-  // ignore: avoid_print
-  print('>>> [STEP 1] main started');
   if (!kIsWeb) {
     HttpOverrides.global = MellowHttpOverrides();
   }
   WidgetsFlutterBinding.ensureInitialized();
-  // ignore: avoid_print
-  print('>>> [STEP 2] WidgetsFlutterBinding ensured');
 
   // 非 Web 移动端启用 edgeToEdge 沉浸式系统栏适配
   if (!kIsWeb &&
@@ -46,8 +44,6 @@ void main() async {
   }
 
   await StorageService.instance.init();
-  // ignore: avoid_print
-  print('>>> [STEP 3] StorageService initialized, immediate runApp');
 
   // 激活 Web 端实时 10 频段 DSP 后端（非 Web 端由条件导出安全隔离并走各自原生通道）
   AudioPlayerBackendFactory.webDspBackendBuilder = () => WebAudioDspBackend();
@@ -64,8 +60,6 @@ void main() async {
       child: const MellowMusicApp(),
     ),
   );
-  // ignore: avoid_print
-  print('>>> [STEP 4] runApp called successfully');
 
   // 首帧渲染就绪回调：通知原生窗口淡入展现，杜绝冷启动黑屏/闪烁（严格加 !kIsWeb 守卫）
   WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -88,8 +82,6 @@ void main() async {
 
     try {
       await LxSourceEngine.instance.initFromStorage();
-      // ignore: avoid_print
-      print('>>> [STEP 5] LxSourceEngine initialized in background');
     } catch (e) {
       debugPrint('[Init] LxSourceEngine 初始化异常: $e');
     }
@@ -101,8 +93,6 @@ void main() async {
       try {
         await DesktopFloatingLyricService.instance.init();
         await DesktopTrayService.instance.init();
-        // ignore: avoid_print
-        print('>>> [STEP 6] Desktop services initialized in background');
       } catch (e) {
         debugPrint('[Init] 桌面辅助服务初始化异常: $e');
       }
@@ -110,13 +100,51 @@ void main() async {
   });
 }
 
-class MellowMusicApp extends StatelessWidget {
+class MellowMusicApp extends StatefulWidget {
   const MellowMusicApp({super.key});
 
   @override
+  State<MellowMusicApp> createState() => _MellowMusicAppState();
+}
+
+class _MellowMusicAppState extends State<MellowMusicApp> {
+  late final AppLifecycleListener _lifecycleListener;
+
+  @override
+  void initState() {
+    super.initState();
+    _lifecycleListener = AppLifecycleListener(
+      onInactive: _flushStorageNonBlocking,
+      onPause: _flushStorageNonBlocking,
+      onHide: _flushStorageNonBlocking,
+      onDetach: _flushStorageNonBlocking,
+      onExitRequested: () async {
+        await _flushStorageAwaitable();
+        return AppExitResponse.exit;
+      },
+    );
+  }
+
+  @override
+  void dispose() {
+    _lifecycleListener.dispose();
+    super.dispose();
+  }
+
+  void _flushStorageNonBlocking() {
+    unawaited(_flushStorageAwaitable());
+  }
+
+  Future<void> _flushStorageAwaitable() async {
+    try {
+      await StorageService.instance.flushShards();
+    } catch (e) {
+      debugPrint('[Lifecycle] 分片刷盘异常: $e');
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    // ignore: avoid_print
-    print('>>> [STEP 7] MellowMusicApp build executed');
     final theme = context.watch<ThemeProvider>();
 
     return MaterialApp(

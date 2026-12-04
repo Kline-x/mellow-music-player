@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import '../services/version_check_service.dart';
+import '../storage/storage_service.dart';
 import 'sync_data_model.dart';
 
 /// 请求体大小超限异常 (HTTP 413 Payload Too Large)
@@ -41,6 +42,7 @@ class LanDevice {
   final String? authKey;
   final String? os;
   final String? deviceType;
+  final bool requiresPairing;
   final DateTime lastSeen;
 
   const LanDevice({
@@ -52,8 +54,35 @@ class LanDevice {
     this.authKey,
     this.os,
     this.deviceType,
+    this.requiresPairing = true,
     required this.lastSeen,
   });
+
+  LanDevice copyWith({
+    String? id,
+    String? name,
+    String? ip,
+    int? port,
+    String? version,
+    String? authKey,
+    String? os,
+    String? deviceType,
+    bool? requiresPairing,
+    DateTime? lastSeen,
+  }) {
+    return LanDevice(
+      id: id ?? this.id,
+      name: name ?? this.name,
+      ip: ip ?? this.ip,
+      port: port ?? this.port,
+      version: version ?? this.version,
+      authKey: authKey ?? this.authKey,
+      os: os ?? this.os,
+      deviceType: deviceType ?? this.deviceType,
+      requiresPairing: requiresPairing ?? this.requiresPairing,
+      lastSeen: lastSeen ?? this.lastSeen,
+    );
+  }
 
   Map<String, dynamic> toJson() => {
         'id': id,
@@ -64,6 +93,7 @@ class LanDevice {
         if (authKey != null) 'authKey': authKey,
         if (os != null) 'os': os,
         if (deviceType != null) 'deviceType': deviceType,
+        'requiresPairing': requiresPairing,
         'lastSeen': lastSeen.toIso8601String(),
       };
 
@@ -115,6 +145,10 @@ class LanDevice {
       }
     }
 
+    final allowDirectPush = json['allowDirectPush'] as bool? ?? false;
+    final requiresPairing =
+        json['requiresPairing'] as bool? ?? !allowDirectPush;
+
     return LanDevice(
       id: id,
       name: name,
@@ -124,6 +158,7 @@ class LanDevice {
       authKey: json['authKey'] as String?,
       os: resolvedOs.isNotEmpty ? resolvedOs : null,
       deviceType: resolvedType.isNotEmpty ? resolvedType : null,
+      requiresPairing: requiresPairing,
       lastSeen: DateTime.now(),
     );
   }
@@ -269,13 +304,23 @@ class LanSyncServer {
     return 'mellow-$suffix';
   }
 
+  /// 优先从 StorageService 读取长期持久化的稳定本机 deviceId；未初始化测试环境自动安全降级
+  static String _resolveStableDeviceId() {
+    try {
+      return StorageService.instance.getDeviceId();
+    } catch (_) {
+      return _generateDefaultDeviceId();
+    }
+  }
+
   HttpServer? _server;
   StreamSubscription<HttpRequest>? _serverSub;
   int _port = 23332;
   String _authKey = '';
   bool _requireExplicitAuth = true;
   String _deviceName = resolveDefaultDeviceName();
-  String _deviceId = _generateDefaultDeviceId();
+  String _deviceId = '';
+  bool _isDisposed = false;
 
   /// 已通过用户确认或配对认证的外部信任设备集合 (`ip|deviceId`)
   final Set<String> _trustedDeviceKeys = {};
@@ -292,7 +337,8 @@ class LanSyncServer {
   bool get isRunning => _server != null;
   int get port => _port;
   String get authKey => _authKey;
-  String get deviceId => _deviceId;
+  String get deviceId =>
+      _deviceId.isNotEmpty ? _deviceId : (_deviceId = _resolveStableDeviceId());
   String get deviceName => _deviceName;
   Set<String> get trustedDeviceKeys => Set.unmodifiable(_trustedDeviceKeys);
 
@@ -327,6 +373,8 @@ class LanSyncServer {
         : resolveDefaultDeviceName();
     if (deviceId != null && deviceId.trim().isNotEmpty) {
       _deviceId = deviceId.trim();
+    } else {
+      _deviceId = _resolveStableDeviceId();
     }
     _trustedDeviceKeys.clear();
 
@@ -394,7 +442,7 @@ class LanSyncServer {
           'status': 'ok',
           'action': 'hello',
           'version': VersionCheckService().currentVersionName,
-          'deviceId': _deviceId,
+          'deviceId': deviceId,
           'deviceName': _deviceName,
           'os': kIsWeb ? 'web' : Platform.operatingSystem,
           'deviceType': !kIsWeb && (Platform.isAndroid || Platform.isIOS)
@@ -402,6 +450,7 @@ class LanSyncServer {
               : 'desktop',
           'port': _port,
           'allowDirectPush': allowLanDirectPush && !_requireExplicitAuth,
+          'requiresPairing': !allowLanDirectPush,
         };
         request.response.statusCode = HttpStatus.ok;
         request.response.headers.contentType = ContentType.json;
@@ -508,7 +557,9 @@ class LanSyncServer {
               )
             : SyncSnapshot.fromJson(decoded);
 
-        _incomingSnapshotController.add(snapshot);
+        if (!_incomingSnapshotController.isClosed) {
+          _incomingSnapshotController.add(snapshot);
+        }
 
         request.response.statusCode = HttpStatus.ok;
         request.response.headers.contentType = ContentType.json;
@@ -558,8 +609,12 @@ class LanSyncServer {
   }
 
   void dispose() {
+    if (_isDisposed) return;
+    _isDisposed = true;
     stop();
-    _incomingSnapshotController.close();
+    if (!_incomingSnapshotController.isClosed) {
+      _incomingSnapshotController.close();
+    }
   }
 }
 
@@ -595,14 +650,24 @@ class LanSyncClient {
     String host, {
     int port = 23332,
     required String authKey,
+    String? deviceId,
   }) async {
     try {
+      String? localId = deviceId;
+      if (localId == null || localId.trim().isEmpty) {
+        try {
+          localId = StorageService.instance.getDeviceId();
+        } catch (_) {}
+      }
       final uri = Uri.parse('http://$host:$port/sync/pair');
       final res = await _client
           .post(
             uri,
             headers: {'Content-Type': 'application/json; charset=utf-8'},
-            body: jsonEncode({'key': authKey}),
+            body: jsonEncode({
+              'key': authKey,
+              if (localId != null && localId.isNotEmpty) 'deviceId': localId,
+            }),
           )
           .timeout(const Duration(seconds: 3));
       return res.statusCode == 200;
@@ -733,8 +798,41 @@ class LanSyncService extends ChangeNotifier {
   bool get isServerRunning => server.isRunning;
   String get serverAuthKey => server.authKey;
   int get serverPort => server.port;
+  String get deviceId => server.deviceId;
   String get currentLocalIp => _currentLocalIp ?? '127.0.0.1';
   Stream<SyncSnapshot> get onSnapshotReceived => server.onSnapshotReceived;
+
+  /// 安全读取本地已持久化的局域网配对设备密钥表
+  Map<String, String> get pairedDeviceKeys {
+    try {
+      return StorageService.instance.getPairedDeviceKeys();
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// 安全持久化指定局域网设备的配对密钥
+  Future<bool> savePairedDeviceKey(String deviceId, String authKey) async {
+    try {
+      return await StorageService.instance.savePairedDeviceKey(deviceId, authKey);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 向目标设备发起配对校验并在成功后持久化保存其密钥
+  Future<bool> pairWithDevice(LanDevice device, String authKey) async {
+    final ok = await client.pair(
+      device.ip,
+      port: device.port,
+      authKey: authKey,
+      deviceId: deviceId,
+    );
+    if (ok && device.id.isNotEmpty) {
+      await savePairedDeviceKey(device.id, authKey);
+    }
+    return ok;
+  }
 
   String get localOsName {
     if (kIsWeb) return 'Web';
@@ -924,12 +1022,21 @@ class LanSyncService extends ChangeNotifier {
         timeout: timeout,
       );
 
-      // 严格双重过滤：剔除所有属于本机自身的节点
+      // 严格双重过滤：剔除所有属于本机自身的节点，并自动回填已持久化配对密钥
+      final savedKeys = pairedDeviceKeys;
       final remoteDevices = devices.where((dev) {
         final isLocalIpAndPort =
             localIps.contains(dev.ip) && dev.port == server.port;
         final isSelfDeviceId = server.isRunning && dev.id == server.deviceId;
         return !isLocalIpAndPort && !isSelfDeviceId;
+      }).map((dev) {
+        final savedKey = savedKeys[dev.id];
+        if ((dev.authKey == null || dev.authKey!.isEmpty) &&
+            savedKey != null &&
+            savedKey.isNotEmpty) {
+          return dev.copyWith(authKey: savedKey);
+        }
+        return dev;
       }).toList();
 
       _discoveredDevices.clear();
@@ -941,18 +1048,30 @@ class LanSyncService extends ChangeNotifier {
     }
   }
 
-  /// 向目标设备投送快照
+  /// 向目标设备投送快照（自动复用或回写持久化配对密钥）
   Future<bool> pushToDevice(
     LanDevice device,
     SyncSnapshot snapshot, {
     String? authKey,
   }) async {
-    return client.pushSnapshot(
+    final effectiveKey = (authKey != null && authKey.isNotEmpty)
+        ? authKey
+        : ((device.authKey != null && device.authKey!.isNotEmpty)
+            ? device.authKey
+            : pairedDeviceKeys[device.id]);
+    final ok = await client.pushSnapshot(
       device.ip,
       snapshot,
       port: device.port,
-      authKey: authKey ?? device.authKey,
+      authKey: effectiveKey,
     );
+    if (ok &&
+        effectiveKey != null &&
+        effectiveKey.isNotEmpty &&
+        device.id.isNotEmpty) {
+      await savePairedDeviceKey(device.id, effectiveKey);
+    }
+    return ok;
   }
 
   /// 向指定 IP/端口直接投送快照 (支持手动直连模式)

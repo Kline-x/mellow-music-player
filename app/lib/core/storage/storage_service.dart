@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../audio/track_model.dart';
@@ -28,6 +29,8 @@ class StorageService {
   Map<String, int>? _cachedFavoriteTimestamps;
   Map<String, int>? _cachedPlaylistUpdatedAtMap;
   Map<String, int>? _cachedPlayHistoryTimestamps;
+  String? _cachedDeviceId;
+  Map<String, String>? _cachedPairedDeviceKeys;
 
   StorageService._();
 
@@ -49,6 +52,8 @@ class StorageService {
     _cachedFavoriteTimestamps = null;
     _cachedPlaylistUpdatedAtMap = null;
     _cachedPlayHistoryTimestamps = null;
+    _cachedDeviceId = null;
+    _cachedPairedDeviceKeys = null;
 
     await _shardStore.init(
       prefs: _prefs!,
@@ -62,6 +67,8 @@ class StorageService {
       },
       overrideDirectoryPath: shardDirectoryPath,
     );
+
+    await _ensureDeviceIdPersisted();
 
     // 水合增量 diff 基线缓存（严禁在此期间伪造任何时间戳）
     final favTracks = getFavoriteTracks();
@@ -140,6 +147,113 @@ class StorageService {
   static const _keyFavoriteTimestamps = 'mellow_favorite_timestamps_v1';
   static const _keyPlaylistUpdatedAtMap = 'mellow_playlist_updated_at_v1';
   static const _keyPlayHistoryTimestamps = 'mellow_play_history_timestamps_v1';
+  static const _keyDeviceId = 'mellow_device_id_v1';
+  static const _keyPairedDeviceKeys = 'mellow_lan_paired_device_keys_v1';
+
+  // --- 本机稳定设备标识与局域网已配对设备密钥表 ---
+
+  /// 获取本机长期稳定的唯一设备标识（首次生成 UUID v4 存入 prefs 长期复用）
+  String getDeviceId() {
+    final cached = _cachedDeviceId;
+    if (cached != null && cached.isNotEmpty) return cached;
+
+    final persisted = _prefs?.getString(_keyDeviceId)?.trim();
+    if (persisted != null && persisted.isNotEmpty) {
+      _cachedDeviceId = persisted;
+      return persisted;
+    }
+
+    final generated = _generateStableDeviceUuid();
+    _cachedDeviceId = generated;
+    final prefs = _prefs;
+    if (prefs != null) {
+      unawaited(prefs.setString(_keyDeviceId, generated));
+    }
+    return generated;
+  }
+
+  Future<String> _ensureDeviceIdPersisted() async {
+    final existing = _prefs?.getString(_keyDeviceId)?.trim();
+    if (existing != null && existing.isNotEmpty) {
+      _cachedDeviceId = existing;
+      return existing;
+    }
+    final generated = _generateStableDeviceUuid();
+    _cachedDeviceId = generated;
+    await _prefs?.setString(_keyDeviceId, generated);
+    return generated;
+  }
+
+  static String _generateStableDeviceUuid() {
+    final rng = Random.secure();
+    final bytes = List<int>.generate(16, (_) => rng.nextInt(256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    final hex = bytes.map((b) => b.toRadixString(16).padLeft(2, '0')).toList();
+    return '${hex[0]}${hex[1]}${hex[2]}${hex[3]}-'
+        '${hex[4]}${hex[5]}-'
+        '${hex[6]}${hex[7]}-'
+        '${hex[8]}${hex[9]}-'
+        '${hex[10]}${hex[11]}${hex[12]}${hex[13]}${hex[14]}${hex[15]}';
+  }
+
+  /// 读取已配对局域网设备密钥表 (`deviceId -> authKey`)
+  Map<String, String> getPairedDeviceKeys() {
+    final cached = _cachedPairedDeviceKeys;
+    if (cached != null) return Map<String, String>.from(cached);
+
+    final raw = _prefs?.getString(_keyPairedDeviceKeys);
+    if (raw == null || raw.isEmpty) {
+      _cachedPairedDeviceKeys = <String, String>{};
+      return <String, String>{};
+    }
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is! Map) {
+        _cachedPairedDeviceKeys = <String, String>{};
+        return <String, String>{};
+      }
+      final parsed = <String, String>{};
+      decoded.forEach((k, v) {
+        if (k is String &&
+            v is String &&
+            k.trim().isNotEmpty &&
+            v.trim().isNotEmpty) {
+          parsed[k.trim()] = v.trim();
+        }
+      });
+      _cachedPairedDeviceKeys = parsed;
+      return Map<String, String>.from(parsed);
+    } catch (_) {
+      _cachedPairedDeviceKeys = <String, String>{};
+      return <String, String>{};
+    }
+  }
+
+  /// 保存或更新已配对局域网设备密钥
+  Future<bool> savePairedDeviceKey(String deviceId, String key) async {
+    final cleanId = deviceId.trim();
+    final cleanKey = key.trim();
+    if (cleanId.isEmpty || cleanKey.isEmpty) return false;
+
+    final updated = getPairedDeviceKeys();
+    updated[cleanId] = cleanKey;
+    _cachedPairedDeviceKeys = Map<String, String>.from(updated);
+    if (_prefs == null) return false;
+    return await _prefs!.setString(_keyPairedDeviceKeys, jsonEncode(updated));
+  }
+
+  /// 移除指定已配对局域网设备密钥
+  Future<bool> removePairedDeviceKey(String deviceId) async {
+    final cleanId = deviceId.trim();
+    if (cleanId.isEmpty) return false;
+    final updated = getPairedDeviceKeys();
+    if (!updated.containsKey(cleanId)) return false;
+    updated.remove(cleanId);
+    _cachedPairedDeviceKeys = Map<String, String>.from(updated);
+    if (_prefs == null) return false;
+    return await _prefs!.setString(_keyPairedDeviceKeys, jsonEncode(updated));
+  }
 
   // --- 搜索历史记录持久化 ---
   List<String> getSearchHistory() =>
@@ -648,7 +762,10 @@ class StorageService {
     }
   }
 
-  Future<bool> saveFavoriteTracks(List<Track> tracks) async {
+  Future<bool> saveFavoriteTracks(
+    List<Track> tracks, {
+    bool immediate = true,
+  }) async {
     for (final t in tracks) {
       _knownFavoriteTrackMap[t.id] = t;
     }
@@ -657,6 +774,7 @@ class StorageService {
       shardName: ShardedFileStore.shardFavoritesTracks,
       legacyKey: _keyFavoriteTracks,
       payload: list,
+      immediate: immediate,
     );
   }
 
@@ -668,6 +786,19 @@ class StorageService {
   Future<bool> saveFavoriteTimestamps(Map<String, int> timestamps) async {
     _cachedFavoriteTimestamps = Map<String, int>.from(timestamps);
     return await _saveIntMapToPrefs(_keyFavoriteTimestamps, timestamps);
+  }
+
+  /// 持久化同步软删除墓碑总表（高价值低频修改，默认立即入串行落盘队列）
+  Future<bool> saveSyncTombstones(
+    Map<String, dynamic> tombstonesRoot, {
+    bool immediate = true,
+  }) async {
+    return _writePayloadToShardOrPrefs(
+      shardName: ShardedFileStore.shardSyncTombstones,
+      legacyKey: _keySyncTombstones,
+      payload: tombstonesRoot,
+      immediate: immediate,
+    );
   }
 
   Map<String, Map<String, dynamic>> getFavoriteTombstones() {
@@ -684,15 +815,12 @@ class StorageService {
   }
 
   Future<bool> saveFavoriteTombstones(
-    Map<String, Map<String, dynamic>> tombstones,
-  ) async {
+    Map<String, Map<String, dynamic>> tombstones, {
+    bool immediate = true,
+  }) async {
     final root = Map<String, dynamic>.from(_readTombstoneRoot());
     root['favorites'] = tombstones;
-    return _writePayloadToShardOrPrefs(
-      shardName: ShardedFileStore.shardSyncTombstones,
-      legacyKey: _keySyncTombstones,
-      payload: root,
-    );
+    return saveSyncTombstones(root, immediate: immediate);
   }
 
   /// 同步合并后精确写入收藏活跃集合、真实时间戳与墓碑（避免二次覆盖时间戳）
@@ -824,7 +952,10 @@ class StorageService {
     }
   }
 
-  Future<bool> saveImportedPlaylists(List<ImportedPlaylist> playlists) async {
+  Future<bool> saveImportedPlaylists(
+    List<ImportedPlaylist> playlists, {
+    bool immediate = true,
+  }) async {
     final previousList =
         _lastKnownPlaylists ?? getImportedPlaylists() ?? <ImportedPlaylist>[];
     final previousById = <String, ImportedPlaylist>{
@@ -880,11 +1011,12 @@ class StorageService {
             })
         .toList();
 
-    // 同步触发分片写盘后再等待元数据保存，确保紧接而来的同步读取零丢失
+    // 同步触发分片写盘后再等待元数据保存，确保紧接而来的同步读取零丢失（默认立即落盘防半写撕裂）
     final writePlaylistsFuture = _writePayloadToShardOrPrefs(
       shardName: ShardedFileStore.shardImportedPlaylists,
       legacyKey: _keyImportedPlaylists,
       payload: list,
+      immediate: immediate,
     );
 
     Future<bool>? saveMapFuture;
@@ -941,15 +1073,12 @@ class StorageService {
   }
 
   Future<bool> savePlaylistTombstones(
-    Map<String, Map<String, dynamic>> tombstones,
-  ) async {
+    Map<String, Map<String, dynamic>> tombstones, {
+    bool immediate = true,
+  }) async {
     final root = Map<String, dynamic>.from(_readTombstoneRoot());
     root['playlists'] = tombstones;
-    return _writePayloadToShardOrPrefs(
-      shardName: ShardedFileStore.shardSyncTombstones,
-      legacyKey: _keySyncTombstones,
-      payload: root,
-    );
+    return saveSyncTombstones(root, immediate: immediate);
   }
 
   /// 同步合并后精确写入活跃歌单、真实修改时间戳与软删除墓碑
@@ -957,10 +1086,11 @@ class StorageService {
     required List<ImportedPlaylist> activePlaylists,
     required Map<String, int> updatedAtMap,
     required Map<String, Map<String, dynamic>> tombstones,
+    bool immediate = true,
   }) async {
     _lastKnownPlaylists = List<ImportedPlaylist>.from(activePlaylists);
     await savePlaylistUpdatedAtMap(updatedAtMap);
-    await savePlaylistTombstones(tombstones);
+    await savePlaylistTombstones(tombstones, immediate: immediate);
 
     final list = activePlaylists
         .map((pl) => {
@@ -980,10 +1110,11 @@ class StorageService {
       shardName: ShardedFileStore.shardImportedPlaylists,
       legacyKey: _keyImportedPlaylists,
       payload: list,
+      immediate: immediate,
     );
   }
 
-  // --- 曲目序列化（补齐 source 与 LyricLine.translation） ---
+  // --- 曲目序列化（补齐 source、isPreview 与 LyricLine.translation） ---
 
   Map<String, dynamic> _serializeTrack(
     Track t, {
@@ -997,6 +1128,7 @@ class StorageService {
         'durationMs': t.duration.inMilliseconds,
         'coverUrl': t.coverUrl,
         'source': t.source,
+        'isPreview': t.isPreview,
         if (t.audioUrl != null) 'audioUrl': t.audioUrl,
         if (t.localPath != null) 'localPath': t.localPath,
         if (includeLyrics && t.lyrics.isNotEmpty)
@@ -1031,6 +1163,7 @@ class StorageService {
       audioUrl: map['audioUrl'] as String?,
       localPath: map['localPath'] as String?,
       lyrics: lyricsList,
+      isPreview: map['isPreview'] as bool? ?? false,
     );
   }
 
@@ -1078,12 +1211,14 @@ class StorageService {
     required String shardName,
     required String legacyKey,
     required Object payload,
+    bool immediate = false,
   }) async {
     if (_shardStore.isInitialized) {
       return await _shardStore.write(
         shardName,
         payload,
         legacyPrefsKey: legacyKey,
+        immediate: immediate,
       );
     }
     if (_prefs == null) return false;

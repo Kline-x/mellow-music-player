@@ -7,6 +7,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
+import '../storage/storage_service.dart';
 
 /// 跨平台版本升级包详情
 class PlatformUpdateInfo {
@@ -171,7 +172,19 @@ class VersionCheckService {
   final ValueNotifier<ActiveDownload?> activeDownload =
       ValueNotifier<ActiveDownload?>(null);
 
+  /// Windows 安装包拉起后的退出准备信号（释放进程对旧 EXE/DLL 的文件锁）
+  final ValueNotifier<bool> pendingInstallerExit = ValueNotifier<bool>(false);
+
   bool get hasActiveDownload => activeDownload.value != null;
+
+  @visibleForTesting
+  Future<void> Function()? exitProcessHookForTest;
+
+  @visibleForTesting
+  Duration lowSpeedTimeoutForTest = const Duration(seconds: 10);
+
+  @visibleForTesting
+  int minDownloadBytesPerSecForTest = 4 * 1024;
 
   MethodChannel _installerChannel =
       const MethodChannel('com.kline.mellow_music/app_installer');
@@ -281,32 +294,49 @@ class VersionCheckService {
     return result.toSet().toList();
   }
 
-  /// 对候选下载节点并发轻量测速探测（复用共享 Dio）
+  /// 对候选下载节点并发轻量测速探测（带 Range: bytes=0-0 的轻量 GET 探针，复用共享 Dio）
   static Future<List<String>> raceCandidateUrls(
     List<String> urls, {
     Duration timeout = const Duration(milliseconds: 1500),
   }) async {
     if (urls.length <= 1) return urls;
     final results = <String, int>{};
+    final originalIndex = <String, int>{
+      for (int i = 0; i < urls.length; i++) urls[i]: i,
+    };
     final futures = <Future<void>>[];
     final probeDio = VersionCheckService()._dio;
 
     for (final url in urls) {
       futures.add(() async {
+        final cancelToken = CancelToken();
         final sw = Stopwatch()..start();
         try {
-          final res = await probeDio.head<void>(
+          final res = await probeDio.get<ResponseBody>(
             url,
+            cancelToken: cancelToken,
             options: Options(
+              responseType: ResponseType.stream,
               sendTimeout: timeout,
               receiveTimeout: timeout,
-              headers: const {'range': 'bytes=0-1024'},
+              headers: const {'Range': 'bytes=0-0'},
+              validateStatus: (status) =>
+                  status != null && status >= 200 && status < 400,
             ),
           );
           if (res.statusCode == 200 || res.statusCode == 206) {
+            final stream = res.data?.stream;
+            if (stream != null) {
+              await stream.take(1).drain<void>().timeout(timeout);
+            }
             results[url] = sw.elapsedMilliseconds;
           }
-        } catch (_) {}
+        } catch (_) {
+        } finally {
+          if (!cancelToken.isCancelled) {
+            cancelToken.cancel('测速探针完成');
+          }
+        }
       }());
     }
 
@@ -317,7 +347,9 @@ class VersionCheckService {
       ..sort((a, b) {
         final tA = results[a] ?? 999999;
         final tB = results[b] ?? 999999;
-        return tA.compareTo(tB);
+        final cmp = tA.compareTo(tB);
+        if (cmp != 0) return cmp;
+        return (originalIndex[a] ?? 0).compareTo(originalIndex[b] ?? 0);
       });
     return sorted;
   }
@@ -330,22 +362,61 @@ class VersionCheckService {
     return code;
   }
 
-  /// 比较两个语义化版本号，若 v1 > v2 返回 1，v1 < v2 返回 -1，相等返回 0
+  static final RegExp _digitsOnlyPattern = RegExp(r'^\d+$');
+
+  /// 比较两个语义化版本号（完整支持 SemVer 2.0.0 预发布标识比较），v1 > v2 返回 1，v1 < v2 返回 -1，相等返回 0
   static int compareVersionStrings(String v1, String v2) {
-    final cleanV1 =
-        v1.replaceAll(RegExp(r'^[vV]'), '').split('+')[0].split('-')[0];
-    final cleanV2 =
-        v2.replaceAll(RegExp(r'^[vV]'), '').split('+')[0].split('-')[0];
-    final parts1 = cleanV1.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-    final parts2 = cleanV2.split('.').map((e) => int.tryParse(e) ?? 0).toList();
-    final maxLen =
+    final s1 = v1.trim().replaceAll(RegExp(r'^[vV]'), '').split('+')[0];
+    final s2 = v2.trim().replaceAll(RegExp(r'^[vV]'), '').split('+')[0];
+
+    final dash1 = s1.indexOf('-');
+    final dash2 = s2.indexOf('-');
+    final core1 = dash1 >= 0 ? s1.substring(0, dash1) : s1;
+    final core2 = dash2 >= 0 ? s2.substring(0, dash2) : s2;
+    final pre1 = (dash1 >= 0 && dash1 + 1 < s1.length)
+        ? s1.substring(dash1 + 1)
+        : null;
+    final pre2 = (dash2 >= 0 && dash2 + 1 < s2.length)
+        ? s2.substring(dash2 + 1)
+        : null;
+
+    final parts1 = core1.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+    final parts2 = core2.split('.').map((e) => int.tryParse(e) ?? 0).toList();
+    final maxCoreLen =
         parts1.length > parts2.length ? parts1.length : parts2.length;
-    for (int i = 0; i < maxLen; i++) {
+    for (int i = 0; i < maxCoreLen; i++) {
       final p1 = i < parts1.length ? parts1[i] : 0;
       final p2 = i < parts2.length ? parts2[i] : 0;
       if (p1 != p2) return p1.compareTo(p2);
     }
-    return 0;
+
+    // 主版本号相同：正式版（无预发布后缀）严格大于预发布版（如 1.2.0 > 1.2.0-beta.1）
+    if (pre1 == null && pre2 == null) return 0;
+    if (pre1 == null) return 1;
+    if (pre2 == null) return -1;
+
+    final ids1 = pre1.split('.');
+    final ids2 = pre2.split('.');
+    final minLen = ids1.length < ids2.length ? ids1.length : ids2.length;
+    for (int i = 0; i < minLen; i++) {
+      final id1 = ids1[i];
+      final id2 = ids2[i];
+      if (id1 == id2) continue;
+
+      final isNum1 = _digitsOnlyPattern.hasMatch(id1);
+      final isNum2 = _digitsOnlyPattern.hasMatch(id2);
+      if (isNum1 && isNum2) {
+        final cmp = int.parse(id1).compareTo(int.parse(id2));
+        if (cmp != 0) return cmp;
+      } else if (isNum1 != isNum2) {
+        // SemVer 规范：纯数字预发布段优先级低于非数字段
+        return isNum1 ? -1 : 1;
+      } else {
+        final cmp = id1.compareTo(id2);
+        if (cmp != 0) return cmp;
+      }
+    }
+    return ids1.length.compareTo(ids2.length);
   }
 
   /// 判断远程版本是否确实新于当前客户端版本
@@ -518,8 +589,47 @@ class VersionCheckService {
       onProgress: onProgress,
       cancelToken: cancelToken,
     );
-    // 严禁 runInShell: true，防止恶意构造字符命令注入
-    await Process.start(saveFile.path, [], runInShell: false);
+    // 严禁 runInShell: true，防止恶意构造字符命令注入；采用 detached 模式脱离父进程
+    await Process.start(
+      saveFile.path,
+      [],
+      mode: ProcessStartMode.detached,
+      runInShell: false,
+    );
+    await _prepareExitForWindowsInstaller();
+  }
+
+  /// Windows 拉起安装器后刷盘并准备退出信号，及时释放当前进程对 EXE/DLL 的文件锁
+  Future<void> _prepareExitForWindowsInstaller() async {
+    try {
+      await StorageService.instance.flushShards();
+    } catch (_) {}
+
+    pendingInstallerExit.value = true;
+
+    if (exitProcessHookForTest != null) {
+      await exitProcessHookForTest!();
+      return;
+    }
+
+    if (!kIsWeb &&
+        !isWindowsOverride &&
+        !Platform.environment.containsKey('FLUTTER_TEST') &&
+        Platform.isWindows) {
+      try {
+        await const MethodChannel('com.kline.mellow_music/tray')
+            .invokeMethod('setMinimizeToTray', {'enabled': false});
+      } catch (_) {}
+      try {
+        await _windowChannel.invokeMethod('close');
+      } catch (_) {}
+      try {
+        await SystemNavigator.pop();
+      } catch (_) {}
+      Future<void>.delayed(const Duration(milliseconds: 500), () {
+        exit(0);
+      });
+    }
   }
 
   Future<void> _downloadAndOpenMacInstaller(
@@ -604,14 +714,69 @@ class VersionCheckService {
         throw Exception('安全校验拒绝：版本清单缺少安装包 SHA256 校验摘要');
       }
 
+      // 并发轻量 GET 测速并对直连/反代候选节点按实测响应排序
+      final candidates = await raceCandidateUrls(rawCandidates);
+
       String? lastVerifyError;
-      for (final url in rawCandidates) {
+      for (final url in candidates) {
         if (token.isCancelled) {
           throw DioException.requestCancelled(
             requestOptions: RequestOptions(path: url),
             reason: '下载已取消',
           );
         }
+
+        final attemptToken = CancelToken();
+        bool isAttemptFinished = false;
+        DateTime windowStartAt = DateTime.now();
+        int windowStartBytes = 0;
+        int latestBytes = 0;
+
+        unawaited(token.whenCancel.then((_) {
+          if (!isAttemptFinished && !attemptToken.isCancelled) {
+            attemptToken.cancel('下载已取消');
+          }
+        }));
+
+        final checkIntervalMs =
+            (lowSpeedTimeoutForTest.inMilliseconds ~/ 2).clamp(20, 2000);
+        final slowWatchTimer = Timer.periodic(
+          Duration(milliseconds: checkIntervalMs),
+          (timer) {
+            if (isAttemptFinished) {
+              timer.cancel();
+              return;
+            }
+            if (token.isCancelled) {
+              if (!attemptToken.isCancelled) {
+                attemptToken.cancel('下载已取消');
+              }
+              timer.cancel();
+              return;
+            }
+            final now = DateTime.now();
+            final elapsed = now.difference(windowStartAt);
+            if (elapsed >= lowSpeedTimeoutForTest) {
+              final bytesInWindow = latestBytes - windowStartBytes;
+              final elapsedSec = elapsed.inMilliseconds / 1000.0;
+              final speedBps =
+                  elapsedSec > 0 ? bytesInWindow / elapsedSec : 0.0;
+              if (speedBps < minDownloadBytesPerSecForTest) {
+                debugPrint(
+                  '[VersionCheckService] 节点 $url 持续低速 (${speedBps.toStringAsFixed(0)} B/s)，切换下一镜像',
+                );
+                if (!attemptToken.isCancelled) {
+                  attemptToken.cancel('持续低速超时，切换下一镜像');
+                }
+                timer.cancel();
+                return;
+              }
+              windowStartAt = now;
+              windowStartBytes = latestBytes;
+            }
+          },
+        );
+
         try {
           if (await saveFile.exists()) {
             await saveFile.delete();
@@ -623,12 +788,13 @@ class VersionCheckService {
           final response = await _dio.download(
             url,
             saveFile.path,
-            cancelToken: token,
+            cancelToken: attemptToken,
             options: Options(
               receiveTimeout: const Duration(seconds: 90),
               sendTimeout: const Duration(seconds: 20),
             ),
             onReceiveProgress: (received, total) {
+              latestBytes = received;
               final now = DateTime.now().millisecondsSinceEpoch;
               final deltaMs = now - lastTimestamp;
               if (deltaMs >= 500) {
@@ -673,6 +839,14 @@ class VersionCheckService {
         } catch (e) {
           if (token.isCancelled) rethrow;
           debugPrint('[VersionCheckService] 节点 $url 下载失败: $e');
+          if (await saveFile.exists()) {
+            try {
+              await saveFile.delete();
+            } catch (_) {}
+          }
+        } finally {
+          isAttemptFinished = true;
+          slowWatchTimer.cancel();
         }
       }
 
