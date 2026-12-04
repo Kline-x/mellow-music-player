@@ -4,6 +4,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.sign
 import kotlin.math.sin
@@ -42,11 +43,14 @@ class MellowBiquadDsp {
         private const val SOFT_LIMITER_THRESHOLD = 0.88
         private const val SOFT_LIMITER_CEILING = 0.985
         private const val SOFT_LIMITER_HEADROOM = SOFT_LIMITER_CEILING - SOFT_LIMITER_THRESHOLD
+        private const val BYPASS_CLIP_LIMIT = 0.99
+        private const val WET_RAMP_DURATION_SEC = 0.010
 
         private const val DENORMAL_EPSILON = 1e-18
     }
 
     private class CoeffSnapshot(
+        val sampleRate: Int,
         val isBypassed: Boolean,
         val preampGain: Double,
         val useHeadphoneMs: Boolean,
@@ -77,6 +81,9 @@ class MellowBiquadDsp {
     private val z1 = DoubleArray(2 * TOTAL_BIQUAD_STAGES)
     private val z2 = DoubleArray(2 * TOTAL_BIQUAD_STAGES)
     private var wasBypassedInAudioThread: Boolean = true
+    private var isFirstProcessAfterReset: Boolean = true
+    private var currentWetMix: Double = 0.0
+    private var lastWetSnapshot: CoeffSnapshot? = null
 
     /**
      * 更新音效参数（线程安全无锁发布系数快照，不重置历史延迟线 z1/z2 防止拖动滑块产生爆音）
@@ -134,58 +141,97 @@ class MellowBiquadDsp {
         z1.fill(0.0)
         z2.fill(0.0)
         wasBypassedInAudioThread = true
+        isFirstProcessAfterReset = true
+        currentWetMix = 0.0
+        lastWetSnapshot = null
     }
 
     /**
      * 原地处理交错浮点 PCM 缓冲（仅在音频解码线程调用）
+     * 返回 true 表示已应用声学 DSP 与软限幅；返回 false 表示处于纯直通旁路状态
      */
-    fun process(pcm: FloatArray, sampleCount: Int, channelCount: Int) {
-        if (sampleCount <= 0 || channelCount <= 0) return
+    fun process(pcm: FloatArray, sampleCount: Int, channelCount: Int): Boolean {
+        if (sampleCount <= 0 || channelCount <= 0) return false
         val snap = activeSnapshot
-        if (snap.isBypassed) {
-            wasBypassedInAudioThread = true
-            return
-        }
 
-        // 从长期直通态切回处理态时先清理陈旧状态，确保起效首帧纯净无毛刺
-        if (wasBypassedInAudioThread) {
+        if (isFirstProcessAfterReset) {
+            isFirstProcessAfterReset = false
             z1.fill(0.0)
             z2.fill(0.0)
-            wasBypassedInAudioThread = false
+            if (snap.isBypassed) {
+                currentWetMix = 0.0
+                lastWetSnapshot = null
+                wasBypassedInAudioThread = true
+                return false
+            } else {
+                currentWetMix = 1.0
+                lastWetSnapshot = snap
+                wasBypassedInAudioThread = false
+            }
+        }
+
+        val effSnap: CoeffSnapshot
+        val targetWet: Double
+        if (snap.isBypassed) {
+            val prev = lastWetSnapshot
+            if (currentWetMix <= 0.0 || prev == null) {
+                currentWetMix = 0.0
+                lastWetSnapshot = null
+                wasBypassedInAudioThread = true
+                return false
+            }
+            // 从开启态切向直通态时，维持上一组有效系数完成 10ms 干湿斜坡淡出后再彻底切直通
+            effSnap = prev
+            targetWet = 0.0
+        } else {
+            effSnap = snap
+            lastWetSnapshot = snap
+            targetWet = 1.0
+            if (wasBypassedInAudioThread) {
+                z1.fill(0.0)
+                z2.fill(0.0)
+                currentWetMix = 0.0
+                wasBypassedInAudioThread = false
+            }
         }
 
         val chCount = channelCount.coerceIn(1, 2)
-        val preamp = snap.preampGain
-        val stageActive = snap.stageActive
-        val b0Arr = snap.b0
-        val b1Arr = snap.b1
-        val b2Arr = snap.b2
-        val a1Arr = snap.a1
-        val a2Arr = snap.a2
+        val preamp = effSnap.preampGain
+        val stageActive = effSnap.stageActive
+        val b0Arr = effSnap.b0
+        val b1Arr = effSnap.b1
+        val b2Arr = effSnap.b2
+        val a1Arr = effSnap.a1
+        val a2Arr = effSnap.a2
+        val rampStep = 1.0 / (effSnap.sampleRate.coerceAtLeast(8000) * WET_RAMP_DURATION_SEC)
 
         if (chCount == 1) {
             var i = 0
             while (i < sampleCount) {
-                var x = pcm[i].toDouble() * preamp
+                currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
+                val dry = pcm[i].toDouble()
+                var x = dry * preamp
                 for (stage in 0 until TOTAL_BIQUAD_STAGES) {
                     if (!stageActive[stage]) continue
-                    val idx = stage
-                    val y = b0Arr[stage] * x + z1[idx]
-                    z1[idx] = b1Arr[stage] * x - a1Arr[stage] * y + z2[idx]
-                    z2[idx] = b2Arr[stage] * x - a2Arr[stage] * y
+                    val y = b0Arr[stage] * x + z1[stage]
+                    z1[stage] = b1Arr[stage] * x - a1Arr[stage] * y + z2[stage]
+                    z2[stage] = b2Arr[stage] * x - a2Arr[stage] * y
                     x = y
                 }
-                pcm[i] = softLimit(x)
+                pcm[i] = blendDryWetSample(dry, x, currentWetMix)
                 i++
             }
         } else {
-            val useMs = snap.useHeadphoneMs
-            val width = snap.stereoWidth
+            val useMs = effSnap.useHeadphoneMs
+            val width = effSnap.stereoWidth
             var i = 0
             val limit = sampleCount - (sampleCount % 2)
             while (i < limit) {
-                var l = pcm[i].toDouble() * preamp
-                var r = pcm[i + 1].toDouble() * preamp
+                currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
+                val dryL = pcm[i].toDouble()
+                val dryR = pcm[i + 1].toDouble()
+                var l = dryL * preamp
+                var r = dryR * preamp
 
                 for (stage in 0 until TOTAL_BIQUAD_STAGES) {
                     if (!stageActive[stage]) continue
@@ -215,24 +261,56 @@ class MellowBiquadDsp {
                     r = mid - side
                 }
 
-                pcm[i] = softLimit(l)
-                pcm[i + 1] = softLimit(r)
+                pcm[i] = blendDryWetSample(dryL, l, currentWetMix)
+                pcm[i + 1] = blendDryWetSample(dryR, r, currentWetMix)
                 i += 2
             }
         }
 
         flushDenormals(chCount)
+
+        if (snap.isBypassed && currentWetMix <= 0.0) {
+            currentWetMix = 0.0
+            lastWetSnapshot = null
+            z1.fill(0.0)
+            z2.fill(0.0)
+            wasBypassedInAudioThread = true
+        }
+        return true
     }
 
-    private fun softLimit(x: Double): Float {
+    private fun stepWetMix(current: Double, target: Double, step: Double): Double {
+        return when {
+            current < target -> min(target, current + step)
+            current > target -> max(target, current - step)
+            else -> current
+        }
+    }
+
+    private fun blendDryWetSample(dry: Double, wetRaw: Double, wetMix: Double): Float {
+        if (wetMix >= 0.999999) {
+            return softLimitDouble(wetRaw).toFloat()
+        }
+        val safeDry = if (dry.isFinite()) dry.coerceIn(-BYPASS_CLIP_LIMIT, BYPASS_CLIP_LIMIT) else 0.0
+        if (wetMix <= 0.000001) {
+            return safeDry.toFloat()
+        }
+        val safeWet = softLimitDouble(wetRaw)
+        return (safeDry * (1.0 - wetMix) + safeWet * wetMix)
+            .toFloat()
+            .coerceIn(-BYPASS_CLIP_LIMIT.toFloat(), BYPASS_CLIP_LIMIT.toFloat())
+    }
+
+    private fun softLimitDouble(x: Double): Double {
+        if (!x.isFinite()) return 0.0
         val ax = abs(x)
         if (ax <= SOFT_LIMITER_THRESHOLD) {
-            return x.toFloat()
+            return x
         }
         val excess = ax - SOFT_LIMITER_THRESHOLD
         val limited = SOFT_LIMITER_THRESHOLD +
             SOFT_LIMITER_HEADROOM * tanh(excess / SOFT_LIMITER_HEADROOM)
-        return (sign(x) * limited).toFloat()
+        return sign(x) * limited
     }
 
     private fun flushDenormals(chCount: Int) {
@@ -264,6 +342,7 @@ class MellowBiquadDsp {
 
         if (bypassed) {
             return CoeffSnapshot(
+                sampleRate = currentSampleRate,
                 isBypassed = true,
                 preampGain = 1.0,
                 useHeadphoneMs = false,
@@ -378,6 +457,7 @@ class MellowBiquadDsp {
         }
 
         return CoeffSnapshot(
+            sampleRate = currentSampleRate,
             isBypassed = false,
             preampGain = preampGain,
             useHeadphoneMs = useHeadphoneMs,

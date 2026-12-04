@@ -10,10 +10,13 @@ import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.max
@@ -36,6 +39,7 @@ class MellowAndroidPcmEngine(
     private val context: Context,
     private val sessionToken: Long,
     private val url: String,
+    private val customHeaders: Map<String, String>? = null,
     private val dsp: MellowBiquadDsp,
     private val listener: EngineListener,
     initialPaused: Boolean = false,
@@ -55,15 +59,53 @@ class MellowAndroidPcmEngine(
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
         private const val DEQUEUE_TIMEOUT_US = 10_000L
+        private const val PREPARE_TIMEOUT_MS = 8_000L
+        private const val SEEK_FADE_IN_MS = 5L
+        private const val TAIL_DRAIN_MAX_WAIT_MS = 1_500L
+        private const val PCM_SAFE_CLIP_LIMIT = 0.99f
 
         // API 31+ PCM 24/32bit 常量值兼容低 compileSdk/运行判断
         private const val ENCODING_PCM_24BIT_PACKED_COMPAT = 21
         private const val ENCODING_PCM_32BIT_COMPAT = 22
+
+        /**
+         * 构造合并后的 HTTP 请求头（自定义请求头优先，自动补齐默认 User-Agent 与网易云 Referer）
+         */
+        fun buildMergedHttpHeaders(
+            urlStr: String,
+            customHeaders: Map<String, String>?
+        ): HashMap<String, String> {
+            val merged = HashMap<String, String>()
+            var hasUserAgent = false
+            var hasReferer = false
+
+            if (customHeaders != null) {
+                for ((rawKey, rawVal) in customHeaders) {
+                    val key = rawKey.trim()
+                    if (key.isEmpty()) continue
+                    if (key.equals("User-Agent", ignoreCase = true)) hasUserAgent = true
+                    if (key.equals("Referer", ignoreCase = true)) hasReferer = true
+                    merged[key] = rawVal
+                }
+            }
+
+            if (!hasUserAgent) {
+                merged["User-Agent"] = DESKTOP_USER_AGENT
+            }
+            if (!hasReferer && (urlStr.contains("music.126.net") || urlStr.contains("163.com"))) {
+                merged["Referer"] = "https://music.163.com/"
+            }
+            return merged
+        }
     }
 
     private val lock = ReentrantLock()
     private val cond = lock.newCondition()
     private val trackLock = Any()
+    private val timeoutHandler = Handler(Looper.getMainLooper())
+    private val prepareCompleted = AtomicBoolean(false)
+    @Volatile
+    private var prepareTimeoutRunnable: Runnable? = null
 
     private var paused: Boolean = initialPaused
     private var released: Boolean = false
@@ -99,6 +141,7 @@ class MellowAndroidPcmEngine(
     private var activeSampleRate: Int = 44100
     private var activeOutChannels: Int = 2
     private var activeSrcChannels: Int = 2
+    private var activeChannelMask: Int = 0
     private var activePcmEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
     private var targetTrackBufFrames: Int = 4410
 
@@ -110,6 +153,11 @@ class MellowAndroidPcmEngine(
     }
     private var writtenFramesSinceSeek: Long = 0L
     private var totalTrackFramesWritten: Long = 0L
+    private var trackHeadBaseFrames: Long = 0L
+    private var framesWrittenSinceTrackReset: Long = 0L
+    private var awaitingSeekPtsCalibration: Boolean = false
+    private var fadeInTotalFrames: Int = 0
+    private var fadeInFramesRemaining: Int = 0
 
     // 复用浮点转换缓冲区，避免高频 GC
     private var floatScratch = FloatArray(8192)
@@ -210,6 +258,10 @@ class MellowAndroidPcmEngine(
      * 非阻塞快速释放引擎：立即中断播放与唤醒休眠线程，底层硬件句柄由解码线程安全销毁
      */
     fun release() {
+        prepareCompleted.set(true)
+        prepareTimeoutRunnable?.let { timeoutHandler.removeCallbacks(it) }
+        prepareTimeoutRunnable = null
+
         lock.withLock {
             if (released) return
             released = true
@@ -250,7 +302,30 @@ class MellowAndroidPcmEngine(
         try {
             val ext = MediaExtractor()
             extractor = ext
-            configureExtractorDataSource(ext, url)
+
+            // 8s 连接准备超时守卫：超时未完成立即置 released = true 并触发回退或报错，杜绝僵尸线程泄露
+            prepareCompleted.set(false)
+            val timeoutTask = Runnable {
+                if (prepareCompleted.compareAndSet(false, true) && !isReleased()) {
+                    release()
+                    if (!hasDeliveredAudio) {
+                        listener.onFallbackRequired(sessionToken, "音频源连接准备超时 (>8s)")
+                    } else {
+                        listener.onError(sessionToken, "PCM_PREPARE_TIMEOUT", "音频源连接准备超时 (>8s)")
+                    }
+                }
+            }
+            prepareTimeoutRunnable = timeoutTask
+            timeoutHandler.postDelayed(timeoutTask, PREPARE_TIMEOUT_MS)
+            try {
+                configureExtractorDataSource(ext, url)
+            } finally {
+                prepareCompleted.compareAndSet(false, true)
+                timeoutHandler.removeCallbacks(timeoutTask)
+                if (prepareTimeoutRunnable === timeoutTask) {
+                    prepareTimeoutRunnable = null
+                }
+            }
 
             if (isReleased()) return
 
@@ -287,23 +362,56 @@ class MellowAndroidPcmEngine(
 
             val dec = MediaCodec.createDecoderByType(audioMime)
             codec = dec
-            dec.configure(trackFormat, null, null, 0)
+            // API 24+ 优先尝试请求 Float PCM 输出，以完整保留 24-bit/32-bit 无损动态范围
+            var configured = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                try {
+                    val floatFormat = ext.getTrackFormat(audioTrackIndex)
+                    floatFormat.setInteger(
+                        MediaFormat.KEY_PCM_ENCODING,
+                        AudioFormat.ENCODING_PCM_FLOAT
+                    )
+                    dec.configure(floatFormat, null, null, 0)
+                    trackFormat = floatFormat
+                    configured = true
+                } catch (_: Throwable) {
+                    try {
+                        dec.reset()
+                    } catch (_: Throwable) {}
+                }
+            }
+            if (!configured) {
+                val defaultFormat = ext.getTrackFormat(audioTrackIndex)
+                dec.configure(defaultFormat, null, null, 0)
+                trackFormat = defaultFormat
+            }
             dec.start()
 
             if (isReleased()) return
 
+            val outFmt = try {
+                dec.outputFormat
+            } catch (_: Throwable) {
+                trackFormat
+            }
+
             // 初始化格式参数（后续若发生 INFO_OUTPUT_FORMAT_CHANGED 会自动重建适配）
-            val initRate = if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+            val initRate = if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
+                outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+            } else if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
                 trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
             } else {
                 44100
             }
-            val initCh = if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+            val initCh = if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
+                outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+            } else if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
                 trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
             } else {
                 2
             }
-            val initEnc = readPcmEncoding(trackFormat)
+            activeChannelMask = readChannelMask(outFmt, trackFormat)
+            val initEnc = readPcmEncoding(outFmt)
             activeSampleRate = initRate.coerceIn(8000, 384000)
             activeSrcChannels = initCh.coerceAtLeast(1)
             activeOutChannels = initCh.coerceIn(1, 2)
@@ -399,6 +507,18 @@ class MellowAndroidPcmEngine(
 
                         var interruptedBySeek = false
                         if (outBuf != null) {
+                            // Seek 后捕获首帧真实解码 PTS 校准 seekBaseUs，消除关键帧对齐漂移
+                            if (awaitingSeekPtsCalibration) {
+                                awaitingSeekPtsCalibration = false
+                                if (bufferInfo.presentationTimeUs >= 0L) {
+                                    seekBaseUs = bufferInfo.presentationTimeUs
+                                    writtenFramesSinceSeek = 0L
+                                    val calibratedMs = (seekBaseUs / 1000L).coerceAtLeast(0L)
+                                    val dur = reportedDurationMs
+                                    reportedPositionMs = if (dur > 0L) min(calibratedMs, dur) else calibratedMs
+                                }
+                            }
+
                             ensureAudioTrackReady(dec.outputFormat)
                             val floatSamples = decodePcmBufferToFloat(
                                 buf = outBuf,
@@ -406,7 +526,14 @@ class MellowAndroidPcmEngine(
                                 sizeBytes = bufferInfo.size
                             )
                             if (floatSamples > 0) {
-                                dsp.process(floatScratch, floatSamples, activeOutChannels)
+                                val dspApplied = dsp.process(floatScratch, floatSamples, activeOutChannels)
+                                if (!dspApplied) {
+                                    // Bypass 直通态同样保证输出样本落在 [-0.99f, 0.99f] 防止硬削波
+                                    clampSamplesToSafeRange(floatScratch, floatSamples)
+                                }
+                                if (fadeInFramesRemaining > 0) {
+                                    applyLinearFadeIn(floatScratch, floatSamples, activeOutChannels)
+                                }
                                 interruptedBySeek = writeSamplesToTrack(floatScratch, floatSamples)
                             }
                         }
@@ -447,11 +574,7 @@ class MellowAndroidPcmEngine(
         when {
             urlStr.startsWith("http://", ignoreCase = true) ||
                 urlStr.startsWith("https://", ignoreCase = true) -> {
-                val headers = HashMap<String, String>()
-                headers["User-Agent"] = DESKTOP_USER_AGENT
-                if (urlStr.contains("music.126.net") || urlStr.contains("163.com")) {
-                    headers["Referer"] = "https://music.163.com/"
-                }
+                val headers = buildMergedHttpHeaders(urlStr, customHeaders)
                 extractor.setDataSource(urlStr, headers)
             }
             urlStr.startsWith("content://", ignoreCase = true) -> {
@@ -492,7 +615,44 @@ class MellowAndroidPcmEngine(
                 seekBaseUs = initSeek
                 writtenFramesSinceSeek = 0L
                 reportedPositionMs = initSeek / 1000L
+                awaitingSeekPtsCalibration = true
+                armSeekFadeIn()
             } catch (_: Throwable) {}
+        }
+    }
+
+    private fun armSeekFadeIn() {
+        val frames = ((activeSampleRate.coerceAtLeast(8000) * SEEK_FADE_IN_MS) / 1000L)
+            .toInt()
+            .coerceAtLeast(1)
+        fadeInTotalFrames = frames
+        fadeInFramesRemaining = frames
+    }
+
+    private fun applyLinearFadeIn(pcm: FloatArray, sampleCount: Int, chCount: Int) {
+        if (fadeInFramesRemaining <= 0 || fadeInTotalFrames <= 0 || chCount <= 0) return
+        val totalFrames = sampleCount / chCount
+        var f = 0
+        while (f < totalFrames && fadeInFramesRemaining > 0) {
+            val done = fadeInTotalFrames - fadeInFramesRemaining
+            val gain = done.toFloat() / fadeInTotalFrames.toFloat()
+            val base = f * chCount
+            for (c in 0 until chCount) {
+                pcm[base + c] *= gain
+            }
+            fadeInFramesRemaining--
+            f++
+        }
+    }
+
+    private fun clampSamplesToSafeRange(pcm: FloatArray, sampleCount: Int) {
+        for (i in 0 until sampleCount) {
+            val v = pcm[i]
+            pcm[i] = if (v.isFinite()) {
+                v.coerceIn(-PCM_SAFE_CLIP_LIMIT, PCM_SAFE_CLIP_LIMIT)
+            } else {
+                0f
+            }
         }
     }
 
@@ -520,30 +680,47 @@ class MellowAndroidPcmEngine(
         codec: MediaCodec,
         targetUs: Long
     ) {
-        try {
-            extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
-            codec.flush()
-        } catch (_: Throwable) {}
-
-        dsp.resetState()
-
+        // 先暂停并清空 AudioTrack 残留缓冲与位置基准，再驱动 MediaExtractor/MediaCodec 跳转
         synchronized(trackLock) {
             val track = audioTrack
             if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
                 try {
                     track.pause()
                     track.flush()
-                    if (!isReleasedOrPaused() && hasDeliveredAudio) {
-                        track.setVolume(currentVolume)
-                        track.play()
-                    }
-                } catch (_: Throwable) {}
+                    trackHeadBaseFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+                } catch (_: Throwable) {
+                    trackHeadBaseFrames = 0L
+                }
+            } else {
+                trackHeadBaseFrames = 0L
             }
+            framesWrittenSinceTrackReset = 0L
+            totalTrackFramesWritten = 0L
         }
 
+        try {
+            extractor.seekTo(targetUs, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            codec.flush()
+        } catch (_: Throwable) {}
+
+        dsp.resetState()
         seekBaseUs = targetUs
         writtenFramesSinceSeek = 0L
         reportedPositionMs = targetUs / 1000L
+        awaitingSeekPtsCalibration = true
+        armSeekFadeIn()
+
+        synchronized(trackLock) {
+            val track = audioTrack
+            if (track != null && track.state == AudioTrack.STATE_INITIALIZED &&
+                !isReleasedOrPaused() && hasDeliveredAudio
+            ) {
+                try {
+                    track.setVolume(currentVolume)
+                    track.play()
+                } catch (_: Throwable) {}
+            }
+        }
 
         lock.withLock {
             if (pendingSeekUs == targetUs) {
@@ -578,18 +755,27 @@ class MellowAndroidPcmEngine(
             activeSrcChannels
         }
         val newOutCh = newSrcCh.coerceIn(1, 2)
+        val newMask = readChannelMask(fmt, null)
+        if (newMask != 0) {
+            activeChannelMask = newMask
+        }
         val newEnc = readPcmEncoding(fmt)
 
         val needRebuildTrack = (audioTrack == null) ||
             (newRate != activeSampleRate) ||
             (newOutCh != activeOutChannels)
 
+        val prevRate = activeSampleRate
         activeSampleRate = newRate
         activeSrcChannels = newSrcCh
         activeOutChannels = newOutCh
         activePcmEncoding = newEnc
 
         if (needRebuildTrack) {
+            if (writtenFramesSinceSeek > 0L) {
+                seekBaseUs += (writtenFramesSinceSeek * 1_000_000L) / prevRate.coerceAtLeast(8000)
+                writtenFramesSinceSeek = 0L
+            }
             dsp.configureFormat(activeSampleRate, activeOutChannels)
             rebuildAudioTrack(activeSampleRate, activeOutChannels)
         }
@@ -682,6 +868,8 @@ class MellowAndroidPcmEngine(
 
         newTrack.setVolume(currentVolume)
         totalTrackFramesWritten = 0L
+        trackHeadBaseFrames = 0L
+        framesWrittenSinceTrackReset = 0L
 
         synchronized(trackLock) {
             if (!released) {
@@ -695,6 +883,34 @@ class MellowAndroidPcmEngine(
                 } catch (_: Throwable) {}
             }
         }
+    }
+
+    private fun readTrackHeadFrames(track: AudioTrack): Long {
+        return try {
+            val rawHead = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
+            if (rawHead < trackHeadBaseFrames) {
+                trackHeadBaseFrames = 0L
+            }
+            rawHead
+        } catch (_: Throwable) {
+            trackHeadBaseFrames
+        }
+    }
+
+    private fun computeAudiblePositionMs(track: AudioTrack?): Long {
+        val rate = activeSampleRate.coerceAtLeast(8000)
+        val audibleFrames = if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
+            val rawHead = readTrackHeadFrames(track)
+            val playedSinceReset = (rawHead - trackHeadBaseFrames).coerceAtLeast(0L)
+            val bufferedFrames = (framesWrittenSinceTrackReset - playedSinceReset).coerceAtLeast(0L)
+            (writtenFramesSinceSeek - bufferedFrames).coerceAtLeast(0L)
+        } else {
+            writtenFramesSinceSeek
+        }
+        val elapsedUs = (audibleFrames * 1_000_000L) / rate
+        val computedMs = ((seekBaseUs + elapsedUs) / 1000L).coerceAtLeast(0L)
+        val dur = reportedDurationMs
+        return if (dur > 0L) min(computedMs, dur) else computedMs
     }
 
     private fun writeSamplesToTrack(samples: FloatArray, totalSamples: Int): Boolean {
@@ -746,13 +962,11 @@ class MellowAndroidPcmEngine(
                 offset += written
                 val frames = (written / outCh).toLong()
                 writtenFramesSinceSeek += frames
+                framesWrittenSinceTrackReset += frames
                 totalTrackFramesWritten += frames
-
-                val elapsedUs = (writtenFramesSinceSeek * 1_000_000L) / activeSampleRate.coerceAtLeast(8000)
-                val computedMs = (seekBaseUs + elapsedUs) / 1000L
-                val dur = reportedDurationMs
-                reportedPositionMs = if (dur > 0L) min(computedMs, dur) else computedMs
+                reportedPositionMs = computeAudiblePositionMs(track)
             } else if (written == 0) {
+                reportedPositionMs = computeAudiblePositionMs(track)
                 lock.withLock {
                     if (!released && !paused && pendingSeekUs < 0L) {
                         try {
@@ -771,11 +985,12 @@ class MellowAndroidPcmEngine(
     }
 
     /**
-     * 曲尾排空等待：返回 true 表示自然播完，返回 false 表示中途触发了新 Seek
+     * 曲尾排空等待：放宽至 1500ms 并结合硬件头连续无增长判定，防止蓝牙/深缓冲吞尾音
+     * 返回 true 表示自然播完，返回 false 表示中途触发了新 Seek
      */
     private fun drainAudioTrackTail(extractor: MediaExtractor, codec: MediaCodec): Boolean {
         val track = synchronized(trackLock) { audioTrack } ?: return true
-        if (track.state != AudioTrack.STATE_INITIALIZED || totalTrackFramesWritten <= 0L) {
+        if (track.state != AudioTrack.STATE_INITIALIZED || framesWrittenSinceTrackReset <= 0L) {
             return true
         }
 
@@ -787,12 +1002,17 @@ class MellowAndroidPcmEngine(
             return true
         }
 
-        val maxWaitMs = max(350L, (targetTrackBufFrames * 1000L) / activeSampleRate.coerceAtLeast(8000) + 250L)
+        val bufDurationMs = (targetTrackBufFrames * 1000L) / activeSampleRate.coerceAtLeast(8000)
+        val maxWaitMs = max(TAIL_DRAIN_MAX_WAIT_MS, bufDurationMs + 500L)
         var waitedMs = 0L
+        var lastHeadFrames = -1L
+        var stagnantCount = 0
 
         while (!isReleased() && waitedMs < maxWaitMs) {
+            var wasPaused = false
             val state = lock.withLock {
                 while (!released && paused && pendingSeekUs < 0L) {
+                    wasPaused = true
                     try {
                         cond.await()
                     } catch (_: InterruptedException) {
@@ -810,10 +1030,27 @@ class MellowAndroidPcmEngine(
                 return false
             }
 
-            val headFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
-            if (headFrames >= totalTrackFramesWritten) {
+            if (wasPaused) {
+                stagnantCount = 0
+            }
+
+            val rawHead = readTrackHeadFrames(track)
+            val playedSinceReset = (rawHead - trackHeadBaseFrames).coerceAtLeast(0L)
+            reportedPositionMs = computeAudiblePositionMs(track)
+
+            if (playedSinceReset >= framesWrittenSinceTrackReset) {
                 break
             }
+
+            if (lastHeadFrames >= 0L && rawHead <= lastHeadFrames) {
+                stagnantCount++
+                if (stagnantCount >= 8 && waitedMs >= 200L) {
+                    break
+                }
+            } else {
+                stagnantCount = 0
+            }
+            lastHeadFrames = rawHead
 
             lock.withLock {
                 if (!released && !paused && pendingSeekUs < 0L) {
@@ -892,31 +1129,72 @@ class MellowAndroidPcmEngine(
             return totalSrcSamples - (totalSrcSamples % outCh)
         }
 
-        // 3. 若源音频超过 2 声道（如 5.1/7.1 无损母带），安全下混为立体声 2 声道
+        // 3. 若源音频超过 2 声道（如 5.1/7.1 无损母带），严格按声道拓扑安全下混为立体声 2 声道
         val frames = totalSrcSamples / srcCh
         val outSamples = frames * 2
         if (downmixScratch.size < outSamples) {
             downmixScratch = FloatArray(max(outSamples, downmixScratch.size * 2))
         }
         val norm = 1.0f / sqrt(srcCh / 2.0f)
+        val hasLfeMask = (activeChannelMask and AudioFormat.CHANNEL_OUT_LOW_FREQUENCY) != 0
         for (f in 0 until frames) {
             val base = f * srcCh
             var l = floatScratch[base]
             var r = if (srcCh > 1) floatScratch[base + 1] else l
-            if (srcCh >= 3) {
-                // 第 3 声道通常为 Center 中置，等功率分配至 L/R
-                val center = floatScratch[base + 2] * 0.70710677f
-                l += center
-                r += center
+
+            when {
+                srcCh == 3 -> {
+                    // FL, FR, FC
+                    val center = floatScratch[base + 2] * 0.70710677f
+                    l += center
+                    r += center
+                }
+                srcCh == 4 -> {
+                    if (hasLfeMask) {
+                        // FL, FR, FC, LFE
+                        val center = floatScratch[base + 2] * 0.70710677f
+                        val lfe = floatScratch[base + 3] * 0.35f
+                        l += center + lfe
+                        r += center + lfe
+                    } else {
+                        // Quad: FL, FR, BL, BR
+                        l += floatScratch[base + 2]
+                        r += floatScratch[base + 3]
+                    }
+                }
+                srcCh == 5 -> {
+                    // 5.0: FL, FR, FC, BL, BR
+                    val center = floatScratch[base + 2] * 0.70710677f
+                    l += center + floatScratch[base + 3]
+                    r += center + floatScratch[base + 4]
+                }
+                srcCh >= 6 -> {
+                    // 5.1 / 7.1: FL(0), FR(1), FC(2), LFE(3), BL(4), BR(5), [SL(6), SR(7), ...]
+                    val center = floatScratch[base + 2] * 0.70710677f
+                    val lfe = floatScratch[base + 3] * 0.35f
+                    l += center + lfe + floatScratch[base + 4]
+                    r += center + lfe + floatScratch[base + 5]
+                    var extraCh = 6
+                    while (extraCh < srcCh) {
+                        val s = floatScratch[base + extraCh] * 0.70710677f
+                        if ((extraCh - 6) % 2 == 0) l += s else r += s
+                        extraCh++
+                    }
+                }
             }
-            var extraCh = 3
-            while (extraCh < srcCh) {
-                val s = floatScratch[base + extraCh]
-                if ((extraCh - 3) % 2 == 0) l += s * 0.7f else r += s * 0.7f
-                extraCh++
+
+            val outL = l * norm
+            val outR = r * norm
+            downmixScratch[f * 2] = if (outL.isFinite()) {
+                outL.coerceIn(-PCM_SAFE_CLIP_LIMIT, PCM_SAFE_CLIP_LIMIT)
+            } else {
+                0f
             }
-            downmixScratch[f * 2] = (l * norm).coerceIn(-1.5f, 1.5f)
-            downmixScratch[f * 2 + 1] = (r * norm).coerceIn(-1.5f, 1.5f)
+            downmixScratch[f * 2 + 1] = if (outR.isFinite()) {
+                outR.coerceIn(-PCM_SAFE_CLIP_LIMIT, PCM_SAFE_CLIP_LIMIT)
+            } else {
+                0f
+            }
         }
 
         ensureFloatScratchCapacity(outSamples)
@@ -928,6 +1206,16 @@ class MellowAndroidPcmEngine(
         if (floatScratch.size < needed) {
             floatScratch = FloatArray(max(needed, floatScratch.size * 2))
         }
+    }
+
+    private fun readChannelMask(primary: MediaFormat, fallback: MediaFormat?): Int {
+        if (primary.containsKey(MediaFormat.KEY_CHANNEL_MASK)) {
+            return primary.getInteger(MediaFormat.KEY_CHANNEL_MASK)
+        }
+        if (fallback != null && fallback.containsKey(MediaFormat.KEY_CHANNEL_MASK)) {
+            return fallback.getInteger(MediaFormat.KEY_CHANNEL_MASK)
+        }
+        return 0
     }
 
     private fun readPcmEncoding(fmt: MediaFormat): Int {

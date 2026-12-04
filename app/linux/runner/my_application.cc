@@ -1,6 +1,7 @@
 #include "my_application.h"
 
 #include <flutter_linux/flutter_linux.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -30,6 +31,7 @@ struct _MyApplication {
 #if defined(HAVE_GSTREAMER) && HAVE_GSTREAMER
   gboolean gst_ready;
   GstElement* playbin;
+  GstElement* eq_headroom_volume;
   GstElement* equalizer;
   GstElement* panorama;
   guint position_timer_id;
@@ -127,6 +129,10 @@ void ApplyGstreamerDsp(MyApplication* self) {
       "band0", "band1", "band2", "band3", "band4",
       "band5", "band6", "band7", "band8", "band9",
   };
+
+  double effective_gains[10];
+  double max_positive_db = 0.0;
+
   for (int i = 0; i < 10; ++i) {
     double gain = 0.0;
     if (self->dsp_enabled) {
@@ -135,8 +141,38 @@ void ApplyGstreamerDsp(MyApplication* self) {
       if (i == 1) gain += self->bass_boost * 4.0;
       gain = ClampDouble(gain, -24.0, 12.0);
     }
+    effective_gains[i] = gain;
+    if (gain > max_positive_db) {
+      max_positive_db = gain;
+    }
     g_object_set(G_OBJECT(self->equalizer), kBandProps[i], gain, NULL);
   }
+
+  // 计算相邻倍频程侧翼耦合余量并通过串联 volume 元素下压 Headroom 分贝防止削波
+  double preamp = 1.0;
+  if (self->dsp_enabled) {
+    double coupled_peak_db = max_positive_db;
+    for (int i = 0; i < 10; ++i) {
+      const double cur = effective_gains[i] > 0.0 ? effective_gains[i] : 0.0;
+      const double prev =
+          (i > 0 && effective_gains[i - 1] > 0.0) ? effective_gains[i - 1] : 0.0;
+      const double next =
+          (i + 1 < 10 && effective_gains[i + 1] > 0.0) ? effective_gains[i + 1] : 0.0;
+      const double local = cur + 0.25 * (prev + next);
+      if (local > coupled_peak_db) {
+        coupled_peak_db = local;
+      }
+    }
+    if (coupled_peak_db > 0.0) {
+      const double headroom_db = coupled_peak_db + 1.0;
+      preamp = ClampDouble(pow(10.0, -headroom_db / 20.0), 0.05, 1.0);
+    }
+  }
+  if (self->eq_headroom_volume) {
+    g_object_set(G_OBJECT(self->eq_headroom_volume), "volume",
+                 static_cast<gdouble>(preamp), NULL);
+  }
+
   if (self->panorama) {
     // panorama 属性范围 -1.0..1.0，保持平衡 0.0，避免单侧声道偏移
     g_object_set(G_OBJECT(self->panorama), "panorama", 0.0, NULL);
@@ -157,6 +193,7 @@ void TeardownGstreamerPipeline(MyApplication* self) {
     gst_element_set_state(self->playbin, GST_STATE_NULL);
     g_clear_pointer(&self->playbin, gst_object_unref);
   }
+  self->eq_headroom_volume = nullptr;
   self->equalizer = nullptr;
   self->panorama = nullptr;
   self->is_playing = FALSE;
@@ -236,7 +273,111 @@ gboolean EnsureGstreamerAvailable(MyApplication* self) {
   return ok;
 }
 
-gboolean StartGstreamerPlay(MyApplication* self, const gchar* uri_or_path) {
+bool IsSafeHeaderFieldName(const gchar* name) {
+  if (!name || name[0] == '\0') return false;
+  for (const gchar* p = name; *p != '\0'; ++p) {
+    const gchar c = *p;
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '-' || c == '_';
+    if (!ok) return false;
+  }
+  return true;
+}
+
+void UnrefHeadersTable(gpointer data, GClosure* /*closure*/) {
+  if (data) {
+    g_hash_table_unref(static_cast<GHashTable*>(data));
+  }
+}
+
+void OnPlaybinSourceSetup(GstElement* /*playbin*/,
+                          GstElement* source,
+                          gpointer user_data) {
+  if (!source || !user_data) return;
+  GHashTable* headers = static_cast<GHashTable*>(user_data);
+  GObjectClass* klass = G_OBJECT_GET_CLASS(source);
+  if (!klass) return;
+
+  const gchar* ua = nullptr;
+  GstStructure* extra = nullptr;
+
+  GHashTableIter iter;
+  gpointer k_ptr = nullptr;
+  gpointer v_ptr = nullptr;
+  g_hash_table_iter_init(&iter, headers);
+  while (g_hash_table_iter_next(&iter, &k_ptr, &v_ptr)) {
+    const gchar* key = static_cast<const gchar*>(k_ptr);
+    const gchar* val = static_cast<const gchar*>(v_ptr);
+    if (!key || !val || key[0] == '\0') continue;
+
+    if (g_ascii_strcasecmp(key, "User-Agent") == 0) {
+      ua = val;
+      continue;
+    }
+    if (IsSafeHeaderFieldName(key)) {
+      if (!extra) {
+        extra = gst_structure_new_empty("extra-headers");
+      }
+      gst_structure_set(extra, key, G_TYPE_STRING, val, NULL);
+    }
+  }
+
+  if (ua && g_object_class_find_property(klass, "user-agent")) {
+    g_object_set(G_OBJECT(source), "user-agent", ua, NULL);
+  }
+  if (extra) {
+    if (g_object_class_find_property(klass, "extra-headers")) {
+      g_object_set(G_OBJECT(source), "extra-headers", extra, NULL);
+    }
+    gst_structure_free(extra);
+  }
+}
+
+GHashTable* BuildMergedHeadersTable(const gchar* uri_or_path, FlValue* args) {
+  GHashTable* table =
+      g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
+  gboolean has_ua = FALSE;
+  gboolean has_referer = FALSE;
+
+  if (args && fl_value_get_type(args) == FL_VALUE_TYPE_MAP) {
+    FlValue* headers_val = fl_value_lookup_string(args, "headers");
+    if (headers_val && fl_value_get_type(headers_val) == FL_VALUE_TYPE_MAP) {
+      const size_t len = fl_value_get_length(headers_val);
+      for (size_t i = 0; i < len; ++i) {
+        FlValue* k = fl_value_get_map_key(headers_val, i);
+        FlValue* v = fl_value_get_map_value(headers_val, i);
+        if (!k || !v || fl_value_get_type(k) != FL_VALUE_TYPE_STRING ||
+            fl_value_get_type(v) != FL_VALUE_TYPE_STRING) {
+          continue;
+        }
+        const gchar* raw_key = fl_value_get_string(k);
+        const gchar* raw_val = fl_value_get_string(v);
+        if (!raw_key || raw_key[0] == '\0' || !raw_val) continue;
+        if (g_ascii_strcasecmp(raw_key, "User-Agent") == 0) has_ua = TRUE;
+        if (g_ascii_strcasecmp(raw_key, "Referer") == 0) has_referer = TRUE;
+        g_hash_table_replace(table, g_strdup(raw_key), g_strdup(raw_val));
+      }
+    }
+  }
+
+  if (!has_ua) {
+    g_hash_table_replace(
+        table, g_strdup("User-Agent"),
+        g_strdup("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                 "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"));
+  }
+  if (!has_referer && uri_or_path &&
+      (strstr(uri_or_path, "music.126.net") != nullptr ||
+       strstr(uri_or_path, "163.com") != nullptr)) {
+    g_hash_table_replace(table, g_strdup("Referer"),
+                         g_strdup("https://music.163.com/"));
+  }
+  return table;
+}
+
+gboolean StartGstreamerPlay(MyApplication* self,
+                            const gchar* uri_or_path,
+                            FlValue* args) {
   if (!EnsureGstreamerAvailable(self) || !uri_or_path || uri_or_path[0] == '\0') {
     return FALSE;
   }
@@ -248,18 +389,28 @@ gboolean StartGstreamerPlay(MyApplication* self, const gchar* uri_or_path) {
   GstElement* convert = gst_element_factory_make("audioconvert", "mellow_conv");
   GstElement* resample =
       gst_element_factory_make("audioresample", "mellow_resamp");
+  GstElement* eq_vol =
+      gst_element_factory_make("volume", "mellow_eq_headroom");
 
   if (!playbin || !eq || !convert || !resample) {
     if (playbin) gst_object_unref(playbin);
     if (eq) gst_object_unref(eq);
     if (convert) gst_object_unref(convert);
     if (resample) gst_object_unref(resample);
+    if (eq_vol) gst_object_unref(eq_vol);
     return FALSE;
   }
 
   GstElement* filter_bin = gst_bin_new("mellow_audio_filter_bin");
-  gst_bin_add_many(GST_BIN(filter_bin), convert, eq, resample, NULL);
-  if (!gst_element_link_many(convert, eq, resample, NULL)) {
+  gboolean linked = FALSE;
+  if (eq_vol) {
+    gst_bin_add_many(GST_BIN(filter_bin), convert, eq_vol, eq, resample, NULL);
+    linked = gst_element_link_many(convert, eq_vol, eq, resample, NULL);
+  } else {
+    gst_bin_add_many(GST_BIN(filter_bin), convert, eq, resample, NULL);
+    linked = gst_element_link_many(convert, eq, resample, NULL);
+  }
+  if (!linked) {
     gst_object_unref(filter_bin);
     gst_object_unref(playbin);
     return FALSE;
@@ -286,10 +437,18 @@ gboolean StartGstreamerPlay(MyApplication* self, const gchar* uri_or_path) {
     return FALSE;
   }
 
+  if (g_str_has_prefix(uri, "http://") || g_str_has_prefix(uri, "https://")) {
+    GHashTable* headers_table = BuildMergedHeadersTable(uri, args);
+    g_signal_connect_data(playbin, "source-setup",
+                          G_CALLBACK(OnPlaybinSourceSetup), headers_table,
+                          UnrefHeadersTable, static_cast<GConnectFlags>(0));
+  }
+
   g_object_set(G_OBJECT(playbin), "uri", uri, "audio-filter", filter_bin,
                "volume", self->volume, NULL);
 
   self->playbin = playbin;
+  self->eq_headroom_volume = eq_vol;
   self->equalizer = eq;
   self->panorama = nullptr;
   ApplyGstreamerDsp(self);
@@ -382,7 +541,7 @@ void OnLinuxAudioMethodCall(FlMethodChannel* /*channel*/,
         url = fl_value_get_string(url_val);
       }
     }
-    if (StartGstreamerPlay(self, url)) {
+    if (StartGstreamerPlay(self, url, args)) {
       SendBooleanResponse(method_call, TRUE);
     } else {
       g_autoptr(FlMethodResponse) err_resp = FL_METHOD_RESPONSE(
