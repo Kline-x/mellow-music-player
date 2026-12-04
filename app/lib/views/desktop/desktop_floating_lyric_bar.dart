@@ -26,7 +26,7 @@ class DesktopFloatingLyricBar extends StatefulWidget {
 }
 
 class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
-  late Offset _position;
+  Offset? _position;
   bool _isHovered = false;
   final DesktopFloatingLyricService _lyricService =
       DesktopFloatingLyricService.instance;
@@ -34,42 +34,50 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
   @override
   void initState() {
     super.initState();
-    _position =
-        widget.initialPosition ?? _lyricService.position ?? const Offset(360, 60);
+    _position = widget.initialPosition ?? _lyricService.position;
+  }
+
+  static bool _isInstrumentalTrack(Track track) {
+    final lower = track.title.toLowerCase();
+    return lower.contains('纯音乐') ||
+        lower.contains('伴奏') ||
+        lower.contains('instrumental') ||
+        lower.contains('inst.') ||
+        RegExp(r'(^|[\s(\[（【\-_])inst($|[\s)\]）】.])').hasMatch(lower);
   }
 
   (String currentLine, String nextLine) _computeLines(
       Track? track, Duration position) {
-    String currentLine = '♪ Mellow Music · 润音 ♪';
-    String nextLine = track != null
-        ? (track.artist.isNotEmpty
-            ? '${track.title} - ${track.artist}'
-            : track.title)
-        : '暂无播放曲目，请在主界面点播';
+    if (track == null) {
+      return ('♪ Mellow Music · 润音 ♪', '暂无播放曲目，请在主界面点播');
+    }
 
-    if (track != null && track.lyrics.isNotEmpty) {
-      int activeIndex = -1;
-      for (int i = 0; i < track.lyrics.length; i++) {
-        if (position >= track.lyrics[i].time) {
-          activeIndex = i;
-        } else {
-          break;
-        }
-      }
-      if (activeIndex != -1) {
-        currentLine = track.lyrics[activeIndex].text;
-        if (activeIndex + 1 < track.lyrics.length) {
-          nextLine = track.lyrics[activeIndex + 1].text;
-        } else {
-          nextLine = '··· 尾奏 ···';
-        }
+    final subtitle = track.artist.isNotEmpty
+        ? '${track.title} - ${track.artist}'
+        : track.title;
+
+    if (track.lyrics.isEmpty) {
+      return ('', subtitle);
+    }
+
+    int activeIndex = -1;
+    for (int i = 0; i < track.lyrics.length; i++) {
+      if (position >= track.lyrics[i].time) {
+        activeIndex = i;
       } else {
-        currentLine = track.lyrics.first.text;
-        if (track.lyrics.length > 1) {
-          nextLine = track.lyrics[1].text;
-        }
+        break;
       }
     }
+    if (activeIndex != -1) {
+      final currentLine = track.lyrics[activeIndex].text;
+      final nextLine = activeIndex + 1 < track.lyrics.length
+          ? track.lyrics[activeIndex + 1].text
+          : '··· 尾奏 ···';
+      return (currentLine, nextLine);
+    }
+    final currentLine = track.lyrics.first.text;
+    final nextLine =
+        track.lyrics.length > 1 ? track.lyrics[1].text : subtitle;
     return (currentLine, nextLine);
   }
 
@@ -95,10 +103,44 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
 
         return LayoutBuilder(
           builder: (context, constraints) {
-            final maxX = max(20.0, constraints.maxWidth - 580);
-            final maxY = max(20.0, constraints.maxHeight - 140);
-            final clampedX = _position.dx.clamp(10.0, maxX);
-            final clampedY = _position.dy.clamp(10.0, maxY);
+            final preferredWidth = fontLevel == 'xlarge'
+                ? 640.0
+                : (fontLevel == 'large' ? 600.0 : 560.0);
+            final barWidth = min(
+              preferredWidth,
+              max(240.0, constraints.maxWidth - 24.0),
+            );
+            final estimatedHeight = isLocked ? 96.0 : 124.0;
+            final maxX = max(12.0, constraints.maxWidth - barWidth - 12.0);
+            final maxY = max(16.0, constraints.maxHeight - estimatedHeight - 16.0);
+            final defaultPos = Offset(
+              max(12.0, (constraints.maxWidth - barWidth) / 2.0),
+              // 默认坐标居中并稳居底部播放控制栏之上的安全区域
+              max(
+                16.0,
+                min(maxY, constraints.maxHeight - estimatedHeight - 108.0),
+              ),
+            );
+            final activePos = _position ?? defaultPos;
+            final clampedX = activePos.dx.clamp(10.0, maxX);
+            final clampedY = activePos.dy.clamp(10.0, maxY);
+
+            void handleDragDelta(Offset delta) {
+              if (isLocked) return;
+              final base = _position ?? Offset(clampedX, clampedY);
+              setState(() {
+                _position = Offset(
+                  (base.dx + delta.dx).clamp(10.0, maxX),
+                  (base.dy + delta.dy).clamp(10.0, maxY),
+                );
+              });
+            }
+
+            void handleDragEnd() {
+              if (isLocked) return;
+              final saveTarget = _position ?? Offset(clampedX, clampedY);
+              _lyricService.savePosition(saveTarget);
+            }
 
             return Stack(
               children: [
@@ -106,111 +148,186 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
                   left: clampedX,
                   top: clampedY,
                   child: GestureDetector(
-                    onPanUpdate: (details) {
-                      if (!isLocked) {
-                        setState(() {
-                          _position += details.delta;
-                        });
-                      }
-                    },
-                    onPanEnd: (_) {
-                      if (!isLocked) {
-                        _lyricService.savePosition(_position);
-                      }
-                    },
+                    onPanUpdate: (details) => handleDragDelta(details.delta),
+                    onPanEnd: (_) => handleDragEnd(),
                     child: MouseRegion(
                       onEnter: (_) => setState(() => _isHovered = true),
                       onExit: (_) => setState(() => _isHovered = false),
-                      child: ClipRRect(
-                        borderRadius: BorderRadius.circular(18),
-                        child: BackdropFilter(
-                          filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                          child: Container(
-                            width: 560,
-                            padding: const EdgeInsets.symmetric(
-                                horizontal: 18, vertical: 12),
-                            decoration: BoxDecoration(
-                              color: isDark
-                                  ? Colors.black
-                                      .withValues(alpha: isLocked ? 0.40 : 0.65)
-                                  : Colors.white
-                                      .withValues(alpha: isLocked ? 0.60 : 0.85),
-                              borderRadius: BorderRadius.circular(18),
-                              border: Border.all(
-                                color: _isHovered && !isLocked
-                                    ? theme.accentColor.withValues(alpha: 0.45)
-                                    : (isDark
-                                        ? Colors.white.withValues(alpha: 0.12)
-                                        : Colors.black.withValues(alpha: 0.08)),
-                                width: 1.2,
+                      child: AnimatedOpacity(
+                        duration: const Duration(milliseconds: 180),
+                        opacity: isLocked && !_isHovered
+                            ? 0.56
+                            : (isLocked ? 0.78 : 1.0),
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(18),
+                          child: BackdropFilter(
+                            filter: ImageFilter.blur(sigmaX: 20, sigmaY: 20),
+                            child: Container(
+                              width: barWidth,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: barWidth < 360 ? 12 : 18,
+                                vertical: 12,
                               ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: Colors.black
-                                      .withValues(alpha: isDark ? 0.4 : 0.12),
-                                  blurRadius: 20,
-                                  offset: const Offset(0, 8),
+                              decoration: BoxDecoration(
+                                color: isDark
+                                    ? Colors.black.withValues(
+                                        alpha: isLocked ? 0.28 : 0.66)
+                                    : Colors.white.withValues(
+                                        alpha: isLocked ? 0.44 : 0.86),
+                                borderRadius: BorderRadius.circular(18),
+                                border: Border.all(
+                                  color: isLocked
+                                      ? (isDark
+                                          ? Colors.white.withValues(alpha: 0.06)
+                                          : Colors.black
+                                              .withValues(alpha: 0.05))
+                                      : (_isHovered
+                                          ? theme.accentColor
+                                              .withValues(alpha: 0.45)
+                                          : (isDark
+                                              ? Colors.white
+                                                  .withValues(alpha: 0.12)
+                                              : Colors.black
+                                                  .withValues(alpha: 0.08))),
+                                  width: 1.2,
                                 ),
-                              ],
-                            ),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                // 顶部工具控制栏
-                                if (!isLocked && _isHovered) ...[
-                                  _buildControlToolbar(
-                                    context: context,
-                                    player: player,
-                                    theme: theme,
-                                    isDark: isDark,
-                                    fontLevel: fontLevel,
-                                    showPinButton: showPinButton,
-                                  ),
-                                  const SizedBox(height: 6),
-                                ] else if (isLocked && _isHovered) ...[
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.end,
-                                    children: [
-                                      Tooltip(
-                                        message: '已锁定歌词，点击解锁',
-                                        child: InkWell(
-                                          onTap: _lyricService.toggleLocked,
-                                          borderRadius:
-                                              BorderRadius.circular(12),
-                                          child: Padding(
-                                            padding: const EdgeInsets.all(4),
-                                            child: Icon(
-                                              Icons.lock_rounded,
-                                              size: 14,
-                                              color: theme.accentColor,
+                                boxShadow: isLocked
+                                    ? [
+                                        BoxShadow(
+                                          color: Colors.black.withValues(
+                                              alpha: isDark ? 0.16 : 0.05),
+                                          blurRadius: 10,
+                                          offset: const Offset(0, 4),
+                                        ),
+                                      ]
+                                    : [
+                                        BoxShadow(
+                                          color: Colors.black.withValues(
+                                              alpha: isDark ? 0.4 : 0.12),
+                                          blurRadius: 20,
+                                          offset: const Offset(0, 8),
+                                        ),
+                                      ],
+                              ),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  // 顶部工具控制栏
+                                  if (!isLocked && _isHovered) ...[
+                                    _buildControlToolbar(
+                                      context: context,
+                                      player: player,
+                                      theme: theme,
+                                      isDark: isDark,
+                                      fontLevel: fontLevel,
+                                      showPinButton: showPinButton,
+                                      barWidth: barWidth,
+                                      onDragDelta: handleDragDelta,
+                                      onDragEnd: handleDragEnd,
+                                    ),
+                                    const SizedBox(height: 6),
+                                  ] else if (isLocked && _isHovered) ...[
+                                    Row(
+                                      mainAxisAlignment:
+                                          MainAxisAlignment.spaceBetween,
+                                      children: [
+                                        Text(
+                                          '已锁定穿透 · 悬停可解锁',
+                                          style: TextStyle(
+                                            fontSize: 10.5,
+                                            color: isDark
+                                                ? Colors.white60
+                                                : Colors.black54,
+                                          ),
+                                        ),
+                                        Tooltip(
+                                          message: '已锁定歌词，点击解锁',
+                                          child: InkWell(
+                                            onTap: _lyricService.toggleLocked,
+                                            borderRadius:
+                                                BorderRadius.circular(12),
+                                            child: Container(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                      horizontal: 8,
+                                                      vertical: 3),
+                                              decoration: BoxDecoration(
+                                                color: theme.accentColor
+                                                    .withValues(alpha: 0.14),
+                                                borderRadius:
+                                                    BorderRadius.circular(12),
+                                              ),
+                                              child: Row(
+                                                mainAxisSize: MainAxisSize.min,
+                                                children: [
+                                                  Icon(
+                                                    Icons.lock_rounded,
+                                                    size: 13,
+                                                    color: theme.accentColor,
+                                                  ),
+                                                  const SizedBox(width: 3),
+                                                  Text(
+                                                    '解锁',
+                                                    style: TextStyle(
+                                                      fontSize: 10.5,
+                                                      fontWeight:
+                                                          FontWeight.w600,
+                                                      color: theme.accentColor,
+                                                    ),
+                                                  ),
+                                                ],
+                                              ),
                                             ),
                                           ),
                                         ),
-                                      ),
-                                    ],
+                                      ],
+                                    ),
+                                    const SizedBox(height: 4),
+                                  ],
+
+                                  // 局部隔离监听曲目与实时进度，打破 Track.operator == 只比 id 的刷新拦截
+                                  Selector<
+                                      AudioPlayerService,
+                                      ({
+                                        Track? track,
+                                        String? trackId,
+                                        int lyricsLength,
+                                        bool isLoadingLyrics,
+                                        String? source,
+                                        bool isPreview,
+                                      })>(
+                                    selector: (_, p) {
+                                      final t = p.currentTrack;
+                                      return (
+                                        track: t,
+                                        trackId: t?.id,
+                                        lyricsLength: t?.lyrics.length ?? 0,
+                                        isLoadingLyrics: p.isLoadingLyrics,
+                                        source: t?.source,
+                                        isPreview: t?.isPreview ?? false,
+                                      );
+                                    },
+                                    builder: (context, snap, _) {
+                                      return ValueListenableBuilder<Duration>(
+                                        valueListenable:
+                                            player.positionListenable,
+                                        builder: (context, pos, _) =>
+                                            _buildLyricTexts(
+                                          player: player,
+                                          track: snap.track,
+                                          isLoadingLyrics: snap.isLoadingLyrics,
+                                          isLocked: isLocked,
+                                          position: pos,
+                                          theme: theme,
+                                          isDark: isDark,
+                                          mainFontSize: mainFontSize,
+                                          subFontSize: subFontSize,
+                                        ),
+                                      );
+                                    },
                                   ),
                                 ],
-
-                                // 局部隔离监听曲目与实时进度，彻底消除父级重绘与 build 内平台副作用
-                                Selector<AudioPlayerService, Track?>(
-                                  selector: (_, p) => p.currentTrack,
-                                  builder: (context, track, _) {
-                                    return ValueListenableBuilder<Duration>(
-                                      valueListenable:
-                                          player.positionListenable,
-                                      builder: (context, pos, _) =>
-                                          _buildLyricTexts(
-                                        track: track,
-                                        position: pos,
-                                        theme: theme,
-                                        isDark: isDark,
-                                        mainFontSize: mainFontSize,
-                                        subFontSize: subFontSize,
-                                      ),
-                                    );
-                                  },
-                                ),
-                              ],
+                              ),
                             ),
                           ),
                         ),
@@ -227,7 +344,10 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
   }
 
   Widget _buildLyricTexts({
+    required AudioPlayerService player,
     required Track? track,
+    required bool isLoadingLyrics,
+    required bool isLocked,
     required Duration position,
     required ThemeProvider theme,
     required bool isDark,
@@ -235,30 +355,144 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
     required double subFontSize,
   }) {
     final (currentLine, nextLine) = _computeLines(track, position);
+    final bool isEmptyLyricsTrack = track != null && track.lyrics.isEmpty;
+
+    Widget mainRow;
+    if (isEmptyLyricsTrack) {
+      if (isLoadingLyrics) {
+        mainRow = Row(
+          key: const ValueKey<String>('__loading_lyrics__'),
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            SizedBox(
+              width: 14,
+              height: 14,
+              child: CircularProgressIndicator(
+                strokeWidth: 2,
+                color: theme.accentColor,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Flexible(
+              child: Text(
+                '正在匹配双语歌词...',
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: mainFontSize,
+                  fontWeight: FontWeight.w700,
+                  color: theme.accentColor,
+                  letterSpacing: 0.4,
+                ),
+              ),
+            ),
+          ],
+        );
+      } else if (_isInstrumentalTrack(track)) {
+        mainRow = Text(
+          '纯音乐，请静心聆听',
+          key: const ValueKey<String>('__instrumental_lyrics__'),
+          textAlign: TextAlign.center,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: TextStyle(
+            fontSize: mainFontSize,
+            fontWeight: FontWeight.w700,
+            color: theme.accentColor,
+            letterSpacing: 0.4,
+          ),
+        );
+      } else {
+        mainRow = Row(
+          key: const ValueKey<String>('__empty_lyrics__'),
+          mainAxisSize: MainAxisSize.min,
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            Flexible(
+              child: Text(
+                '暂未找到匹配歌词',
+                textAlign: TextAlign.center,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: mainFontSize,
+                  fontWeight: FontWeight.w700,
+                  color: theme.accentColor,
+                  letterSpacing: 0.4,
+                ),
+              ),
+            ),
+            if (!isLocked) ...[
+              const SizedBox(width: 10),
+              InkWell(
+                onTap: () => player.reloadCurrentTrackLyrics(),
+                borderRadius: BorderRadius.circular(14),
+                child: Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 10, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: theme.accentColor.withValues(alpha: 0.16),
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: theme.accentColor.withValues(alpha: 0.4),
+                      width: 0.9,
+                    ),
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(
+                        Icons.refresh_rounded,
+                        size: 12,
+                        color: theme.accentColor,
+                      ),
+                      const SizedBox(width: 4),
+                      Text(
+                        '重试匹配歌词',
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          color: theme.accentColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ],
+        );
+      }
+    } else {
+      mainRow = Text(
+        currentLine,
+        key: ValueKey<String>(currentLine),
+        textAlign: TextAlign.center,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: mainFontSize,
+          fontWeight: FontWeight.w700,
+          color: theme.accentColor,
+          letterSpacing: 0.4,
+          shadows: [
+            Shadow(
+              color: theme.accentColor.withValues(alpha: 0.35),
+              blurRadius: 10,
+            ),
+          ],
+        ),
+      );
+    }
+
     return Column(
       mainAxisSize: MainAxisSize.min,
       children: [
         AnimatedSwitcher(
           duration: const Duration(milliseconds: 220),
-          child: Text(
-            currentLine,
-            key: ValueKey<String>(currentLine),
-            textAlign: TextAlign.center,
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: mainFontSize,
-              fontWeight: FontWeight.w700,
-              color: theme.accentColor,
-              letterSpacing: 0.4,
-              shadows: [
-                Shadow(
-                  color: theme.accentColor.withValues(alpha: 0.35),
-                  blurRadius: 10,
-                ),
-              ],
-            ),
-          ),
+          child: mainRow,
         ),
         const SizedBox(height: 4),
         AnimatedSwitcher(
@@ -280,6 +514,42 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
     );
   }
 
+  Widget _buildFontChip({
+    required String label,
+    required String targetLevel,
+    required String currentLevel,
+    required ThemeProvider theme,
+    required bool isDark,
+  }) {
+    final isSelected = currentLevel == targetLevel;
+    return InkWell(
+      onTap: () => _lyricService.setFontSizeLevel(targetLevel),
+      borderRadius: BorderRadius.circular(8),
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 160),
+        padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+        decoration: BoxDecoration(
+          color: isSelected
+              ? theme.accentColor
+              : (isDark
+                  ? Colors.white.withValues(alpha: 0.06)
+                  : Colors.black.withValues(alpha: 0.05)),
+          borderRadius: BorderRadius.circular(8),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 10,
+            fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+            color: isSelected
+                ? Colors.white
+                : (isDark ? Colors.white70 : Colors.black54),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _buildControlToolbar({
     required BuildContext context,
     required AudioPlayerService player,
@@ -287,7 +557,12 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
     required bool isDark,
     required String fontLevel,
     required bool showPinButton,
+    required double barWidth,
+    required ValueChanged<Offset> onDragDelta,
+    required VoidCallback onDragEnd,
   }) {
+    final bool isCompact = barWidth < 460;
+    final bool isVeryNarrow = barWidth < 360;
     final fontIcon = switch (fontLevel) {
       'large' => Icons.text_increase_rounded,
       'xlarge' => Icons.text_decrease_rounded,
@@ -303,14 +578,8 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
       children: [
         // 拖拽手柄
         GestureDetector(
-          onPanUpdate: (details) {
-            setState(() {
-              _position += details.delta;
-            });
-          },
-          onPanEnd: (_) {
-            _lyricService.savePosition(_position);
-          },
+          onPanUpdate: (details) => onDragDelta(details.delta),
+          onPanEnd: (_) => onDragEnd(),
           child: MouseRegion(
             cursor: SystemMouseCursors.move,
             child: Container(
@@ -327,36 +596,65 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
                     size: 14,
                     color: isDark ? Colors.white70 : Colors.black54,
                   ),
-                  const SizedBox(width: 2),
-                  Text(
-                    '拖拽',
-                    style: TextStyle(
-                      fontSize: 10,
-                      color: isDark ? Colors.white70 : Colors.black54,
+                  if (!isCompact) ...[
+                    const SizedBox(width: 2),
+                    Text(
+                      '拖拽',
+                      style: TextStyle(
+                        fontSize: 10,
+                        color: isDark ? Colors.white70 : Colors.black54,
+                      ),
                     ),
-                  ),
+                  ],
                 ],
               ),
             ),
           ),
         ),
-        const SizedBox(width: 8),
+        const SizedBox(width: 6),
 
-        // 正在播放简标 (仅随曲目切换重建)
-        Expanded(
-          child: Selector<AudioPlayerService, Track?>(
-            selector: (_, p) => p.currentTrack,
-            builder: (context, track, _) => Text(
-              track != null ? '${track.title} · ${track.artist}' : '未在播放曲目',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 10.5,
-                color: isDark ? Colors.white54 : Colors.black45,
-              ),
+        // 正在播放简标 (窄视口自动让位给功能键，绝不溢出)
+        if (!isVeryNarrow)
+          Expanded(
+            child: Selector<
+                AudioPlayerService,
+                ({
+                  Track? track,
+                  String? trackId,
+                  int lyricsLength,
+                  bool isLoadingLyrics,
+                  String? source,
+                  bool isPreview,
+                })>(
+              selector: (_, p) {
+                final t = p.currentTrack;
+                return (
+                  track: t,
+                  trackId: t?.id,
+                  lyricsLength: t?.lyrics.length ?? 0,
+                  isLoadingLyrics: p.isLoadingLyrics,
+                  source: t?.source,
+                  isPreview: t?.isPreview ?? false,
+                );
+              },
+              builder: (context, snap, _) {
+                final track = snap.track;
+                return Text(
+                  track != null
+                      ? '${track.title} · ${track.artist}'
+                      : '未在播放曲目',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    color: isDark ? Colors.white54 : Colors.black45,
+                  ),
+                );
+              },
             ),
-          ),
-        ),
+          )
+        else
+          const Spacer(),
 
         // 播放控制微按钮集
         IconButton(
@@ -365,7 +663,7 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
           tooltip: '上一曲',
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+          constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
           onPressed: () => player.previous(),
         ),
         Selector<AudioPlayerService, bool>(
@@ -379,7 +677,7 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
             tooltip: isPlaying ? '暂停' : '播放',
             visualDensity: VisualDensity.compact,
             padding: EdgeInsets.zero,
-            constraints: const BoxConstraints(minWidth: 28, minHeight: 28),
+            constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
             onPressed: () => player.togglePlay(),
           ),
         ),
@@ -389,10 +687,10 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
           tooltip: '下一曲',
           visualDensity: VisualDensity.compact,
           padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 26, minHeight: 26),
+          constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
           onPressed: () => player.next(),
         ),
-        const SizedBox(width: 6),
+        const SizedBox(width: 4),
 
         if (showPinButton)
           IconButton(
@@ -412,18 +710,62 @@ class _DesktopFloatingLyricBarState extends State<DesktopFloatingLyricBar> {
             onPressed: _lyricService.toggleAlwaysOnTop,
           ),
 
-        // 三档字号循环调节 (标准 17.5 -> 放大 20.5 -> 超大 24.0)
-        IconButton(
-          icon: Icon(fontIcon, size: 15),
-          color: fontLevel != 'normal'
-              ? theme.accentColor
-              : (isDark ? Colors.white70 : Colors.black54),
-          tooltip: fontTooltip,
-          visualDensity: VisualDensity.compact,
-          padding: EdgeInsets.zero,
-          constraints: const BoxConstraints(minWidth: 24, minHeight: 24),
-          onPressed: _lyricService.cycleFontSize,
-        ),
+        // 三档字号选中态（宽屏三连分段选中胶囊，窄视口紧凑高亮胶囊）
+        if (!isCompact) ...[
+          Container(
+            padding: const EdgeInsets.all(2),
+            decoration: BoxDecoration(
+              color: isDark
+                  ? Colors.white.withValues(alpha: 0.05)
+                  : Colors.black.withValues(alpha: 0.04),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _buildFontChip(
+                  label: '标准',
+                  targetLevel: 'normal',
+                  currentLevel: fontLevel,
+                  theme: theme,
+                  isDark: isDark,
+                ),
+                const SizedBox(width: 2),
+                _buildFontChip(
+                  label: '放大',
+                  targetLevel: 'large',
+                  currentLevel: fontLevel,
+                  theme: theme,
+                  isDark: isDark,
+                ),
+                const SizedBox(width: 2),
+                _buildFontChip(
+                  label: '超大',
+                  targetLevel: 'xlarge',
+                  currentLevel: fontLevel,
+                  theme: theme,
+                  isDark: isDark,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(width: 4),
+        ] else
+          Tooltip(
+            message: fontTooltip,
+            child: InkWell(
+              onTap: _lyricService.cycleFontSize,
+              borderRadius: BorderRadius.circular(8),
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
+                decoration: BoxDecoration(
+                  color: theme.accentColor.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(fontIcon, size: 14, color: theme.accentColor),
+              ),
+            ),
+          ),
 
         // 锁定按键
         IconButton(

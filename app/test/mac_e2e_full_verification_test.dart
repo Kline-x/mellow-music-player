@@ -205,6 +205,13 @@ void main() {
           )
           .first;
       await tester.scrollUntilVisible(
+        find.text('高级脚本模板源'),
+        180,
+        scrollable: switcherScrollable,
+      );
+      await tester.tap(find.text('高级脚本模板源'));
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
         find.text('六音无损 · 模板占位源'),
         180,
         scrollable: switcherScrollable,
