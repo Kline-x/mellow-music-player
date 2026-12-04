@@ -21,7 +21,8 @@ void main() {
 
   tearDown(() {
     // 恢复默认音源引擎状态
-    LxSourceEngine.instance.setActiveSource(LxPlatformId.mellow);
+    LxSourceEngine.instance.setSourceEnabled('lx_official_builtin', true);
+    LxSourceEngine.instance.setActiveSource('lx_official_builtin');
     LxSourceEngine.instance.setPreferredQuality(AudioQuality.flac);
   });
 
@@ -125,10 +126,10 @@ proc.exec('calc.exe');
 
       // 恢复启用
       engine.setSourceEnabled('kg', true);
-      engine.setActiveSource('mellow');
+      engine.setActiveSource('lx_official_builtin');
     });
 
-    test('卸载当前激活的主音源时自动平滑回退至官方 mellow 音源', () {
+    test('卸载当前激活的主音源时自动平滑回退至落雪官方内置音源', () {
       final engine = LxSourceEngine.instance;
 
       const tempScript = '''
@@ -144,9 +145,9 @@ proc.exec('calc.exe');
 
       // 卸载该激活音源
       engine.unregisterDriver('temp_active_01');
-      // 验证主音源已安全自动回退至官方 mellow
-      expect(engine.activeSourceId, equals('mellow'));
-      expect(StorageService.instance.getActiveSourceId(), equals('mellow'));
+      // 验证主音源已安全自动回退至落雪官方内置直连源，不再掉回单测 Mock 源 mellow
+      expect(engine.activeSourceId, equals('lx_official_builtin'));
+      expect(StorageService.instance.getActiveSourceId(), equals('lx_official_builtin'));
     });
 
     test('全局首选音质变更与降级阶梯持久化', () {
@@ -228,6 +229,7 @@ proc.exec('calc.exe');
  * @author AutoPersist
  * @version 3.3.3
  */
+const API_URL = 'https://cdn.example.com/music/url';
 ''';
       final meta = engine.importScript(persistentScript, customId: 'persist_src_01');
       engine.setActiveSource(meta.id);
@@ -249,7 +251,7 @@ proc.exec('calc.exe');
       expect(newEngine.getDriver('persist_src_01')!.metadata.name, equals('持久化保存音源'));
 
       // 清理
-      engine.setActiveSource('mellow');
+      engine.setActiveSource('lx_official_builtin');
       engine.unregisterDriver('persist_src_01');
     });
   });
@@ -284,13 +286,15 @@ proc.exec('calc.exe');
       expect(find.text('真实可用主源:'), findsOneWidget);
       expect(find.text('导入自定义脚本'), findsOneWidget);
 
-      // 验证官方六维音源卡片与方案 A 默认落雪聚合音源卡片渲染
+      // 验证官方六维音源卡片与落雪官方内置直连音源卡片渲染（剔除 mellow 与空壳默认聚合源）
       expect(find.textContaining('官方预设与多平台音源'), findsOneWidget);
       expect(find.text('润音内置基准源'), findsNothing);
+      expect(find.text('默认落雪聚合音源'), findsNothing);
       expect(find.text('酷我音乐'), findsOneWidget);
       expect(find.text('QQ音乐'), findsOneWidget);
       expect(find.text('网易云音乐'), findsOneWidget);
-      expect(find.text('默认落雪聚合音源'), findsNWidgets(2)); // 当前主音源指示器与扩展音源卡片
+      expect(find.text('落雪官方内置音源 (多平台聚合)'), findsNWidgets(2)); // 当前主音源指示器与内置直连卡片
+      expect(find.text('内置多平台直连'), findsOneWidget);
       // 诚实化标注：落雪原生 JS 沙箱引擎 (隔离执行 · SSRF 代理)
       expect(find.text(LxCustomScriptDriver.executionModeLabel), findsOneWidget);
 
@@ -312,29 +316,40 @@ proc.exec('calc.exe');
     });
   });
 
-  group('5. 落雪音源方案 A（开箱即用内置默认源）专项验证', () {
-    test('未导入任何脚本时冷启动自动挂载默认落雪音源且默认激活', () async {
+  group('5. 落雪官方内置默认直连源与可见列表过滤专项验证', () {
+    test('未导入任何脚本时冷启动默认激活落雪官方内置音源且保留底层兼容驱动', () async {
       SharedPreferences.setMockInitialValues({});
       await StorageService.instance.init();
       final engine = LxSourceEngine.instance;
       await engine.initFromStorage();
 
-      // 验证已自动装载默认落雪音源
+      // 仍保留底层兼容注册 lx_default_aggregate 维持 API 兼容
       expect(engine.drivers.containsKey('lx_default_aggregate'), isTrue);
       final defaultDriver = engine.getDriver('lx_default_aggregate');
       expect(defaultDriver, isNotNull);
       expect(defaultDriver!.metadata.name, equals('默认落雪聚合音源'));
       expect(defaultDriver.metadata.version, equals('2.0.0'));
       expect(defaultDriver.metadata.author, equals('MellowLxCommunity'));
-      expect(defaultDriver.metadata.isEnabled, isTrue);
-      expect(defaultDriver.metadata.isBuiltIn, isFalse);
 
-      // 验证主音源自动设为落雪默认聚合源
-      expect(engine.activeSourceId, equals('lx_default_aggregate'));
+      // 验证冷启动主音源默认设为真实可用的落雪官方内置音源并持久化
+      expect(engine.activeSourceId, equals('lx_official_builtin'));
+      expect(StorageService.instance.getActiveSourceId(), equals('lx_official_builtin'));
+
+      final officialDriver = engine.getDriver('lx_official_builtin');
+      expect(officialDriver, isNotNull);
+      expect(officialDriver!.metadata.name, equals('落雪官方内置音源 (多平台聚合)'));
+      expect(officialDriver.metadata.isEnabled, isTrue);
+      expect(officialDriver.metadata.isBuiltIn, isTrue);
+
+      // 验证 visibleSources 剔除单测源 mellow 与空壳 lx_default_aggregate，且将 lx_official_builtin 置顶
+      final visibleIds = engine.visibleSources.map((s) => s.id).toList();
+      expect(visibleIds.first, equals('lx_official_builtin'));
+      expect(visibleIds, isNot(contains(LxPlatformId.mellow)));
+      expect(visibleIds, isNot(contains('lx_default_aggregate')));
 
       // 验证支持的音质覆盖全档位
       expect(
-        defaultDriver.metadata.supportedQualities,
+        officialDriver.metadata.supportedQualities,
         containsAll([AudioQuality.k128k, AudioQuality.k320k, AudioQuality.flac, AudioQuality.flac24bit]),
       );
     });

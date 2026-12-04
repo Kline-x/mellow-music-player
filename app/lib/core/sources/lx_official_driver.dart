@@ -21,26 +21,36 @@ class LxOfficialSourceDriver implements LxSourceDriver {
   final http.Client _client;
   final NeteaseMusicService _neteaseService;
 
-  LxOfficialSourceDriver({http.Client? client})
-      : _client = client ?? http.Client(),
+  LxOfficialSourceDriver({
+    http.Client? client,
+    LxSourceMetadata? customMetadata,
+  })  : _client = client ?? http.Client(),
         _neteaseService = NeteaseMusicService(client: client),
-        metadata = const LxSourceMetadata(
-          id: 'lx_official_builtin',
-          name: '落雪官方内置音源 (多平台聚合)',
-          description: '开箱即用 · 内置落雪标准多平台真实直连引擎 (网易云/酷我)，支持音质动态阶梯降级',
-          version: '2.5.0',
-          author: 'LX Music & Mellow Community',
-          homepage: 'https://github.com/lyswhut/lx-music-desktop',
-          isBuiltIn: true,
-          isEnabled: true,
-          supportedQualities: [
-            AudioQuality.k128k,
-            AudioQuality.k320k,
-            AudioQuality.flac,
-            AudioQuality.flac24bit,
-          ],
-          supportedActions: ['search', 'musicUrl', 'lyric', 'pic', 'leaderboard', 'playlist'],
-        );
+        metadata = customMetadata ??
+            const LxSourceMetadata(
+              id: 'lx_official_builtin',
+              name: '落雪官方内置音源 (多平台聚合)',
+              description: '开箱即用 · 内置落雪标准多平台真实直连引擎 (网易云/酷我)，支持音质动态阶梯降级',
+              version: '2.5.0',
+              author: 'LX Music & Mellow Community',
+              homepage: 'https://github.com/lyswhut/lx-music-desktop',
+              isBuiltIn: true,
+              isEnabled: true,
+              supportedQualities: [
+                AudioQuality.k128k,
+                AudioQuality.k320k,
+                AudioQuality.flac,
+                AudioQuality.flac24bit,
+              ],
+              supportedActions: ['search', 'musicUrl', 'lyric', 'pic', 'leaderboard', 'playlist'],
+            );
+
+  /// 复制并更新元数据（保留内部 HTTP 客户端以支持音源管理面板启停持久化）
+  LxOfficialSourceDriver copyWithMetadata(LxSourceMetadata updatedMeta) =>
+      LxOfficialSourceDriver(
+        client: _client,
+        customMetadata: updatedMeta,
+      );
 
   @override
   Future<bool> initialize() async => true;
