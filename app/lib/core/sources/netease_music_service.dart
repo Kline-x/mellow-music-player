@@ -79,24 +79,36 @@ class NeteaseStreamResult {
   /// 不可播放时的可读原因
   final String? reason;
 
+  /// 是否为 VIP/付费歌曲返回的免费试听流 (`freeTrialInfo != null`)
+  final bool isTrial;
+
+  /// 试听片段时长（当 [isTrial] 为 true 时有效）
+  final Duration? trialDuration;
+
   const NeteaseStreamResult._({
     this.url,
     this.bitrate = 0,
     this.quality,
     this.audioType,
     this.reason,
+    this.isTrial = false,
+    this.trialDuration,
   });
 
   factory NeteaseStreamResult.playable({
     required String url,
     required int bitrate,
     String? audioType,
+    bool isTrial = false,
+    Duration? trialDuration,
   }) {
     return NeteaseStreamResult._(
       url: url,
       bitrate: bitrate,
       quality: NeteaseQuality.fromBitrate(bitrate),
       audioType: audioType,
+      isTrial: isTrial,
+      trialDuration: trialDuration,
     );
   }
 
@@ -109,7 +121,7 @@ class NeteaseStreamResult {
 
   @override
   String toString() => isPlayable
-      ? 'NeteaseStreamResult(url: $url, bitrate: $bitrate, quality: ${quality?.label})'
+      ? 'NeteaseStreamResult(url: $url, bitrate: $bitrate, quality: ${quality?.label}, isTrial: $isTrial)'
       : 'NeteaseStreamResult(failed: $reason)';
 }
 
@@ -217,6 +229,16 @@ class NeteaseMusicService {
       final trackTitle = raw['name']?.toString() ?? '未知曲目';
       final initialPic = album is Map ? (album['picUrl']?.toString() ?? '') : '';
       final initialCover = initialPic.isNotEmpty ? initialPic : fallbackCoverFor(trackTitle, artists);
+      final fee = (raw['fee'] as num?)?.toInt();
+      final status = (raw['status'] as num?)?.toInt();
+      final privilege = raw['privilege'];
+      final privPl = privilege is Map ? (privilege['pl'] as num?)?.toInt() : null;
+      final privSt = privilege is Map ? (privilege['st'] as num?)?.toInt() : null;
+      final isUnlicensed = (privSt != null && privSt < 0) ||
+          (privPl != null && privPl <= 0) ||
+          (status != null && status < 0) ||
+          fee == 1 ||
+          fee == 4;
 
       tracks.add(Track(
         id: 'netease_$id',
@@ -225,7 +247,7 @@ class NeteaseMusicService {
         album: album is Map ? (album['name']?.toString() ?? '') : '',
         coverUrl: initialCover,
         duration: Duration(milliseconds: (raw['duration'] as num?)?.toInt() ?? 0),
-        source: 'netease-online',
+        source: isUnlicensed ? 'netease-unlicensed' : 'netease-online',
         // 真实直链在播放时通过 resolveStreamUrl 惰性获取，不在此预置假地址。
         audioUrl: null,
         lyrics: const [],
@@ -493,6 +515,7 @@ class NeteaseMusicService {
 
     final chain = <NeteaseQuality>[quality, ...quality.fallbackChain];
     String? lastReason;
+    NeteaseStreamResult? trialCandidate;
 
     for (final target in chain) {
       final uri = Uri.parse(
@@ -532,14 +555,55 @@ class NeteaseMusicService {
       final url = first['url']?.toString();
       if (url != null && url.isNotEmpty) {
         final actualBr = (first['br'] as num?)?.toInt() ?? 0;
-        return NeteaseStreamResult.playable(
+        final rawTrialInfo = first['freeTrialInfo'];
+        final isTrial = rawTrialInfo != null;
+        Duration? trialDuration;
+        if (rawTrialInfo is Map) {
+          final startVal = (rawTrialInfo['start'] as num?)?.toInt() ?? 0;
+          final endVal = (rawTrialInfo['end'] as num?)?.toInt() ?? 0;
+          if (endVal > startVal) {
+            final span = endVal - startVal;
+            trialDuration = span > 1000
+                ? Duration(milliseconds: span)
+                : Duration(seconds: span);
+          } else {
+            trialDuration = const Duration(seconds: 30);
+          }
+        } else if (isTrial) {
+          trialDuration = const Duration(seconds: 30);
+        }
+
+        final candidate = NeteaseStreamResult.playable(
           url: url,
           bitrate: actualBr > 0 ? actualBr : target.bitrate,
           audioType: first['type']?.toString(),
+          isTrial: isTrial,
+          trialDuration: trialDuration,
         );
+        if (!isTrial) {
+          return candidate;
+        }
+        // 试听流暂存并继续降级尝试（避免把试听片段与完整流混淆）
+        trialCandidate ??= candidate;
+        continue;
       }
 
       lastReason = _reasonForUnavailable(first);
+      final code = (first['code'] as num?)?.toInt();
+      final fee = (first['fee'] as num?)?.toInt();
+      final payed = (first['payed'] as num?)?.toInt() ?? 0;
+      final isNoRights = code == -110 ||
+          code == 404 ||
+          code == -105 ||
+          (fee != null && fee > 0 && payed <= 0);
+      if (isNoRights) {
+        // 确认无版权/下架/无权且无 URL 时立即短路，避免无意义串行重试低码率
+        break;
+      }
+    }
+
+    if (trialCandidate != null) {
+      return trialCandidate;
     }
 
     return NeteaseStreamResult.failed(lastReason ?? '该曲目当前无版权/不可播放');

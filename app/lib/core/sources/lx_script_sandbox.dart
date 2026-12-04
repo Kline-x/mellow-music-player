@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../storage/storage_service.dart';
+import 'lx_js_bridge.dart';
 import 'lx_source_model.dart';
 import 'lx_script_runner.dart';
 import 'lx_official_driver.dart';
@@ -570,54 +571,77 @@ class PlatformPresetSourceDriver implements LxSourceDriver {
   }
 }
 
-/// 第三方自定义脚本驱动器 (Custom Script Driver with Sandbox Polyfill)
-/// 遵循 SPEC.md 5.1 & 5.2 规范
-/// 自定义 LX 脚本驱动 —— **仅登记元数据，不执行脚本**。
+/// 第三方自定义脚本驱动器 (Custom Script Driver with Real Isolated JS Sandbox & Endpoint Fallback)
 ///
-/// 诚实化声明（2026-09-24）：本仓库未集成 QuickJS / flutter_js 等 JS 运行时，
-/// 因此导入的 LX-Music 脚本代码**不会被加载或执行**。本驱动只做：
-///   1. 对脚本文本做危险模式正则扫描（`eval` / `new Function` / `child_process` /
-///      `process.exit` / `require('fs')`）；
-///   2. 解析 `/*! @name @version @id ... */` 注释头，得到音源名称与版本等元数据；
-///   3. 以占位数据把该音源登记进 `LxSourceEngine`，供 UI 展示与启用/停用管理。
-///
-/// 第三方自定义脚本驱动器 (Custom Script Driver with LX Protocol & AlgerMusic Engine)
-/// 遵循落雪音乐 (LX-Music) 自定义音源规范与 AlgerMusicPlayer 自定义 API 规范
-/// 注：不集成 JS VM，仅对提取出的远程 API 端点与声明式 JSON 配置做受控 HTTP 请求，并执行严格的 SSRF 内网防护。
+/// 遵循落雪音乐 (LX-Music) 自定义音源规范与 AlgerMusicPlayer 自定义 API 规范：
+/// 1. 优先通过跨端隔离 JS 沙箱（Android WebView / Apple JSC / Windows Chakra / Web Worker）
+///    加载并执行导入脚本文本，捕获 `EVENT_NAMES.inited` 声明的真实音源与音质能力；
+/// 2. 所有脚本内部 `lx.request` 网络请求均通过 Dart SSRF 防火墙代理；
+/// 3. 若宿主机无 JS 沙箱环境（如无 `chakra.dll` / Linux），自动无缝回退已有正则端点提取器；
+/// 4. 对内置空壳示例脚本模板（无真实端点且无有效 JS `inited` 能力）显式标记 `isTemplatePlaceholder = true`，
+///    绝不伪装成已就绪高音质可用源。
 class LxCustomScriptDriver implements LxSourceDriver {
-  static const bool executesJavaScript = false;
+  static const bool executesJavaScript = true;
 
   /// 供 UI 展示的执行模式标签
-  static const String executionModeLabel = '落雪音源协议解析引擎 (受控 HTTP 端点驱动)';
+  static const String executionModeLabel = '落雪原生 JS 沙箱引擎 (隔离执行 · SSRF 代理)';
+
+  LxSourceMetadata _effectiveMetadata;
 
   @override
-  final LxSourceMetadata metadata;
+  LxSourceMetadata get metadata => _effectiveMetadata;
+
   final Map<String, dynamic>? config;
   final LxScriptEndpoint? endpoint;
   final LxScriptRunner _runner;
   bool _isInited = false;
+  bool _sandboxInited = false;
+  Map<String, LxSandboxSourceDeclaration> _sandboxSources = const {};
 
   LxCustomScriptDriver({
-    required this.metadata,
+    required LxSourceMetadata metadata,
     this.config,
     this.endpoint,
     LxScriptRunner? runner,
-  }) : _runner = runner ?? LxScriptRunner();
+  })  : _effectiveMetadata = metadata,
+        _runner = runner ?? LxScriptRunner();
 
   LxScriptRunner get runner => _runner;
 
+  /// 当前驱动是否为空壳占位模板（无端点、无配置、无真实 JS 沙箱能力）
+  bool get isTemplatePlaceholder =>
+      _effectiveMetadata.isTemplatePlaceholder &&
+      !_sandboxInited &&
+      endpoint == null &&
+      config == null;
+
+  /// 是否已在真实 JS 沙箱中完成 `inited` 激活
+  bool get isSandboxInited => _sandboxInited;
+
+  /// JS 沙箱通过 `inited` 声明的各平台真实音源能力映射
+  Map<String, LxSandboxSourceDeclaration> get sandboxSources =>
+      Map.unmodifiable(_sandboxSources);
+
   /// 保留原有 endpoint/config/runner 实例克隆启用状态变更后的驱动
   LxCustomScriptDriver copyWithMetadata(LxSourceMetadata updatedMetadata) {
-    return LxCustomScriptDriver(
+    final cloned = LxCustomScriptDriver(
       metadata: updatedMetadata,
       config: config,
       endpoint: endpoint,
       runner: _runner,
     );
+    cloned._isInited = _isInited;
+    cloned._sandboxInited = _sandboxInited;
+    cloned._sandboxSources = _sandboxSources;
+    return cloned;
   }
 
-  /// 释放底层网络客户端资源
+  /// 释放底层网络客户端与隔离沙箱资源
   void dispose() {
+    if (_sandboxInited) {
+      unawaited(LxJsBridge.instance.disposeScript(_effectiveMetadata.id));
+      _sandboxInited = false;
+    }
     _runner.dispose();
   }
 
@@ -687,6 +711,7 @@ class LxCustomScriptDriver implements LxSourceDriver {
         author: jsonMap['author']?.toString() ?? 'Custom API User',
         isBuiltIn: false,
         isEnabled: true,
+        isTemplatePlaceholder: false,
         scriptContent: scriptContent,
         supportedQualities: AudioQuality.values,
         supportedActions: const ['musicUrl'],
@@ -704,15 +729,36 @@ class LxCustomScriptDriver implements LxSourceDriver {
     if (customId != null && !scriptContent.contains('@id')) {
       actualScript = '/*! @id $customId */\n$scriptContent';
     }
-    final meta = LxSourceMetadata.fromScriptHeader(actualScript, defaultId: customId);
+    final header = LxScriptRunner.parseScriptHeader(actualScript);
+    final resolvedId = customId ??
+        header.id ??
+        'custom_${header.name.hashCode.abs().toRadixString(16)}';
     final endpoint = LxScriptRunner.extractScriptEndpoint(actualScript);
+    final hasEventHandlers = LxScriptRunner.hasSandboxEventHandlers(actualScript);
+    final isPlaceholder = endpoint == null && !hasEventHandlers;
+
+    final meta = LxSourceMetadata(
+      id: resolvedId,
+      name: header.name,
+      description: header.description,
+      version: header.version,
+      author: header.author,
+      homepage: header.homepage,
+      isBuiltIn: false,
+      isEnabled: true,
+      isTemplatePlaceholder: isPlaceholder,
+      scriptContent: actualScript,
+      supportedQualities: endpoint?.supportedQualities ??
+          const [
+            AudioQuality.k128k,
+            AudioQuality.k320k,
+            AudioQuality.flac,
+            AudioQuality.flac24bit,
+          ],
+    );
 
     return LxCustomScriptDriver(
-      metadata: meta.copyWith(
-        id: customId ?? meta.id,
-        scriptContent: actualScript,
-        supportedQualities: endpoint?.supportedQualities ?? meta.supportedQualities,
-      ),
+      metadata: meta,
       endpoint: endpoint,
       runner: runner,
     );
@@ -721,15 +767,56 @@ class LxCustomScriptDriver implements LxSourceDriver {
   @override
   Future<bool> initialize() async {
     try {
-      // 验证脚本基本合法性
-      if (metadata.scriptContent != null && metadata.scriptContent!.isNotEmpty) {
-        // 检查是否包含危险代码或恶意注入
-        if (metadata.scriptContent!.contains('eval(') &&
-            metadata.scriptContent!.contains('process.exit')) {
+      final rawScript = _effectiveMetadata.scriptContent;
+      if (rawScript != null && rawScript.isNotEmpty) {
+        if (rawScript.contains('eval(') && rawScript.contains('process.exit')) {
           throw const LxSourceException(
             '脚本存在不安全的操作标识',
             type: LxSourceErrorType.scriptError,
           );
+        }
+
+        // 优先走真实隔离 JS 沙箱加载脚本并捕获 inited 声明的真实音源列表
+        if (config == null &&
+            (!_effectiveMetadata.isTemplatePlaceholder ||
+                LxScriptRunner.hasSandboxEventHandlers(rawScript))) {
+          final loadRes = await _runner.loadScriptInSandbox(
+            sourceId: _effectiveMetadata.id,
+            scriptContent: rawScript,
+            metadata: _effectiveMetadata,
+          );
+          if (loadRes.ok && loadRes.sources.isNotEmpty) {
+            _sandboxInited = true;
+            _sandboxSources = loadRes.sources;
+
+            final qualities = <AudioQuality>[];
+            final actions = <String>{'search'};
+            for (final decl in loadRes.sources.values) {
+              for (final q in decl.qualities) {
+                if (!qualities.contains(q)) qualities.add(q);
+              }
+              actions.addAll(decl.actions);
+            }
+            if (qualities.isNotEmpty) {
+              qualities.sort((a, b) => a.bitrate.compareTo(b.bitrate));
+            }
+            _effectiveMetadata = _effectiveMetadata.copyWith(
+              isTemplatePlaceholder: false,
+              supportedQualities:
+                  qualities.isNotEmpty ? qualities : _effectiveMetadata.supportedQualities,
+              supportedActions: actions.toList(),
+            );
+            _isInited = true;
+            return true;
+          }
+          // 沙箱不可用或未捕获有效 inited 时自动回退：若无静态 endpoint 则标记占位模板
+          _sandboxInited = false;
+          _sandboxSources = const {};
+          if (endpoint == null) {
+            _effectiveMetadata = _effectiveMetadata.copyWith(
+              isTemplatePlaceholder: true,
+            );
+          }
         }
       }
       _isInited = true;
@@ -739,7 +826,7 @@ class LxCustomScriptDriver implements LxSourceDriver {
       throw LxSourceException(
         '沙箱初始化脚本失败: $e',
         type: LxSourceErrorType.scriptError,
-        sourceId: metadata.id,
+        sourceId: _effectiveMetadata.id,
         originalException: e,
       );
     }
@@ -759,8 +846,8 @@ class LxCustomScriptDriver implements LxSourceDriver {
   }) async {
     if (!_isInited) await initialize();
 
-    // 仅当配置了远程网络端点或 Alger JSON 时才发起真实外部曲库网络请求
-    if (endpoint != null || config != null) {
+    // 仅当具备真实沙箱能力、远程网络端点或 Alger JSON 时才发起真实外部曲库网络请求
+    if (_sandboxInited || endpoint != null || config != null) {
       try {
         final realTracks = await OnlineMusicService.searchOnlineTracks(query, page: page, limit: limit);
         if (realTracks.isNotEmpty) {
@@ -827,15 +914,21 @@ class LxCustomScriptDriver implements LxSourceDriver {
     );
   }
 
-  @override
-  Future<String?> getMusicUrl(LxSongInfo song, AudioQuality quality) async {
+  /// 执行取流并返回完整结果（包含动态签名直链、实际音质与透传请求头）
+  Future<LxUrlResolveResult?> resolveMusicUrlDetail(
+    LxSongInfo song,
+    AudioQuality quality,
+  ) async {
     if (!_isInited) await initialize();
-    if (!metadata.supportedQualities.contains(quality)) {
-      return null; // 降级触发点
+    if (isTemplatePlaceholder) {
+      return null;
     }
 
     // 1. AlgerMusicPlayer 风格声明式 API 解析执行
     if (config != null) {
+      if (!metadata.supportedQualities.contains(quality)) {
+        return null;
+      }
       final url = await _runner.resolveAlgerJsonUrl(
         config: config!,
         songId: song.id,
@@ -843,11 +936,43 @@ class LxCustomScriptDriver implements LxSourceDriver {
         quality: quality,
         source: song.source,
       );
-      if (url != null && url.isNotEmpty) return url;
+      if (url != null && url.isNotEmpty) {
+        return LxUrlResolveResult(
+          url: url,
+          quality: quality,
+          requestedQuality: quality,
+          source: metadata.id,
+          requestedSource: song.source,
+          bitrate: quality.bitrate,
+          headers: metadata.headers,
+        );
+      }
     }
 
-    // 2. 落雪音乐脚本端点解析执行
-    if (endpoint != null) {
+    // 2. 真实隔离 JS 沙箱优先执行动态加密签名脚本
+    if (_sandboxInited && _sandboxSources.isNotEmpty) {
+      final sandboxRes = await _runner.resolveSandboxMusicUrl(
+        sourceId: metadata.id,
+        song: song,
+        quality: quality,
+        declaredSources: _sandboxSources,
+      );
+      if (sandboxRes != null && sandboxRes.url.isNotEmpty) {
+        return LxUrlResolveResult(
+          url: sandboxRes.url,
+          quality: sandboxRes.quality,
+          requestedQuality: quality,
+          source: metadata.id,
+          requestedSource: song.source,
+          bitrate: sandboxRes.quality.bitrate,
+          isQualityFallback: sandboxRes.quality != quality,
+          headers: sandboxRes.headers ?? metadata.headers,
+        );
+      }
+    }
+
+    // 3. 宿主机无 JS 沙箱或沙箱未覆盖时，回退至正则提取静态端点执行
+    if (endpoint != null && metadata.supportedQualities.contains(quality)) {
       final url = await _runner.resolveLxScriptUrl(
         endpoint: endpoint!,
         source: song.source.isNotEmpty ? song.source : 'kw',
@@ -857,21 +982,69 @@ class LxCustomScriptDriver implements LxSourceDriver {
         title: song.title,
         artist: song.artist,
       );
-      if (url != null && url.isNotEmpty) return url;
+      if (url != null && url.isNotEmpty) {
+        return LxUrlResolveResult(
+          url: url,
+          quality: quality,
+          requestedQuality: quality,
+          source: metadata.id,
+          requestedSource: song.source,
+          bitrate: quality.bitrate,
+          headers: {
+            ...?metadata.headers,
+            ...endpoint!.customHeaders,
+          }.isEmpty
+              ? null
+              : {
+                  ...?metadata.headers,
+                  ...endpoint!.customHeaders,
+                },
+        );
+      }
     }
 
-    // 3. 若未配置外部端点或脚本未解析出直链，坚决不编造假直链，返回 null 触发平滑降级
+    // 4. 空壳模板或无结果均诚实返回 null 触发平滑降级，绝不编造假直链
     return null;
   }
 
   @override
+  Future<String?> getMusicUrl(LxSongInfo song, AudioQuality quality) async {
+    final detail = await resolveMusicUrlDetail(song, quality);
+    return detail?.url;
+  }
+
+  @override
   Future<LxLyricResult?> getLyric(LxSongInfo song) async {
+    if (!_isInited) await initialize();
+    if (_sandboxInited && _sandboxSources.isNotEmpty) {
+      try {
+        final res = await _runner.resolveSandboxLyric(
+          sourceId: metadata.id,
+          song: song,
+          declaredSources: _sandboxSources,
+        );
+        if (res != null && res.lyric.isNotEmpty) {
+          return res;
+        }
+      } catch (_) {}
+    }
     // 严禁编造任何虚假文案或伪歌词，未解析到时诚实返回 null 触发多源降级
     return null;
   }
 
   @override
   Future<String?> getPic(LxSongInfo song) async {
+    if (!_isInited) await initialize();
+    if (_sandboxInited && _sandboxSources.isNotEmpty) {
+      try {
+        final pic = await _runner.resolveSandboxPic(
+          sourceId: metadata.id,
+          song: song,
+          declaredSources: _sandboxSources,
+        );
+        if (pic != null && pic.isNotEmpty) return pic;
+      } catch (_) {}
+    }
     return 'https://p2.music.126.net/416G4gJ_x_eYpA4x7Y2Huw==/109951163456789123.jpg';
   }
 
@@ -1010,6 +1183,13 @@ class LxSourceEngine extends ChangeNotifier {
 
   final StreamController<String> _eventController = StreamController<String>.broadcast();
   final bool enableTestingUrls;
+  bool _disposed = false;
+
+  @override
+  void notifyListeners() {
+    if (_disposed) return;
+    super.notifyListeners();
+  }
 
   LxSourceEngine({this.enableTestingUrls = false}) {
     _initializeDefaultDrivers();
@@ -1032,6 +1212,10 @@ class LxSourceEngine extends ChangeNotifier {
         try {
           final customDriver = LxCustomScriptDriver.fromScript(script);
           _drivers[customDriver.metadata.id] = customDriver;
+          if (!customDriver.isTemplatePlaceholder &&
+              LxScriptRunner.hasSandboxEventHandlers(script)) {
+            unawaited(customDriver.initialize().then((_) => notifyListeners()).catchError((_) {}));
+          }
         } catch (_) {}
       }
     }
@@ -1135,14 +1319,17 @@ class LxSourceEngine extends ChangeNotifier {
   /// 是否有任何已启用的音源驱动
   bool get isAnySourceLoaded => _drivers.values.any((d) => d.metadata.isEnabled);
 
-  /// 是否有用户自定义或第三方的真实外部脚本音源（排除内置空壳占位脚本，避免冷启动白跑超时请求）
+  /// 是否有用户自定义或第三方的真实外部脚本音源（严格排除内置空壳占位脚本）
   bool get hasExternalCustomSource => _drivers.values.any((d) {
         if (!d.metadata.isEnabled || d.metadata.isBuiltIn) return false;
-        if (_builtinPlaceholderIds.contains(d.metadata.id)) {
-          // 仅当用户显式用带有效 endpoint/config 的真实脚本覆盖了占位 ID 时才视为有效外部源
-          return d is LxCustomScriptDriver && (d.endpoint != null || d.config != null);
+        if (d is LxCustomScriptDriver) {
+          if (d.isTemplatePlaceholder) return false;
+          if (_builtinPlaceholderIds.contains(d.metadata.id)) {
+            return d.isSandboxInited || d.endpoint != null || d.config != null;
+          }
+          return true;
         }
-        return true;
+        return !_builtinPlaceholderIds.contains(d.metadata.id);
       });
 
   /// 获取指定音源驱动
@@ -1227,6 +1414,9 @@ class LxSourceEngine extends ChangeNotifier {
         allowTestingUrls: driver.allowTestingUrls,
       );
     } else if (driver is LxCustomScriptDriver) {
+      if (!isEnabled && driver.isSandboxInited) {
+        unawaited(LxJsBridge.instance.disposeScript(sourceId));
+      }
       _drivers[sourceId] = driver.copyWithMetadata(updatedMeta);
     }
 
@@ -1240,7 +1430,7 @@ class LxSourceEngine extends ChangeNotifier {
     notifyListeners();
   }
 
-  /// 导入第三方 JS 脚本
+  /// 导入第三方 JS 脚本（同步返回头部解析元数据，若包含沙箱事件则后台自动初始化沙箱）
   LxSourceMetadata importScript(String scriptContent, {String? customId}) {
     if (scriptContent.trim().isEmpty) {
       throw const LxSourceException('脚本内容不可为空', type: LxSourceErrorType.scriptError);
@@ -1249,6 +1439,38 @@ class LxSourceEngine extends ChangeNotifier {
     try {
       final customDriver = LxCustomScriptDriver.fromScript(scriptContent, customId: customId);
       registerDriver(customDriver);
+      _persistCustomScripts();
+      if (!customDriver.isTemplatePlaceholder &&
+          LxScriptRunner.hasSandboxEventHandlers(scriptContent)) {
+        unawaited(customDriver.initialize().then((_) => notifyListeners()).catchError((_) {}));
+      }
+      notifyListeners();
+      return customDriver.metadata;
+    } catch (e) {
+      if (e is LxSourceException) rethrow;
+      throw LxSourceException(
+        '导入脚本解析失败: $e',
+        type: LxSourceErrorType.scriptError,
+        originalException: e,
+      );
+    }
+  }
+
+  /// 异步导入第三方 JS 脚本并等待隔离 JS 沙箱完成 `inited` 能力捕获
+  Future<LxSourceMetadata> importScriptAsync(
+    String scriptContent, {
+    String? customId,
+  }) async {
+    if (scriptContent.trim().isEmpty) {
+      throw const LxSourceException('脚本内容不可为空', type: LxSourceErrorType.scriptError);
+    }
+    try {
+      final customDriver = LxCustomScriptDriver.fromScript(
+        scriptContent,
+        customId: customId,
+      );
+      registerDriver(customDriver);
+      await customDriver.initialize();
       _persistCustomScripts();
       notifyListeners();
       return customDriver.metadata;
@@ -1576,25 +1798,45 @@ class LxSourceEngine extends ChangeNotifier {
         fallbackChain.add(stepDesc);
 
         try {
-          // 在当前源尝试获取曲目
-          final url = await driver
-              .getMusicUrl(song, targetQuality)
-              .timeout(timeoutDuration, onTimeout: () => null);
+          if (driver is LxCustomScriptDriver) {
+            final detail = await driver
+                .resolveMusicUrlDetail(song, targetQuality)
+                .timeout(timeoutDuration, onTimeout: () => null);
+            if (detail != null && detail.url.isNotEmpty) {
+              return LxUrlResolveResult(
+                url: detail.url,
+                quality: detail.quality,
+                requestedQuality: reqQuality,
+                source: currentSourceId,
+                requestedSource: primarySourceId,
+                bitrate: detail.quality.bitrate,
+                isQualityFallback: hasQualityFallback || detail.quality != targetQuality,
+                isSourceFallback: hasSourceFallback,
+                fallbackChain: fallbackChain,
+                headers: detail.headers ?? driver.metadata.headers,
+              );
+            }
+          } else {
+            // 在当前源尝试获取曲目
+            final url = await driver
+                .getMusicUrl(song, targetQuality)
+                .timeout(timeoutDuration, onTimeout: () => null);
 
-          if (url != null && url.isNotEmpty) {
-            // 解析成功！
-            return LxUrlResolveResult(
-              url: url,
-              quality: targetQuality,
-              requestedQuality: reqQuality,
-              source: currentSourceId,
-              requestedSource: primarySourceId,
-              bitrate: targetQuality.bitrate,
-              isQualityFallback: hasQualityFallback,
-              isSourceFallback: hasSourceFallback,
-              fallbackChain: fallbackChain,
-              headers: driver.metadata.headers,
-            );
+            if (url != null && url.isNotEmpty) {
+              // 解析成功！
+              return LxUrlResolveResult(
+                url: url,
+                quality: targetQuality,
+                requestedQuality: reqQuality,
+                source: currentSourceId,
+                requestedSource: primarySourceId,
+                bitrate: targetQuality.bitrate,
+                isQualityFallback: hasQualityFallback,
+                isSourceFallback: hasSourceFallback,
+                fallbackChain: fallbackChain,
+                headers: driver.metadata.headers,
+              );
+            }
           }
         } catch (e) {
           // 该源该音质报错，继续降级
@@ -1716,6 +1958,8 @@ class LxSourceEngine extends ChangeNotifier {
   /// 释放资源
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
     for (final driver in _drivers.values) {
       if (driver is LxCustomScriptDriver) {
         driver.dispose();

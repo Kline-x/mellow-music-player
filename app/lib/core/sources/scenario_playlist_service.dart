@@ -36,8 +36,98 @@ class ScenarioPlaylistService extends ChangeNotifier {
   static final ScenarioPlaylistService instance = ScenarioPlaylistService._internal();
   ScenarioPlaylistService._internal();
 
-  /// 预置高频生活与节日场景库
+  /// 预置高频生活与日常精选场景库（置前高频听歌心境，低频节日移至后部）
   static const List<ScenarioItem> presetScenarios = [
+    ScenarioItem(
+      id: 'study',
+      title: '深度专注',
+      keywords: ['深度专注', '学习', '工作', '纯音乐', '自习', 'Lo-Fi'],
+      icon: Icons.menu_book_rounded,
+      gradient: [Color(0xFF0F766E), Color(0xFF14B8A6)],
+      description: '沉浸心流 · 灵感涌现，深度工作与自习的学习伴侣',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/8d/1a/7b/8d1a7b44-316f-7c7f-4380-935673fb697a/5056167175650.jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'late_night',
+      title: '深夜疗愈',
+      keywords: ['深夜', '疗愈', '治愈', '静谧', '情感', '轻音乐'],
+      icon: Icons.nights_stay_rounded,
+      gradient: [Color(0xFF312E81), Color(0xFF6366F1)],
+      description: '夜深灯暖 · 温柔治愈，给疲惫心灵片刻的静谧安慰',
+      defaultCoverUrl: 'https://p3.music.126.net/BUGjlj2O8qY0mmHmVuer6Q==/109951168892676402.jpg?param=300y300',
+    ),
+    ScenarioItem(
+      id: 'coffee',
+      title: '咖啡馆慢时光',
+      keywords: ['咖啡', '下午茶', '爵士', 'Bossa Nova', '慢调'],
+      icon: Icons.local_cafe_rounded,
+      gradient: [Color(0xFFB45309), Color(0xFFD97706)],
+      description: '浓醇余韵 · 慢调时光，享受惬意舒适的悠闲茶歇',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/69/49/61/694961f3-1414-355e-66e4-9649ba13ec55/23UM1IM57770.rgb.jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'drive',
+      title: '城市通勤',
+      keywords: ['通勤', '自驾', '车载', '兜风', '华语流行', 'City Pop'],
+      icon: Icons.directions_car_rounded,
+      gradient: [Color(0xFF0284C7), Color(0xFF38BDF8)],
+      description: '车窗微风 · 沿途风景，点亮早晚通勤与兜风的好心情',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/10/ba/77/10ba77f4-47ae-8cb6-2913-cf49b78452b5/1..jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'sleep',
+      title: '助眠轻音',
+      keywords: ['助眠', '白噪音', '雨声', '睡眠', '冥想', '纯音乐'],
+      icon: Icons.bedtime_rounded,
+      gradient: [Color(0xFF4338CA), Color(0xFF6366F1)],
+      description: '星河清梦 · 舒缓解压，抚平喧嚣的一枕安眠之音',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/df/5a/0a/df5a0aca-4dbe-ecb4-dec2-eafce5588e15/4711502630195.jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'rain',
+      title: '雨天慢调',
+      keywords: ['雨天', '听雨', '落雨', '感性', '独处'],
+      icon: Icons.water_drop_rounded,
+      gradient: [Color(0xFF475569), Color(0xFF94A3B8)],
+      description: '窗外雨落 · 檐下听声，静谧阴雨天的感性思绪',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/df/5a/0a/df5a0aca-4dbe-ecb4-dec2-eafce5588e15/4711502630195.jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'camping',
+      title: '露营野餐',
+      keywords: ['露营', '野餐', '民谣', '木吉他', '自然'],
+      icon: Icons.forest_rounded,
+      gradient: [Color(0xFF15803D), Color(0xFF4ADE80)],
+      description: '营火夜话 · 伴风而眠，重归山野自然的清凉晚风',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/58/8d/6d/588d6d61-fbac-148a-86bd-0030ce076ac1/23UM1IM57281.rgb.jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'fitness',
+      title: '运动燃脂',
+      keywords: ['运动', '健身', '跑步', '战歌', '电音'],
+      icon: Icons.fitness_center_rounded,
+      gradient: [Color(0xFFEA580C), Color(0xFFFACC15)],
+      description: '节奏爆发 · 荷尔蒙释放，激发潜能的高燃节拍',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/cb/7b/a9/cb7ba903-b5f1-cc21-90db-7a81b7aa0997/724596951057.jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'party',
+      title: '派对聚会',
+      keywords: ['聚会', '派对', '生日', '欢聚', '开趴'],
+      icon: Icons.cake_rounded,
+      gradient: [Color(0xFF9333EA), Color(0xFFC084FC)],
+      description: '热烈狂欢 · 气氛高涨，好友欢聚嗨唱的不眠之夜',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Video126/v4/01/f8/46/01f846cb-cac8-c363-a8c2-30f212204357/23UM1IM68172.crop.jpg/600x600bb.jpg',
+    ),
+    ScenarioItem(
+      id: 'gaming',
+      title: '电竞游戏',
+      keywords: ['游戏', '电竞', '史诗', '燃向', '网吧'],
+      icon: Icons.sports_esports_rounded,
+      gradient: [Color(0xFF7C3AED), Color(0xFFF43F5E)],
+      description: '高能反杀 · 战役巅峰，激发胜负欲的热血交响曲',
+      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/cb/7b/a9/cb7ba903-b5f1-cc21-90db-7a81b7aa0997/724596951057.jpg/600x600bb.jpg',
+    ),
     ScenarioItem(
       id: 'wedding',
       title: '婚礼庆典',
@@ -65,88 +155,49 @@ class ScenarioPlaylistService extends ChangeNotifier {
       description: '金玉满堂 · 辞旧迎新，洋溢万家灯火的年味喜气',
       defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/58/8d/6d/588d6d61-fbac-148a-86bd-0030ce076ac1/23UM1IM57281.rgb.jpg/600x600bb.jpg',
     ),
-    ScenarioItem(
-      id: 'coffee',
-      title: '午后咖啡',
-      keywords: ['咖啡', '下午茶', '小资', '漫步', '慢调'],
-      icon: Icons.local_cafe_rounded,
-      gradient: [Color(0xFFB45309), Color(0xFFD97706)],
-      description: '浓醇余韵 · 慢调时光，享受惬意舒适的悠闲茶歇',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/69/49/61/694961f3-1414-355e-66e4-9649ba13ec55/23UM1IM57770.rgb.jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'sleep',
-      title: '晚安助眠',
-      keywords: ['助眠', '睡眠', '白噪音', '冥想', '治愈'],
-      icon: Icons.bedtime_rounded,
-      gradient: [Color(0xFF4338CA), Color(0xFF6366F1)],
-      description: '星河清梦 · 舒缓解压，抚平喧嚣的一枕安眠之音',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/df/5a/0a/df5a0aca-4dbe-ecb4-dec2-eafce5588e15/4711502630195.jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'fitness',
-      title: '运动燃脂',
-      keywords: ['运动', '健身', '跑步', '战歌', '电音'],
-      icon: Icons.fitness_center_rounded,
-      gradient: [Color(0xFFEA580C), Color(0xFFFACC15)],
-      description: '节奏爆发 · 荷尔蒙释放，激发潜能的高燃节拍',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/cb/7b/a9/cb7ba903-b5f1-cc21-90db-7a81b7aa0997/724596951057.jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'study',
-      title: '工作专注',
-      keywords: ['专注', '学习', '写代码', 'Lo-Fi', '纯音', '自习'],
-      icon: Icons.menu_book_rounded,
-      gradient: [Color(0xFF0F766E), Color(0xFF14B8A6)],
-      description: '沉浸心流 · 灵感涌现，深度工作与自习的学习伴侣',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/8d/1a/7b/8d1a7b44-316f-7c7f-4380-935673fb697a/5056167175650.jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'drive',
-      title: '公路自驾',
-      keywords: ['自驾', '车载', '公路', '旅行', '兜风'],
-      icon: Icons.directions_car_rounded,
-      gradient: [Color(0xFF0284C7), Color(0xFF38BDF8)],
-      description: '车窗微风 · 沿途风景，奔向自由与远方的公路狂想',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music125/v4/10/ba/77/10ba77f4-47ae-8cb6-2913-cf49b78452b5/1..jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'camping',
-      title: '露营野餐',
-      keywords: ['露营', '野餐', '民谣', '木吉他', '自然'],
-      icon: Icons.forest_rounded,
-      gradient: [Color(0xFF15803D), Color(0xFF4ADE80)],
-      description: '营火夜话 · 伴风而眠，重归山野自然的清凉晚风',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music126/v4/58/8d/6d/588d6d61-fbac-148a-86bd-0030ce076ac1/23UM1IM57281.rgb.jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'party',
-      title: '派对聚会',
-      keywords: ['聚会', '派对', '生日', '欢聚', '开趴'],
-      icon: Icons.cake_rounded,
-      gradient: [Color(0xFF9333EA), Color(0xFFC084FC)],
-      description: '热烈狂欢 · 气氛高涨，好友欢聚嗨唱的不眠之夜',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Video126/v4/01/f8/46/01f846cb-cac8-c363-a8c2-30f212204357/23UM1IM68172.crop.jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'gaming',
-      title: '电竞游戏',
-      keywords: ['游戏', '电竞', '史诗', '燃向', '网吧'],
-      icon: Icons.sports_esports_rounded,
-      gradient: [Color(0xFF7C3AED), Color(0xFFF43F5E)],
-      description: '高能反杀 · 战役巅峰，激发胜负欲的热血交响曲',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/cb/7b/a9/cb7ba903-b5f1-cc21-90db-7a81b7aa0997/724596951057.jpg/600x600bb.jpg',
-    ),
-    ScenarioItem(
-      id: 'rain',
-      title: '雨天慢调',
-      keywords: ['雨天', '听雨', '落雨', '感性', '独处'],
-      icon: Icons.water_drop_rounded,
-      gradient: [Color(0xFF475569), Color(0xFF94A3B8)],
-      description: '窗外雨落 · 檐下听声，静谧阴雨天的感性思绪',
-      defaultCoverUrl: 'https://is1-ssl.mzstatic.com/image/thumb/Music211/v4/df/5a/0a/df5a0aca-4dbe-ecb4-dec2-eafce5588e15/4711502630195.jpg/600x600bb.jpg',
-    ),
   ];
+
+  static const List<String> _cannedNoiseTokens = [
+    '商用配乐',
+    '免费商用',
+    '无版权配乐',
+    '短视频配乐',
+    '广告配乐',
+    '店铺背景',
+    '超市音乐',
+    '促销',
+    '淘宝',
+    '来电铃声',
+    '手机铃声',
+    '车载重低音',
+    '土嗨',
+    '喊麦',
+    'dj串烧',
+    '抖音神曲',
+    '快手神曲',
+    'ai翻唱',
+    '纯伴奏消音',
+    '微商',
+    '营销',
+  ];
+
+  static List<ImportedPlaylist> _filterHighQualityPlaylists(
+    List<ImportedPlaylist> playlists,
+    String query,
+  ) {
+    final lowerQuery = query.toLowerCase();
+    final filtered = playlists.where((pl) {
+      if (pl.trackCount <= 0 && pl.tracks.isEmpty) return false;
+      final combined = '${pl.title} ${pl.description}'.toLowerCase();
+      for (final noise in _cannedNoiseTokens) {
+        if (!lowerQuery.contains(noise) && combined.contains(noise)) {
+          return false;
+        }
+      }
+      return true;
+    }).toList();
+    return filtered.isNotEmpty ? filtered : playlists;
+  }
 
   /// 内存缓存（避免反复切换标签时重复发起相同网络请求）
   final Map<String, List<ImportedPlaylist>> _cache = {};
@@ -188,11 +239,12 @@ class ScenarioPlaylistService extends ChangeNotifier {
     }
 
     try {
-      final playlists = await OnlineMusicService.searchOnlinePlaylists(
+      final rawPlaylists = await OnlineMusicService.searchOnlinePlaylists(
         clean,
         limit: limit,
         page: page,
       );
+      final playlists = _filterHighQualityPlaylists(rawPlaylists, clean);
 
       if (playlists.isNotEmpty) {
         _cache[cacheKey] = playlists;

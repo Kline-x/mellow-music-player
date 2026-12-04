@@ -509,7 +509,7 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
   }
 
   @override
-  Future<void> play(String uri) async {
+  Future<void> play(String uri, {Map<String, String>? headers}) async {
     if (_isDisposed) return;
     _ensureAudioPipelineInitialized();
 

@@ -3,7 +3,48 @@ import 'dart:convert';
 import 'dart:io' show InternetAddress, InternetAddressType;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'lx_js_bridge.dart';
 import 'lx_source_model.dart';
+
+/// 脚本头部注释解析结果 (`@name` / `@description` / `@version` / `@author` / `@homepage`)
+class LxScriptHeaderMeta {
+  final String? id;
+  final String name;
+  final String description;
+  final String version;
+  final String author;
+  final String? homepage;
+
+  const LxScriptHeaderMeta({
+    this.id,
+    required this.name,
+    required this.description,
+    required this.version,
+    required this.author,
+    this.homepage,
+  });
+
+  Map<String, dynamic> toScriptInfoMap() => {
+        'name': name,
+        'description': description,
+        'version': version,
+        'author': author,
+        'homepage': homepage ?? '',
+      };
+}
+
+/// 落雪沙箱或自定义脚本解析出的完整音频结果（附带防盗链请求头与实际音质）
+class LxResolvedScriptAudio {
+  final String url;
+  final AudioQuality quality;
+  final Map<String, String>? headers;
+
+  const LxResolvedScriptAudio({
+    required this.url,
+    required this.quality,
+    this.headers,
+  });
+}
 
 /// 落雪脚本请求上下文参数
 class LxRequestContext {
@@ -26,12 +67,310 @@ class LxRequestContext {
 /// AlgerMusicPlayer 风格的声明式 JSON API 配置规范。
 class LxScriptRunner {
   final http.Client _client;
+  final LxJsBridge? _bridge;
 
-  LxScriptRunner({http.Client? client}) : _client = client ?? http.Client();
+  LxScriptRunner({http.Client? client, LxJsBridge? bridge})
+      : _client = client ?? http.Client(),
+        _bridge = bridge;
+
+  LxJsBridge get _effectiveBridge => _bridge ?? LxJsBridge.instance;
 
   /// 释放网络资源
   void dispose() {
     _client.close();
+  }
+
+  // ===========================================================================
+  // 0.1 落雪自定义脚本注释头解析与真实 JS 沙箱执行
+  // ===========================================================================
+
+  /// 解析导入脚本头部注释 `@name` / `@description` / `@version` / `@author` / `@homepage`
+  static LxScriptHeaderMeta parseScriptHeader(String script) {
+    String extract(String tag, String fallback) {
+      final reg = RegExp(
+        r'@' + tag + r'(?:\s*[:：]?\s+)([^\r\n]+)',
+        caseSensitive: false,
+      );
+      final m = reg.firstMatch(script);
+      if (m == null) return fallback;
+      var val = m.group(1)!.trim();
+      val = val.replaceFirst(RegExp(r'\s*\*/\s*$'), '').trim();
+      return val.isNotEmpty ? val : fallback;
+    }
+
+    final name = extract('name', '自定义第三方音源');
+    final description = extract('description', '第三方导入的音乐解析脚本');
+    final version = extract('version', '1.0.0');
+    final author = extract('author', 'Community');
+    final homepage = extract('homepage', '');
+    final id = extract('id', '');
+
+    return LxScriptHeaderMeta(
+      id: id.isNotEmpty ? id : null,
+      name: name,
+      description: description,
+      version: version,
+      author: author,
+      homepage: homepage.isNotEmpty ? homepage : null,
+    );
+  }
+
+  /// 判定脚本文本是否实质性注册了落雪 `inited` / `request` 事件（区别于空壳占位模板）
+  static bool hasSandboxEventHandlers(String scriptContent) {
+    final hasOnRequest = RegExp(
+      r'''(?:\blx\s*\.\s*on|\bon)\s*\(\s*(?:EVENT_NAMES\.request|['"]request['"])''',
+    ).hasMatch(scriptContent);
+    final hasSendInited = RegExp(
+      r'''(?:\blx\s*\.\s*send|\bsend)\s*\(\s*(?:EVENT_NAMES\.inited|['"]inited['"])''',
+    ).hasMatch(scriptContent);
+    return hasOnRequest || hasSendInited;
+  }
+
+  /// 优先尝试在跨端隔离 JS 沙箱中加载自定义脚本并捕获 `inited` 声明的真实音源列表
+  Future<LxSandboxLoadResult> loadScriptInSandbox({
+    required String sourceId,
+    required String scriptContent,
+    LxSourceMetadata? metadata,
+  }) async {
+    final bridge = _effectiveBridge;
+    if (!await bridge.isAvailable()) {
+      return const LxSandboxLoadResult(ok: false, error: '当前宿主平台无可用原生 JS 沙箱');
+    }
+
+    final header = parseScriptHeader(scriptContent);
+    final scriptInfo = <String, dynamic>{
+      'name': metadata?.name ?? header.name,
+      'description': metadata?.description ?? header.description,
+      'version': metadata?.version ?? header.version,
+      'author': metadata?.author ?? header.author,
+      'homepage': metadata?.homepage ?? header.homepage ?? '',
+      'rawScript': scriptContent,
+    };
+
+    return await bridge.loadScript(
+      sourceId: sourceId,
+      scriptJs: scriptContent,
+      scriptInfo: scriptInfo,
+    );
+  }
+
+  static String _normalizePlatformId(String rawSource, String rawTrackId) {
+    final s = rawSource.trim().toLowerCase();
+    final id = rawTrackId.trim().toLowerCase();
+    if (s == 'wy' || s.contains('netease') || id.startsWith('netease_') || id.startsWith('wy_')) {
+      return 'wy';
+    }
+    if (s == 'kw' || s.contains('kuwo') || id.startsWith('kw_')) {
+      return 'kw';
+    }
+    if (s == 'tx' || s.contains('qq') || s.contains('tencent') || id.startsWith('tx_')) {
+      return 'tx';
+    }
+    if (s == 'kg' || s.contains('kugou') || id.startsWith('kg_')) {
+      return 'kg';
+    }
+    if (s == 'mg' || s.contains('migu') || id.startsWith('mg_')) {
+      return 'mg';
+    }
+    if (const {'kw', 'kg', 'tx', 'wy', 'mg'}.contains(s)) {
+      return s;
+    }
+    return 'wy';
+  }
+
+  static String _extractPureMid(LxSongInfo song) {
+    final raw = song.songMid.isNotEmpty ? song.songMid : song.id;
+    return raw.replaceFirst(RegExp(r'^(netease_|wy_|kw_|tx_|kg_|mg_)'), '');
+  }
+
+  /// 在真实 JS 沙箱中执行落雪脚本 `musicUrl` 动作获取音频直链及请求头
+  Future<LxResolvedScriptAudio?> resolveSandboxMusicUrl({
+    required String sourceId,
+    required LxSongInfo song,
+    required AudioQuality quality,
+    Map<String, LxSandboxSourceDeclaration>? declaredSources,
+  }) async {
+    final bridge = _effectiveBridge;
+    if (!await bridge.isAvailable()) return null;
+
+    final platform = _normalizePlatformId(song.source, song.id);
+    final decl = declaredSources?[platform];
+    if (declaredSources != null && declaredSources.isNotEmpty && decl == null) {
+      return null;
+    }
+    if (decl != null && !decl.actions.contains('musicUrl')) {
+      return null;
+    }
+
+    final cleanMid = _extractPureMid(song);
+    final candidateQualities = <AudioQuality>[quality, ...quality.fallbackChain];
+    final allowedQualities = decl?.qualities;
+
+    for (final q in candidateQualities) {
+      if (allowedQualities != null &&
+          allowedQualities.isNotEmpty &&
+          !allowedQualities.contains(q)) {
+        continue;
+      }
+
+      final info = <String, dynamic>{
+        'type': q.value,
+        'musicInfo': <String, dynamic>{
+          'id': song.id,
+          'songmid': cleanMid,
+          'name': song.title,
+          'singer': song.artist,
+          'albumName': song.album,
+          'interval': song.duration.inSeconds,
+          'source': platform,
+          'hash': song.extra?['hash'] ?? cleanMid,
+          'copyrightId': song.extra?['copyrightId'] ?? cleanMid,
+          if (song.extra != null) ...song.extra!,
+        },
+      };
+
+      final actionRes = await bridge.invokeAction(
+        sourceId: sourceId,
+        source: platform,
+        action: 'musicUrl',
+        info: info,
+      );
+      if (!actionRes.ok || actionRes.data == null) continue;
+
+      String? resolvedUrl;
+      Map<String, String>? resolvedHeaders;
+      if (actionRes.data is String) {
+        resolvedUrl = (actionRes.data as String).trim();
+      } else if (actionRes.data is Map) {
+        final dataMap = actionRes.data as Map;
+        resolvedUrl = (dataMap['url'] ?? dataMap['playUrl'])?.toString().trim();
+        final rawHeaders = dataMap['headers'];
+        if (rawHeaders is Map) {
+          resolvedHeaders = rawHeaders.map(
+            (k, v) => MapEntry(k.toString(), v.toString()),
+          );
+        }
+      }
+
+      if (resolvedUrl == null || resolvedUrl.isEmpty) continue;
+
+      // SSRF 防火墙与污染黑名单校验
+      try {
+        validateExternalUrl(resolvedUrl);
+      } catch (_) {
+        continue;
+      }
+      final lower = resolvedUrl.toLowerCase();
+      if (lower.contains('nxinxz.com') ||
+          lower.contains('soundhelix.com') ||
+          lower.contains('stream.internal.testing') ||
+          lower.contains('stream.mellowmusic.io') ||
+          lower.contains('custom-cdn')) {
+        continue;
+      }
+
+      return LxResolvedScriptAudio(
+        url: resolvedUrl,
+        quality: q,
+        headers: resolvedHeaders,
+      );
+    }
+    return null;
+  }
+
+  /// 在真实 JS 沙箱中执行 `lyric` 动作
+  Future<LxLyricResult?> resolveSandboxLyric({
+    required String sourceId,
+    required LxSongInfo song,
+    Map<String, LxSandboxSourceDeclaration>? declaredSources,
+  }) async {
+    final bridge = _effectiveBridge;
+    if (!await bridge.isAvailable()) return null;
+
+    final platform = _normalizePlatformId(song.source, song.id);
+    final decl = declaredSources?[platform];
+    if (decl == null || !decl.actions.contains('lyric')) {
+      return null;
+    }
+
+    final cleanMid = _extractPureMid(song);
+    final res = await bridge.invokeAction(
+      sourceId: sourceId,
+      source: platform,
+      action: 'lyric',
+      info: {
+        'musicInfo': {
+          'id': song.id,
+          'songmid': cleanMid,
+          'name': song.title,
+          'singer': song.artist,
+          'albumName': song.album,
+          'source': platform,
+        },
+      },
+    );
+    if (!res.ok || res.data == null) return null;
+
+    if (res.data is String) {
+      final raw = (res.data as String).trim();
+      if (raw.isEmpty) return null;
+      return LxLyricResult(songId: song.id, lyric: raw);
+    }
+    if (res.data is Map) {
+      final m = res.data as Map;
+      final lyric = m['lyric']?.toString() ?? '';
+      if (lyric.trim().isEmpty) return null;
+      return LxLyricResult(
+        songId: song.id,
+        lyric: lyric,
+        tlyric: m['tlyric']?.toString(),
+        rlyric: m['rlyric']?.toString(),
+        lxlyric: m['lxlyric']?.toString(),
+      );
+    }
+    return null;
+  }
+
+  /// 在真实 JS 沙箱中执行 `pic` 动作
+  Future<String?> resolveSandboxPic({
+    required String sourceId,
+    required LxSongInfo song,
+    Map<String, LxSandboxSourceDeclaration>? declaredSources,
+  }) async {
+    final bridge = _effectiveBridge;
+    if (!await bridge.isAvailable()) return null;
+
+    final platform = _normalizePlatformId(song.source, song.id);
+    final decl = declaredSources?[platform];
+    if (decl == null || !decl.actions.contains('pic')) {
+      return null;
+    }
+
+    final cleanMid = _extractPureMid(song);
+    final res = await bridge.invokeAction(
+      sourceId: sourceId,
+      source: platform,
+      action: 'pic',
+      info: {
+        'musicInfo': {
+          'id': song.id,
+          'songmid': cleanMid,
+          'name': song.title,
+          'singer': song.artist,
+          'albumName': song.album,
+          'source': platform,
+        },
+      },
+    );
+    if (!res.ok || res.data == null) return null;
+    final rawUrl = res.data.toString().trim();
+    if (rawUrl.isEmpty) return null;
+    try {
+      validateExternalUrl(rawUrl);
+      return rawUrl;
+    } catch (_) {
+      return null;
+    }
   }
 
   // ===========================================================================
