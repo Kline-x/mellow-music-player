@@ -32,6 +32,9 @@ class MellowMediaButtonReceiver : BroadcastReceiver() {
         val serviceIntent = Intent(context, MellowPlaybackService::class.java).apply {
             action = Intent.ACTION_MEDIA_BUTTON
             putExtra(Intent.EXTRA_KEY_EVENT, keyEvent)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                putExtra(MellowPlaybackService.EXTRA_STARTED_FOREGROUND, true)
+            }
         }
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

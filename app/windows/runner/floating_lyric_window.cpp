@@ -148,6 +148,14 @@ bool FloatingLyricWindow::EnsureWindowCreated() {
 void FloatingLyricWindow::UpdateWindowSizeAndClampPosition(bool apply_position) {
   if (!lyric_hwnd_ || !IsWindow(lyric_hwnd_)) return;
 
+  if (!apply_position) {
+    RECT cur_rc = {};
+    if (GetWindowRect(lyric_hwnd_, &cur_rc)) {
+      pos_x_ = cur_rc.left;
+      pos_y_ = cur_rc.top;
+    }
+  }
+
   const double scale = GetScaleFactor();
   const int base_w =
       font_level_ == "xlarge" ? 840 : (font_level_ == "large" ? 780 : 720);
@@ -175,13 +183,9 @@ void FloatingLyricWindow::UpdateWindowSizeAndClampPosition(bool apply_position) 
   pos_x_ = (std::max)(min_x, (std::min)(pos_x_, max_x));
   pos_y_ = (std::max)(min_y, (std::min)(pos_y_, max_y));
 
-  if (apply_position) {
-    SetWindowPos(lyric_hwnd_, HWND_TOPMOST, pos_x_, pos_y_, w, h,
-                 SWP_NOACTIVATE);
-  } else {
-    SetWindowPos(lyric_hwnd_, HWND_TOPMOST, 0, 0, w, h,
-                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-  }
+  // 同步更新窗口尺寸与屏幕安全边界夹取位置（严禁误传 SWP_NOSIZE / SWP_NOMOVE）
+  SetWindowPos(lyric_hwnd_, HWND_TOPMOST, pos_x_, pos_y_, w, h,
+               SWP_NOACTIVATE);
 }
 
 void FloatingLyricWindow::SetVisible(bool visible) {

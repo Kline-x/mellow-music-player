@@ -8,16 +8,19 @@
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <thread>
 #include <vector>
 
 // Windows 原生系统级音频解码与实时声学 DSP 引擎
-// 基于 Windows SDK 自带 Media Foundation (IMFSourceReader) + XAudio2：
-// - 支持本地音频及 HTTP/HTTPS 在线流媒体直接解码为 32-bit 浮点 PCM
-// - 实时处理 10 频段 RBJ Biquad 参量均衡 + 低音搁架 (BassBoost) + M/S 3D 环绕 + 软限幅
-// - 零第三方库依赖、零体积膨胀；通过 PostMessageW 投递事件回主线程 MethodChannel
+// 基于 Windows SDK 自带 Media Foundation (WinHTTP/SourceResolver + IMFSourceReader) + XAudio2：
+// - 支持本地音频及带自定义 HTTP 请求头的在线流媒体直接解码为 32-bit 浮点 PCM
+// - 自动适配单声道复制立体声及 5.1/7.1 多声道安全下混，彻底消除 MF_FORMAT_FAILED
+// - 实时处理 10 频段 Direct Form II Transposed RBJ Biquad 参量均衡 + 低音搁架 +
+//   M/S 等功率归一化 3D 环绕 + 0.88 线性阈值软限幅 + Denormal 防护（纯原子无锁参数读取）
+// - 全部线程生命周期与连接超时均后台异步管理，绝对不阻塞 UI 主线程
 class MellowWinAudioEngine {
  public:
   enum class EventType {
@@ -36,6 +39,46 @@ class MellowWinAudioEngine {
     std::string message;
   };
 
+  struct AtomicDspParams {
+    std::atomic<uint64_t> version{1};
+    std::atomic<bool> enabled{false};
+    std::array<std::atomic<double>, 10> gains_db{};
+    std::atomic<double> bass_boost{0.0};
+    std::atomic<double> spatializer{0.0};
+  };
+
+  struct XAudioRuntimeHolder {
+    HMODULE dll = nullptr;
+    bool mf_started = false;
+    ~XAudioRuntimeHolder();
+  };
+
+  struct SharedState {
+    HWND notify_hwnd = nullptr;
+    UINT notify_message = 0;
+
+    std::atomic<uint64_t> active_session_id{0};
+    std::atomic<bool> shutdown_requested{false};
+    std::atomic<bool> paused{false};
+    std::atomic<bool> seek_pending{false};
+    std::atomic<int64_t> seek_target_ms{0};
+    std::atomic<double> volume{0.85};
+
+    std::mutex worker_mutex;
+    std::condition_variable worker_cv;
+
+    std::mutex voice_mutex;
+    void* active_source_voice_raw = nullptr;
+    uint64_t active_voice_session_id = 0;
+
+    AtomicDspParams dsp_params;
+
+    std::mutex event_mutex;
+    std::deque<AudioEvent> event_queue;
+
+    void EnqueueEvent(AudioEvent event);
+  };
+
   explicit MellowWinAudioEngine(HWND notify_hwnd, UINT notify_message);
   ~MellowWinAudioEngine();
 
@@ -45,15 +88,16 @@ class MellowWinAudioEngine {
   // 查询是否成功初始化 Media Foundation 与 XAudio2
   bool IsAvailable();
 
-  // 播放控制
-  bool Play(const std::string& url);
+  // 播放控制（支持透传自定义防盗链 HTTP Headers，零 UI 线程阻塞）
+  bool Play(const std::string& url,
+            const std::map<std::string, std::string>& headers = {});
   void Pause();
   void Resume();
   void Stop();
   void Seek(int64_t position_ms);
   void SetVolume(double volume);
 
-  // 实时声学音效配置 (< 45ms 即时生效)
+  // 实时声学音效配置（原子无锁发布）
   void ApplyAudioEffects(bool enabled,
                          const std::vector<double>& band_gains_db,
                          double bass_boost,
@@ -62,82 +106,18 @@ class MellowWinAudioEngine {
   // 由主线程在收到 notify_message 时拉取并清空所有待派发事件
   std::vector<AudioEvent> DrainEvents();
 
-  // 彻底释放引擎与工作线程
+  // 异步通知后台工作线程退出并释放宿主句柄（禁止阻塞 UI 主线程）
   void Shutdown();
 
  private:
-  struct BiquadCoeffs {
-    double b0 = 1.0;
-    double b1 = 0.0;
-    double b2 = 0.0;
-    double a1 = 0.0;
-    double a2 = 0.0;
-    bool active = false;
-  };
-
-  struct BiquadChannelState {
-    double x1 = 0.0;
-    double x2 = 0.0;
-    double y1 = 0.0;
-    double y2 = 0.0;
-  };
-
-  struct DspSettings {
-    bool enabled = false;
-    std::array<double, 10> gains_db = {};
-    double bass_boost = 0.0;
-    double spatializer = 0.0;
-  };
-
   bool EnsureInitialized();
-  void StopWorkerThread();
-  void PlaybackWorker(std::string url, uint64_t session_id);
-  void EnqueueEvent(AudioEvent event);
-
-  void RebuildDspFilters(uint32_t sample_rate);
-  void ResetDspStates();
-  void ProcessPcmInPlace(float* interleaved_stereo,
-                         size_t frame_count,
-                         uint32_t sample_rate);
-
-  HWND notify_hwnd_ = nullptr;
-  UINT notify_message_ = 0;
+  void CancelActiveSessionAsync();
 
   std::mutex init_mutex_;
   bool init_attempted_ = false;
   bool available_ = false;
-  bool mf_started_ = false;
-  HMODULE xaudio_dll_ = nullptr;
-
-  // 工作线程与会话同步
-  std::thread worker_thread_;
-  std::mutex worker_mutex_;
-  std::condition_variable worker_cv_;
-  std::atomic<uint64_t> active_session_id_{0};
-  std::atomic<bool> stop_requested_{false};
-  std::atomic<bool> paused_{false};
-  std::atomic<bool> seek_pending_{false};
-  std::atomic<int64_t> seek_target_ms_{0};
-  std::atomic<double> volume_{0.85};
-
-  // 运行期当前声卡 Voice 音量（供主线程即时调节）
-  std::mutex voice_mutex_;
-  void* active_source_voice_raw_ = nullptr;
-
-  // 实时 DSP 参数与滤波器状态
-  std::mutex dsp_mutex_;
-  DspSettings dsp_settings_;
-  bool dsp_dirty_ = true;
-  uint32_t dsp_sample_rate_ = 0;
-  std::array<BiquadCoeffs, 10> eq_coeffs_;
-  BiquadCoeffs bass_coeffs_;
-  std::array<std::array<BiquadChannelState, 2>, 10> eq_states_;
-  std::array<BiquadChannelState, 2> bass_states_;
-  double preamp_gain_ = 1.0;
-
-  // 待上报至 UI 线程的事件队列
-  std::mutex event_mutex_;
-  std::deque<AudioEvent> event_queue_;
+  std::shared_ptr<XAudioRuntimeHolder> runtime_;
+  std::shared_ptr<SharedState> shared_;
 };
 
 #endif  // RUNNER_MELLOW_WIN_AUDIO_ENGINE_H_

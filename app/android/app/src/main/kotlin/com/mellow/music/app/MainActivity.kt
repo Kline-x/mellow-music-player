@@ -33,6 +33,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
     }
 
     private var androidAudioChannel: MethodChannel? = null
+    private var lxJsSandbox: MellowLxJsSandbox? = null
     private var playbackService: MellowPlaybackService? = null
     private var isServiceBound: Boolean = false
 
@@ -45,6 +46,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
             val localBinder = binder as? MellowPlaybackService.LocalBinder ?: return
             val service = localBinder.getService()
+            isServiceBound = true
             playbackService = service
             service.setCallback(this@MainActivity)
 
@@ -58,6 +60,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         override fun onServiceDisconnected(name: ComponentName?) {
             playbackService?.setCallback(null)
             playbackService = null
+            isServiceBound = false
         }
     }
 
@@ -75,6 +78,8 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         pendingAudioPermResult = null
         pendingNotificationPermResult = null
         pendingServiceActions.clear()
+        lxJsSandbox?.disposeAll()
+        lxJsSandbox = null
         playbackService?.setCallback(null)
         if (isServiceBound) {
             try {
@@ -92,6 +97,8 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         setupInstallerChannel(messenger)
         setupWindowChannel(messenger)
         setupAndroidAudioChannel(messenger)
+        lxJsSandbox?.disposeAll()
+        lxJsSandbox = MellowLxJsSandbox(applicationContext, messenger)
     }
 
     private fun setupInstallerChannel(messenger: io.flutter.plugin.common.BinaryMessenger) {
@@ -207,8 +214,14 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
                             result.error("INVALID_ARGS", "url cannot be empty", null)
                             return@setMethodCallHandler
                         }
+                        val rawHeaders = call.argument<Map<*, *>>("headers")
+                        val headers = rawHeaders?.entries?.mapNotNull { (k, v) ->
+                            val key = k?.toString()?.trim()
+                            val value = v?.toString()
+                            if (!key.isNullOrEmpty() && value != null) key to value else null
+                        }?.toMap()
                         ensureServiceStartedForPlayback()
-                        withPlaybackService { it.play(url) }
+                        withPlaybackService { it.play(url, headers) }
                         result.success(true)
                     }
                     "pause" -> {

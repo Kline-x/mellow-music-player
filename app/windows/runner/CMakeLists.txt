@@ -11,6 +11,7 @@ add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "main.cpp"
   "mellow_win_audio_engine.cpp"
+  "mellow_win_js_sandbox.cpp"
   "utils.cpp"
   "win32_window.cpp"
   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
@@ -47,6 +48,7 @@ target_link_libraries(${BINARY_NAME} PRIVATE
   "ole32.lib"
   "runtimeobject.lib"
   "shell32.lib"
+  "winhttp.lib"
 )
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 

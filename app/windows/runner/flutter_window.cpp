@@ -18,6 +18,7 @@
 #define WM_TRAY_ICON (WM_USER + 101)
 #define WM_MELLOW_AUDIO_EVENT (WM_APP + 201)
 #define WM_MELLOW_SMTC_EVENT (WM_APP + 202)
+#define WM_MELLOW_JS_SANDBOX_EVENT (WM_APP + 203)
 
 #define IDM_TRAY_SHOW 1001
 #define IDM_TRAY_PLAY_PAUSE 1002
@@ -156,6 +157,7 @@ bool FlutterWindow::OnCreate() {
   SetupTray();
   SetupFloatingLyricChannel();
   SetupWinAudioChannel();
+  SetupLxJsSandboxChannel();
   SetupWindowChannel();
   SetupAppInstallerChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
@@ -173,6 +175,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (win_js_sandbox_) {
+    win_js_sandbox_->Shutdown();
+    win_js_sandbox_ = nullptr;
+  }
   if (win_audio_engine_) {
     win_audio_engine_->Shutdown();
     win_audio_engine_ = nullptr;
@@ -186,6 +192,7 @@ void FlutterWindow::OnDestroy() {
 
   app_installer_channel_ = nullptr;
   window_channel_ = nullptr;
+  lx_js_sandbox_channel_ = nullptr;
   win_audio_channel_ = nullptr;
   floating_lyric_channel_ = nullptr;
   tray_channel_ = nullptr;
@@ -354,35 +361,40 @@ void FlutterWindow::UpdateWinRtSmtcMetadata(const std::string& title,
     music->put_AlbumTitle(h_album.Get());
   }
 
-  // 尝试为系统媒体卡片附加封面 URI 缩略图
-  if (cover_url.rfind("http://", 0) == 0 ||
-      cover_url.rfind("https://", 0) == 0) {
-    ScopedHString uri_class_id(RuntimeClass_Windows_Foundation_Uri);
-    Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IUriRuntimeClassFactory>
-        uri_factory;
-    if (SUCCEEDED(RoGetActivationFactory(uri_class_id.Get(),
-                                         IID_PPV_ARGS(&uri_factory))) &&
-        uri_factory) {
-      ScopedHString h_uri(Utf8ToWide(cover_url));
-      Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IUriRuntimeClass> uri;
-      if (SUCCEEDED(uri_factory->CreateUri(h_uri.Get(), &uri)) && uri) {
-        ScopedHString stream_ref_id(
-            RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference);
-        Microsoft::WRL::ComPtr<
-            ABI::Windows::Storage::Streams::IRandomAccessStreamReferenceStatics>
-            stream_statics;
-        if (SUCCEEDED(RoGetActivationFactory(
-                stream_ref_id.Get(), IID_PPV_ARGS(&stream_statics))) &&
-            stream_statics) {
+  // 按 cover_url 去重，避免同专辑/同曲目重复更新导致系统卡片封面反复下载闪烁
+  if (cover_url != last_smtc_cover_url_) {
+    last_smtc_cover_url_ = cover_url;
+    if (cover_url.rfind("http://", 0) == 0 ||
+        cover_url.rfind("https://", 0) == 0) {
+      ScopedHString uri_class_id(RuntimeClass_Windows_Foundation_Uri);
+      Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IUriRuntimeClassFactory>
+          uri_factory;
+      if (SUCCEEDED(RoGetActivationFactory(uri_class_id.Get(),
+                                           IID_PPV_ARGS(&uri_factory))) &&
+          uri_factory) {
+        ScopedHString h_uri(Utf8ToWide(cover_url));
+        Microsoft::WRL::ComPtr<ABI::Windows::Foundation::IUriRuntimeClass> uri;
+        if (SUCCEEDED(uri_factory->CreateUri(h_uri.Get(), &uri)) && uri) {
+          ScopedHString stream_ref_id(
+              RuntimeClass_Windows_Storage_Streams_RandomAccessStreamReference);
           Microsoft::WRL::ComPtr<
-              ABI::Windows::Storage::Streams::IRandomAccessStreamReference>
-              thumb;
-          if (SUCCEEDED(stream_statics->CreateFromUri(uri.Get(), &thumb)) &&
-              thumb) {
-            updater->put_Thumbnail(thumb.Get());
+              ABI::Windows::Storage::Streams::IRandomAccessStreamReferenceStatics>
+              stream_statics;
+          if (SUCCEEDED(RoGetActivationFactory(
+                  stream_ref_id.Get(), IID_PPV_ARGS(&stream_statics))) &&
+              stream_statics) {
+            Microsoft::WRL::ComPtr<
+                ABI::Windows::Storage::Streams::IRandomAccessStreamReference>
+                thumb;
+            if (SUCCEEDED(stream_statics->CreateFromUri(uri.Get(), &thumb)) &&
+                thumb) {
+              updater->put_Thumbnail(thumb.Get());
+            }
           }
         }
       }
+    } else {
+      updater->put_Thumbnail(nullptr);
     }
   }
 
@@ -403,6 +415,9 @@ void FlutterWindow::UpdateWinRtSmtcTimeline(int64_t position_ms,
   InitWinRtSmtc();
   if (!smtc2_) return;
 
+  last_smtc_position_ms_ = (std::max)(int64_t{0}, position_ms);
+  last_smtc_duration_ms_ = (std::max)(int64_t{0}, duration_ms);
+
   ScopedHString tl_class_id(
       RuntimeClass_Windows_Media_SystemMediaTransportControlsTimelineProperties);
   Microsoft::WRL::ComPtr<IInspectable> inspectable;
@@ -418,9 +433,10 @@ void FlutterWindow::UpdateWinRtSmtcTimeline(int64_t position_ms,
     return;
   }
 
-  const int64_t safe_dur = (std::max)(int64_t{0}, duration_ms);
+  const int64_t safe_dur = last_smtc_duration_ms_;
   const int64_t safe_pos =
-      (std::max)(int64_t{0}, (std::min)(position_ms, safe_dur > 0 ? safe_dur : position_ms));
+      (std::max)(int64_t{0}, (std::min)(last_smtc_position_ms_,
+                                        safe_dur > 0 ? safe_dur : last_smtc_position_ms_));
 
   timeline->put_StartTime({0});
   timeline->put_MinSeekTime({0});
@@ -432,6 +448,10 @@ void FlutterWindow::UpdateWinRtSmtcTimeline(int64_t position_ms,
 }
 
 void FlutterWindow::ClearWinRtSmtc() {
+  last_smtc_track_id_.clear();
+  last_smtc_cover_url_.clear();
+  last_smtc_position_ms_ = 0;
+  last_smtc_duration_ms_ = 0;
   if (!smtc_) return;
   Microsoft::WRL::ComPtr<
       ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater>
@@ -504,12 +524,32 @@ void FlutterWindow::SetupSmtcChannel() {
         } else if (call.method_name() == "updateMetadata") {
           const auto* args =
               std::get_if<flutter::EncodableMap>(call.arguments());
+          std::string track_id = FindStringArg(args, "id");
+          if (track_id.empty()) {
+            track_id = FindStringArg(args, "trackId");
+          }
+          const bool track_changed =
+              !track_id.empty() && track_id != last_smtc_track_id_;
+          if (track_changed) {
+            last_smtc_track_id_ = track_id;
+            last_smtc_position_ms_ = 0;
+          }
+
           this->UpdateWinRtSmtcMetadata(
               FindStringArg(args, "title"), FindStringArg(args, "artist"),
               FindStringArg(args, "album"), FindStringArg(args, "coverUrl"));
+
           const auto duration_ms = FindInt64Arg(args, "durationMs");
+          const auto position_ms = FindInt64Arg(args, "positionMs");
+          if (position_ms.has_value()) {
+            last_smtc_position_ms_ = (std::max)(int64_t{0}, *position_ms);
+          }
           if (duration_ms.has_value()) {
-            this->UpdateWinRtSmtcTimeline(0, *duration_ms);
+            last_smtc_duration_ms_ = (std::max)(int64_t{0}, *duration_ms);
+            if (position_ms.has_value() || track_changed) {
+              this->UpdateWinRtSmtcTimeline(last_smtc_position_ms_,
+                                            last_smtc_duration_ms_);
+            }
           }
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "updatePlaybackState") {
@@ -906,8 +946,24 @@ void FlutterWindow::SetupWinAudioChannel() {
           result->Success(flutter::EncodableValue(ok));
         } else if (call.method_name() == "play") {
           const std::string url = FindStringArg(args, "url");
+          std::map<std::string, std::string> headers;
+          if (args) {
+            auto h_it = args->find(flutter::EncodableValue("headers"));
+            if (h_it != args->end()) {
+              if (const auto* hmap =
+                      std::get_if<flutter::EncodableMap>(&h_it->second)) {
+                for (const auto& kv : *hmap) {
+                  const auto* k = std::get_if<std::string>(&kv.first);
+                  const auto* v = std::get_if<std::string>(&kv.second);
+                  if (k && !k->empty() && v) {
+                    headers[*k] = *v;
+                  }
+                }
+              }
+            }
+          }
           const bool ok =
-              win_audio_engine_ ? win_audio_engine_->Play(url) : false;
+              win_audio_engine_ ? win_audio_engine_->Play(url, headers) : false;
           if (!ok) {
             result->Error("WIN_AUDIO_PLAY_FAILED",
                           "Media Foundation / XAudio2 无法启动播放",
@@ -961,6 +1017,10 @@ void FlutterWindow::SetupWinAudioChannel() {
           }
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "updateNowPlaying") {
+          const std::string track_id = FindStringArg(args, "trackId");
+          if (!track_id.empty()) {
+            last_smtc_track_id_ = track_id;
+          }
           this->UpdateWinRtSmtcMetadata(
               FindStringArg(args, "title"), FindStringArg(args, "artist"),
               FindStringArg(args, "album"), FindStringArg(args, "coverUrl"));
@@ -1033,6 +1093,41 @@ void FlutterWindow::DispatchPendingWinAudioEvents() {
         break;
       }
     }
+  }
+}
+
+void FlutterWindow::SetupLxJsSandboxChannel() {
+  if (!flutter_controller_ || !flutter_controller_->engine()) return;
+
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+
+  win_js_sandbox_ =
+      std::make_unique<MellowWinJsSandbox>(hwnd, WM_MELLOW_JS_SANDBOX_EVENT);
+
+  lx_js_sandbox_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(),
+          "com.kline.mellow_music/lx_js_sandbox",
+          &flutter::StandardMethodCodec::GetInstance());
+
+  win_js_sandbox_->AttachChannel(lx_js_sandbox_channel_.get());
+
+  lx_js_sandbox_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        if (!win_js_sandbox_) {
+          result->Success(flutter::EncodableValue(false));
+          return;
+        }
+        win_js_sandbox_->HandleMethodCall(call, std::move(result));
+      });
+}
+
+void FlutterWindow::DispatchPendingJsSandboxEvents() {
+  if (win_js_sandbox_) {
+    win_js_sandbox_->DrainAndDispatchUiEvents();
   }
 }
 
@@ -1155,6 +1250,9 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       return 0;
     case WM_MELLOW_SMTC_EVENT:
       DispatchPendingSmtcEvents();
+      return 0;
+    case WM_MELLOW_JS_SANDBOX_EVENT:
+      DispatchPendingJsSandboxEvents();
       return 0;
     case WM_APPCOMMAND: {
       short cmd = GET_APPCOMMAND_LPARAM(lparam);

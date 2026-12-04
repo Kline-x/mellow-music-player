@@ -12,12 +12,14 @@
 
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
 
 #include "floating_lyric_window.h"
 #include "mellow_win_audio_engine.h"
+#include "mellow_win_js_sandbox.h"
 #include "win32_window.h"
 
 // A window that does nothing but host a Flutter view.
@@ -57,6 +59,10 @@ class FlutterWindow : public Win32Window {
   bool smtc_seek_subscribed_ = false;
   std::mutex smtc_event_mutex_;
   std::deque<SmtcUiEvent> smtc_event_queue_;
+  std::string last_smtc_track_id_;
+  std::string last_smtc_cover_url_;
+  int64_t last_smtc_position_ms_ = 0;
+  int64_t last_smtc_duration_ms_ = 0;
 
   void SetupSmtcChannel();
   void InitWinRtSmtc();
@@ -96,6 +102,13 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<MellowWinAudioEngine> win_audio_engine_;
   void SetupWinAudioChannel();
   void DispatchPendingWinAudioEvents();
+
+  // Windows Zero-Bloat LX Custom Source JS Sandbox (Dynamic chakra.dll JSRT)
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      lx_js_sandbox_channel_;
+  std::unique_ptr<MellowWinJsSandbox> win_js_sandbox_;
+  void SetupLxJsSandboxChannel();
+  void DispatchPendingJsSandboxEvents();
 
   // Windows Framing, Theme & App Installer Channels
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;

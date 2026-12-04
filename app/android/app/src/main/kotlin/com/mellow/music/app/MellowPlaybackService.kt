@@ -24,6 +24,7 @@ import android.media.MediaPlayer
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
 import android.os.Bundle
@@ -38,6 +39,7 @@ import androidx.core.app.ServiceCompat
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
@@ -83,6 +85,7 @@ class MellowPlaybackService : Service() {
         const val ACTION_PLAY_PAUSE = "com.mellow.music.app.action.PLAY_PAUSE"
         const val ACTION_NEXT = "com.mellow.music.app.action.NEXT"
         const val ACTION_STOP = "com.mellow.music.app.action.STOP"
+        const val EXTRA_STARTED_FOREGROUND = "com.mellow.music.app.extra.STARTED_FOREGROUND"
 
         // 国产系统状态栏歌词兼容标志
         private const val FLAG_ALWAYS_SHOW_TICKER = 0x01000000
@@ -91,7 +94,9 @@ class MellowPlaybackService : Service() {
         private const val PROGRESS_INTERVAL_MS = 200L
         private const val MEDIA_SESSION_SYNC_INTERVAL_MS = 1200L
         private const val COVER_SIZE_PX = 512
+        private const val COVER_CACHE_MAX_KB = 8 * 1024
         private const val WAKE_LOCK_TIMEOUT_MS = 30 * 60 * 1000L
+        private const val WAKE_LOCK_RENEW_INTERVAL_MS = 60 * 1000L
 
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
@@ -104,7 +109,11 @@ class MellowPlaybackService : Service() {
     private val binder = LocalBinder()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val coverExecutor: ExecutorService = Executors.newFixedThreadPool(2)
-    private val coverCache = object : LruCache<String, Bitmap>(20) {}
+    private val coverCache = object : LruCache<String, Bitmap>(COVER_CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int {
+            return max(1, value.allocationByteCount / 1024)
+        }
+    }
 
     private var callbackRef: WeakReference<ServiceCallback>? = null
 
@@ -112,14 +121,17 @@ class MellowPlaybackService : Service() {
     private lateinit var audioManager: AudioManager
     private lateinit var mediaSession: MediaSession
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private var lastWakeLockRenewElapsedMs: Long = 0L
     private var audioDeviceCallback: AudioDeviceCallback? = null
 
-    // 原生浮点 PCM 引擎与零 AudioEffect 回退 MediaPlayer
-    private val dsp = MellowBiquadDsp()
+    // 原生浮点 PCM 引擎（每实例隔离 DSP）与零 AudioEffect 回退 MediaPlayer
+    private var activeDsp: MellowBiquadDsp? = null
     private var pcmEngine: MellowAndroidPcmEngine? = null
     private var fallbackMediaPlayer: MediaPlayer? = null
     private var usingFallbackPlayer: Boolean = false
     private var currentPlayUrl: String = ""
+    private var currentPlayHeaders: Map<String, String>? = null
 
     private var isPrepared: Boolean = false
     private var isPreparing: Boolean = false
@@ -129,6 +141,7 @@ class MellowPlaybackService : Service() {
     private var pendingSeekMs: Long? = null
     private var hasSeekedInCurrentSession: Boolean = false
     private var currentVolume: Float = 0.85f
+    private var isAudioDucked: Boolean = false
 
     // 音频焦点状态
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -238,6 +251,7 @@ class MellowPlaybackService : Service() {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasAudioFocus = false
                 pausedByFocusLoss = false
+                isAudioDucked = false
                 if (isActuallyPlaying() || wantToPlay) {
                     pause()
                     notifyMediaButton("pause")
@@ -251,12 +265,13 @@ class MellowPlaybackService : Service() {
                 }
             }
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
-                val duckVol = (currentVolume * 0.25f).coerceIn(0.0f, 1.0f)
-                setActiveOutputVolume(duckVol)
+                isAudioDucked = true
+                setActiveOutputVolume(effectiveOutputVolume())
             }
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasAudioFocus = true
-                setActiveOutputVolume(currentVolume)
+                isAudioDucked = false
+                setActiveOutputVolume(effectiveOutputVolume())
                 if (pausedByFocusLoss) {
                     pausedByFocusLoss = false
                     resume()
@@ -271,6 +286,9 @@ class MellowPlaybackService : Service() {
             if (!isPrepared || !currentIsPlaying) return
 
             val now = SystemClock.elapsedRealtime()
+            if (now - lastWakeLockRenewElapsedMs >= WAKE_LOCK_RENEW_INTERVAL_MS) {
+                acquireWakeLock()
+            }
             var pos = 0L
             var dur = currentDurationMs
 
@@ -356,6 +374,16 @@ class MellowPlaybackService : Service() {
         wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "MellowMusic:PlaybackWakeLock")
             ?.apply { setReferenceCounted(false) }
 
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        val wifiMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+        } else {
+            @Suppress("DEPRECATION")
+            WifiManager.WIFI_MODE_FULL_HIGH_PERF
+        }
+        wifiLock = wm?.createWifiLock(wifiMode, "MellowMusic:PlaybackWifiLock")
+            ?.apply { setReferenceCounted(false) }
+
         ensureNotificationChannel()
         initMediaSession()
         registerBecomingNoisyReceiver()
@@ -366,16 +394,23 @@ class MellowPlaybackService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val startedForForeground = intent?.getBooleanExtra(EXTRA_STARTED_FOREGROUND, false) == true ||
+            intent?.action == Intent.ACTION_MEDIA_BUTTON
+        if (startedForForeground && !isForegroundActive) {
+            // 确保由 startForegroundService() 后台冷拉起时 5 秒内必定进入前台，防止 Crash
+            promoteToForeground(buildMediaNotification())
+        }
+
         when (intent?.action) {
-            ACTION_PREV -> notifyMediaButton("previous")
+            ACTION_PREV -> dispatchMediaAction("previous")
             ACTION_PLAY_PAUSE -> {
                 val action = if (isActuallyPlaying() || currentIsPlaying) "pause" else "play"
-                notifyMediaButton(action)
+                dispatchMediaAction(action)
             }
-            ACTION_NEXT -> notifyMediaButton("next")
+            ACTION_NEXT -> dispatchMediaAction("next")
             ACTION_STOP -> {
-                notifyMediaButton("stop")
-                clearNowPlaying()
+                stop()
+                notifyMediaButton("dismiss")
             }
             Intent.ACTION_MEDIA_BUTTON -> {
                 val keyEvent: KeyEvent? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -388,6 +423,19 @@ class MellowPlaybackService : Service() {
                     handleMediaKeyEvent(keyEvent)
                 }
             }
+        }
+
+        if (startedForForeground &&
+            isForegroundActive &&
+            !currentIsPlaying &&
+            !isPreparing &&
+            !wantToPlay &&
+            !hasActiveNowPlaying
+        ) {
+            try {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+            } catch (_: Throwable) {}
+            isForegroundActive = false
         }
         return START_NOT_STICKY
     }
@@ -425,35 +473,60 @@ class MellowPlaybackService : Service() {
         if (keyEvent.action != KeyEvent.ACTION_DOWN) return false
         return when (keyEvent.keyCode) {
             KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                notifyMediaButton("play")
+                dispatchMediaAction("play")
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                notifyMediaButton("pause")
+                dispatchMediaAction("pause")
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_HEADSETHOOK -> {
-                notifyMediaButton("togglePlay")
+                dispatchMediaAction("togglePlay")
                 true
             }
             KeyEvent.KEYCODE_MEDIA_NEXT -> {
-                notifyMediaButton("next")
+                dispatchMediaAction("next")
                 true
             }
             KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
-                notifyMediaButton("previous")
+                dispatchMediaAction("previous")
                 true
             }
             KeyEvent.KEYCODE_MEDIA_STOP -> {
-                notifyMediaButton("stop")
+                dispatchMediaAction("stop")
                 true
             }
             else -> false
         }
     }
 
-    fun play(url: String) {
+    private fun dispatchMediaAction(action: String) {
+        val cb = callbackRef?.get()
+        if (cb != null) {
+            if (action == "stop") {
+                stop()
+            }
+            notifyMediaButton(action)
+            return
+        }
+        // 当 Activity 已销毁或解绑时，后台服务独立响应媒体播停/停止控制
+        when (action) {
+            "play" -> resume()
+            "pause" -> pause()
+            "togglePlay" -> {
+                if (isActuallyPlaying() || currentIsPlaying) {
+                    pause()
+                } else {
+                    resume()
+                }
+            }
+            "stop" -> stop()
+            else -> notifyMediaButton(action)
+        }
+    }
+
+    fun play(url: String, headers: Map<String, String>? = null) {
         val trimmed = url.trim()
         if (trimmed.isEmpty()) {
             callbackRef?.get()?.onPlaybackError("EMPTY_URL", "音频播放地址为空")
@@ -462,6 +535,7 @@ class MellowPlaybackService : Service() {
 
         val token = ++playSessionToken
         currentPlayUrl = trimmed
+        currentPlayHeaders = headers?.takeIf { it.isNotEmpty() }?.let { LinkedHashMap(it) }
         usingFallbackPlayer = false
         isPrepared = false
         isPreparing = true
@@ -480,8 +554,14 @@ class MellowPlaybackService : Service() {
 
         stopProgressUpdates()
         releaseActivePlayers()
-        refreshOutputDeviceProfile()
-        dsp.updateEffects(fxEnabled, fxBandGainsDb, fxBassBoost, fxSpatializer)
+
+        // 起播连网前即提前申请 WakeLock 与 WifiLock，防熄屏首帧加载断流
+        acquireWakeLock()
+
+        // 为本次播放引擎创建独立隔离的 MellowBiquadDsp 实例，杜绝切歌跨采样率/状态竞态
+        val engineDsp = MellowBiquadDsp()
+        activeDsp = engineDsp
+        applyCurrentAudioEffects()
 
         if (hasActiveNowPlaying) {
             syncMediaSessionAndNotification()
@@ -491,10 +571,11 @@ class MellowPlaybackService : Service() {
             context = applicationContext,
             sessionToken = token,
             url = trimmed,
-            dsp = dsp,
+            customHeaders = currentPlayHeaders,
+            dsp = engineDsp,
             listener = pcmEngineListener,
             initialPaused = false,
-            initialVolume = currentVolume,
+            initialVolume = effectiveOutputVolume(),
             initialSeekMs = null
         )
         pcmEngine = engine
@@ -526,7 +607,7 @@ class MellowPlaybackService : Service() {
         if (wantToPlay) {
             requestAudioFocus()
             acquireWakeLock()
-            pcmEngine?.setVolume(currentVolume)
+            pcmEngine?.setVolume(effectiveOutputVolume())
             pcmEngine?.resume()
             currentIsPlaying = true
             hasActiveNowPlaying = true
@@ -558,8 +639,10 @@ class MellowPlaybackService : Service() {
         isPrepared = false
         isPreparing = true
         stopProgressUpdates()
+        acquireWakeLock()
 
         try {
+            val initVol = effectiveOutputVolume()
             val mp = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -568,7 +651,7 @@ class MellowPlaybackService : Service() {
                         .build()
                 )
                 setWakeMode(applicationContext, PowerManager.PARTIAL_WAKE_LOCK)
-                setVolume(currentVolume, currentVolume)
+                setVolume(initVol, initVol)
 
                 setOnPreparedListener { player ->
                     if (token != playSessionToken || !usingFallbackPlayer) {
@@ -608,11 +691,14 @@ class MellowPlaybackService : Service() {
 
                     if (wantToPlay) {
                         requestAudioFocus()
+                        acquireWakeLock()
                         try {
-                            player.setVolume(currentVolume, currentVolume)
+                            val activeVol = effectiveOutputVolume()
+                            player.setVolume(activeVol, activeVol)
                             player.start()
                         } catch (e: Throwable) {
                             isPrepared = false
+                            releaseWakeLock()
                             currentIsPlaying = false
                             callbackRef?.get()?.onPlayingChanged(false)
                             callbackRef?.get()?.onPlaybackError(
@@ -627,6 +713,7 @@ class MellowPlaybackService : Service() {
                         startProgressUpdates()
                         syncMediaSessionAndNotification()
                     } else {
+                        releaseWakeLock()
                         currentIsPlaying = false
                         callbackRef?.get()?.onPlayingChanged(false)
                         if (hasActiveNowPlaying) {
@@ -640,6 +727,7 @@ class MellowPlaybackService : Service() {
                         return@setOnCompletionListener
                     }
                     stopProgressUpdates()
+                    releaseWakeLock()
                     currentIsPlaying = false
                     if (currentDurationMs > 0L) {
                         currentPositionMs = currentDurationMs
@@ -656,6 +744,7 @@ class MellowPlaybackService : Service() {
                     isPreparing = false
                     isPrepared = false
                     stopProgressUpdates()
+                    releaseWakeLock()
                     currentIsPlaying = false
                     callbackRef?.get()?.onPlayingChanged(false)
                     callbackRef?.get()?.onPlaybackError(
@@ -667,28 +756,28 @@ class MellowPlaybackService : Service() {
             }
 
             fallbackMediaPlayer = mp
-            configureMediaDataSource(mp, url)
+            configureMediaDataSource(mp, url, currentPlayHeaders)
             mp.prepareAsync()
         } catch (e: Throwable) {
             isPreparing = false
             isPrepared = false
             stopProgressUpdates()
+            releaseWakeLock()
             currentIsPlaying = false
             callbackRef?.get()?.onPlayingChanged(false)
             callbackRef?.get()?.onPlaybackError("PREPARE_ERROR", e.message ?: "无法加载音频源")
         }
     }
 
-    private fun configureMediaDataSource(mp: MediaPlayer, url: String) {
+    private fun configureMediaDataSource(
+        mp: MediaPlayer,
+        url: String,
+        customHeaders: Map<String, String>?
+    ) {
         when {
             url.startsWith("http://", ignoreCase = true) ||
                 url.startsWith("https://", ignoreCase = true) -> {
-                val headers = hashMapOf(
-                    "User-Agent" to DESKTOP_USER_AGENT
-                )
-                if (url.contains("music.126.net") || url.contains("163.com")) {
-                    headers["Referer"] = "https://music.163.com/"
-                }
+                val headers = MellowAndroidPcmEngine.buildMergedHttpHeaders(url, customHeaders)
                 mp.setDataSource(applicationContext, Uri.parse(url), headers)
             }
             url.startsWith("content://", ignoreCase = true) -> {
@@ -755,7 +844,7 @@ class MellowPlaybackService : Service() {
             if (engine != null && isPrepared) {
                 requestAudioFocus()
                 acquireWakeLock()
-                engine.setVolume(currentVolume)
+                engine.setVolume(effectiveOutputVolume())
                 engine.resume()
                 currentIsPlaying = true
                 hasActiveNowPlaying = true
@@ -768,8 +857,10 @@ class MellowPlaybackService : Service() {
             if (mp != null && isPrepared) {
                 try {
                     requestAudioFocus()
+                    acquireWakeLock()
+                    val vol = effectiveOutputVolume()
                     if (!mp.isPlaying) {
-                        mp.setVolume(currentVolume, currentVolume)
+                        mp.setVolume(vol, vol)
                         mp.start()
                     }
                     currentIsPlaying = true
@@ -778,6 +869,7 @@ class MellowPlaybackService : Service() {
                     startProgressUpdates()
                     syncMediaSessionAndNotification()
                 } catch (e: Throwable) {
+                    releaseWakeLock()
                     callbackRef?.get()?.onPlaybackError("RESUME_ERROR", e.message ?: "恢复播放失败")
                 }
             }
@@ -786,6 +878,7 @@ class MellowPlaybackService : Service() {
 
     fun stop() {
         playSessionToken++
+        currentPlayHeaders = null
         isPreparing = false
         isPrepared = false
         wantToPlay = false
@@ -847,10 +940,15 @@ class MellowPlaybackService : Service() {
         }
     }
 
+    private fun effectiveOutputVolume(): Float {
+        val base = currentVolume.coerceIn(0f, 1f)
+        return if (isAudioDucked) (base * 0.25f).coerceIn(0f, 1f) else base
+    }
+
     fun setVolume(volume: Double) {
         val clamped = volume.toFloat().coerceIn(0f, 1f)
         currentVolume = clamped
-        setActiveOutputVolume(clamped)
+        setActiveOutputVolume(effectiveOutputVolume())
     }
 
     private fun setActiveOutputVolume(volume: Float) {
@@ -858,6 +956,12 @@ class MellowPlaybackService : Service() {
         try {
             fallbackMediaPlayer?.setVolume(volume, volume)
         } catch (_: Throwable) {}
+    }
+
+    private fun applyCurrentAudioEffects() {
+        val dspInstance = activeDsp ?: return
+        dspInstance.setHeadphoneOutput(isHeadphoneOrBluetoothConnected())
+        dspInstance.updateEffects(fxEnabled, fxBandGainsDb, fxBassBoost, fxSpatializer)
     }
 
     fun applyAudioEffects(
@@ -874,8 +978,7 @@ class MellowPlaybackService : Service() {
         fxBassBoost = bassBoost.toFloat().coerceIn(0f, 1f)
         fxSpatializer = spatializer.toFloat().coerceIn(0f, 1f)
 
-        refreshOutputDeviceProfile()
-        dsp.updateEffects(fxEnabled, fxBandGainsDb, fxBassBoost, fxSpatializer)
+        applyCurrentAudioEffects()
     }
 
     fun updateNowPlaying(
@@ -922,8 +1025,10 @@ class MellowPlaybackService : Service() {
         currentIsPlaying = isPlaying
         hasActiveNowPlaying = true
 
-        if (trackIdentityChanged || coverChanged) {
+        if (trackIdentityChanged) {
             lastLyricLine = ""
+        }
+        if (trackIdentityChanged || coverChanged) {
             currentCoverUrl = coverUrl
             val cached = if (coverUrl.isNotBlank()) coverCache.get(coverUrl) else null
             currentCoverBitmap = cached
@@ -937,11 +1042,11 @@ class MellowPlaybackService : Service() {
 
     fun updateLyricLine(lyric: String) {
         val clean = lyric.trim()
-        if (clean.isEmpty() || clean == lastLyricLine || !hasActiveNowPlaying) return
+        if (clean == lastLyricLine || !hasActiveNowPlaying) return
         lastLyricLine = clean
 
         try {
-            val notification = buildMediaNotification(lyricTicker = clean)
+            val notification = buildMediaNotification(lyricTicker = clean.ifBlank { null })
             notificationManager.notify(NOTIFICATION_ID, notification)
         } catch (_: Throwable) {}
     }
@@ -980,6 +1085,7 @@ class MellowPlaybackService : Service() {
     private fun releasePcmEngine() {
         val engine = pcmEngine
         pcmEngine = null
+        activeDsp = null
         engine?.release()
     }
 
@@ -1004,6 +1110,41 @@ class MellowPlaybackService : Service() {
         }
     }
 
+    private fun createLaunchPendingIntent(): PendingIntent {
+        val launchIntent = Intent(this, MainActivity::class.java).apply {
+            action = Intent.ACTION_MAIN
+            addCategory(Intent.CATEGORY_LAUNCHER)
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        return PendingIntent.getActivity(
+            this,
+            100,
+            launchIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
+    private fun promoteToForeground(notification: Notification): Boolean {
+        return try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isForegroundActive = true
+            true
+        } catch (_: Throwable) {
+            false
+        }
+    }
+
     private fun initMediaSession() {
         val mediaButtonReceiverComponent = ComponentName(this, MellowMediaButtonReceiver::class.java)
         val mediaButtonIntent = Intent(Intent.ACTION_MEDIA_BUTTON).apply {
@@ -1017,26 +1158,27 @@ class MellowPlaybackService : Service() {
         )
 
         mediaSession = MediaSession(this, "MellowPlaybackSession").apply {
+            setSessionActivity(createLaunchPendingIntent())
             setMediaButtonReceiver(mediaButtonPendingIntent)
             setCallback(object : MediaSession.Callback() {
                 override fun onPlay() {
-                    notifyMediaButton("play")
+                    dispatchMediaAction("play")
                 }
 
                 override fun onPause() {
-                    notifyMediaButton("pause")
+                    dispatchMediaAction("pause")
                 }
 
                 override fun onSkipToNext() {
-                    notifyMediaButton("next")
+                    dispatchMediaAction("next")
                 }
 
                 override fun onSkipToPrevious() {
-                    notifyMediaButton("previous")
+                    dispatchMediaAction("previous")
                 }
 
                 override fun onStop() {
-                    notifyMediaButton("stop")
+                    dispatchMediaAction("stop")
                 }
 
                 override fun onSeekTo(pos: Long) {
@@ -1070,21 +1212,9 @@ class MellowPlaybackService : Service() {
             updateMetadata()
             updatePlaybackState()
 
-            val notification = buildMediaNotification()
+            val notification = buildMediaNotification(lyricTicker = lastLyricLine.ifBlank { null })
             if (currentIsPlaying) {
-                try {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        ServiceCompat.startForeground(
-                            this,
-                            NOTIFICATION_ID,
-                            notification,
-                            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-                        )
-                    } else {
-                        startForeground(NOTIFICATION_ID, notification)
-                    }
-                    isForegroundActive = true
-                } catch (_: Throwable) {
+                if (!promoteToForeground(notification)) {
                     notificationManager.notify(NOTIFICATION_ID, notification)
                 }
             } else {
@@ -1146,16 +1276,11 @@ class MellowPlaybackService : Service() {
         lastSyncedSessionPositionMs = safePos
     }
 
-    private fun buildMediaNotification(lyricTicker: String? = null): Notification {
-        val launchIntent = Intent(this, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
-        }
-        val contentPendingIntent = PendingIntent.getActivity(
-            this,
-            100,
-            launchIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+    private fun buildMediaNotification(
+        lyricTicker: String? = lastLyricLine.ifBlank { null }
+    ): Notification {
+        val contentPendingIntent = createLaunchPendingIntent()
+        val effectiveTicker = lyricTicker?.trim()?.takeIf { it.isNotEmpty() }
 
         val prevAction = Notification.Action.Builder(
             Icon.createWithResource(this, android.R.drawable.ic_media_previous),
@@ -1231,19 +1356,21 @@ class MellowPlaybackService : Service() {
                 put("isPlaying", currentIsPlaying)
             }.toString()
             putString("miui.focus.param.media", mediaJson)
-            if (!lyricTicker.isNullOrBlank()) {
-                putBoolean("miui.statusBar.lyric", true)
-            }
+            putBoolean("miui.statusBar.lyric", effectiveTicker != null)
         }
         builder.addExtras(extras)
 
-        if (!lyricTicker.isNullOrBlank()) {
-            builder.setTicker(lyricTicker)
+        if (effectiveTicker != null) {
+            builder.setTicker(effectiveTicker)
         }
 
         val notification = builder.build()
-        if (!lyricTicker.isNullOrBlank()) {
-            notification.flags = notification.flags or FLAG_ALWAYS_SHOW_TICKER or FLAG_ONLY_UPDATE_TICKER
+        if (effectiveTicker != null) {
+            notification.flags =
+                notification.flags or FLAG_ALWAYS_SHOW_TICKER or FLAG_ONLY_UPDATE_TICKER
+        } else {
+            notification.flags =
+                notification.flags and (FLAG_ALWAYS_SHOW_TICKER or FLAG_ONLY_UPDATE_TICKER).inv()
         }
         return notification
     }
@@ -1298,13 +1425,27 @@ class MellowPlaybackService : Service() {
                     coverUrl.startsWith("https://", ignoreCase = true) -> {
                     downloadBytes(coverUrl)
                 }
+                coverUrl.startsWith("content://", ignoreCase = true) -> {
+                    contentResolver.openInputStream(Uri.parse(coverUrl))?.use { input ->
+                        readStreamLimited(input)
+                    }
+                }
                 coverUrl.startsWith("file://", ignoreCase = true) -> {
                     val path = Uri.parse(coverUrl).path
-                    if (path != null && File(path).exists()) File(path).readBytes() else null
+                    val file = if (path != null) File(path) else null
+                    if (file != null && file.exists() && file.isFile) {
+                        file.inputStream().use { readStreamLimited(it) }
+                    } else {
+                        null
+                    }
                 }
                 else -> {
                     val f = File(coverUrl)
-                    if (f.exists() && f.isFile) f.readBytes() else null
+                    if (f.exists() && f.isFile) {
+                        f.inputStream().use { readStreamLimited(it) }
+                    } else {
+                        null
+                    }
                 }
             }
 
@@ -1370,18 +1511,7 @@ class MellowPlaybackService : Service() {
             if (code !in 200..299) return null
 
             conn.inputStream.use { input ->
-                val out = ByteArrayOutputStream()
-                val buf = ByteArray(8192)
-                var total = 0
-                val maxBytes = 8 * 1024 * 1024 // 限制最大 8MB 防止异常图片 OOM
-                while (true) {
-                    val read = input.read(buf)
-                    if (read == -1) break
-                    total += read
-                    if (total > maxBytes) return null
-                    out.write(buf, 0, read)
-                }
-                out.toByteArray()
+                readStreamLimited(input)
             }
         } catch (_: Throwable) {
             null
@@ -1390,6 +1520,23 @@ class MellowPlaybackService : Service() {
                 conn?.disconnect()
             } catch (_: Throwable) {}
         }
+    }
+
+    private fun readStreamLimited(
+        input: InputStream,
+        maxBytes: Int = 8 * 1024 * 1024
+    ): ByteArray? {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = input.read(buf)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return null
+            out.write(buf, 0, read)
+        }
+        return out.toByteArray()
     }
 
     private fun registerAudioDeviceMonitor() {
@@ -1422,7 +1569,7 @@ class MellowPlaybackService : Service() {
     }
 
     private fun refreshOutputDeviceProfile() {
-        dsp.setHeadphoneOutput(isHeadphoneOrBluetoothConnected())
+        activeDsp?.setHeadphoneOutput(isHeadphoneOrBluetoothConnected())
     }
 
     private fun isHeadphoneOrBluetoothConnected(): Boolean {
@@ -1478,6 +1625,7 @@ class MellowPlaybackService : Service() {
     }
 
     private fun abandonAudioFocus() {
+        isAudioDucked = false
         if (!hasAudioFocus) return
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -1493,11 +1641,18 @@ class MellowPlaybackService : Service() {
     private fun acquireWakeLock() {
         try {
             wakeLock?.let { wl ->
-                if (!wl.isHeld) {
-                    wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+                // 即使已持有也重新 acquire 刷新 30 分钟超时租约
+                wl.acquire(WAKE_LOCK_TIMEOUT_MS)
+            }
+        } catch (_: Throwable) {}
+        try {
+            wifiLock?.let { wfl ->
+                if (!wfl.isHeld) {
+                    wfl.acquire()
                 }
             }
         } catch (_: Throwable) {}
+        lastWakeLockRenewElapsedMs = SystemClock.elapsedRealtime()
     }
 
     private fun releaseWakeLock() {
@@ -1505,6 +1660,13 @@ class MellowPlaybackService : Service() {
             wakeLock?.let { wl ->
                 if (wl.isHeld) {
                     wl.release()
+                }
+            }
+        } catch (_: Throwable) {}
+        try {
+            wifiLock?.let { wfl ->
+                if (wfl.isHeld) {
+                    wfl.release()
                 }
             }
         } catch (_: Throwable) {}
