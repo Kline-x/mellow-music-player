@@ -2,9 +2,12 @@
 
 #include <flutter_windows.h>
 #include <objidl.h>
+#include <windowsx.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <utility>
 
 // Gdiplus 头文件依赖 min/max，在 NOMINMAX 环境下引入 std::min/max 兼容层
 namespace Gdiplus {
@@ -19,6 +22,21 @@ constexpr const wchar_t kFloatingLyricWindowClass[] =
     L"MELLOW_FLOATING_LYRIC_WINDOW";
 bool g_lyric_class_registered = false;
 
+constexpr int kButtonCount = 6;
+constexpr std::array<const char*, kButtonCount> kControlActions = {
+    "prev", "togglePlay", "next", "cycleFont", "lock", "close",
+};
+
+std::pair<int, int> ResolveBaseDimensions(const std::string& level) {
+  if (level == "xlarge") {
+    return {840, 148};
+  }
+  if (level == "large") {
+    return {780, 136};
+  }
+  return {720, 124};
+}
+
 void AddRoundedRectPath(Gdiplus::GraphicsPath& path,
                         const Gdiplus::RectF& rect,
                         float radius) {
@@ -32,6 +50,144 @@ void AddRoundedRectPath(Gdiplus::GraphicsPath& path,
               90.0f);
   path.AddArc(rect.X, rect.Y + rect.Height - d, d, d, 90.0f, 90.0f);
   path.CloseFigure();
+}
+
+void ComputeControlBarLayout(
+    int width,
+    double scale,
+    Gdiplus::RectF* out_bar_rect,
+    std::array<Gdiplus::RectF, kButtonCount>* out_btn_rects) {
+  const float s = static_cast<float>(scale);
+  const float margin = 6.0f * s;
+  const float btn_w = 30.0f * s;
+  const float btn_h = 24.0f * s;
+  const float gap = 6.0f * s;
+  const float total_btns_w =
+      btn_w * static_cast<float>(kButtonCount) +
+      gap * static_cast<float>(kButtonCount - 1);
+  const float bar_pad_x = 10.0f * s;
+  const float bar_pad_y = 3.0f * s;
+  const float bar_w = total_btns_w + bar_pad_x * 2.0f;
+  const float bar_h = btn_h + bar_pad_y * 2.0f;
+  const float bar_x = (static_cast<float>(width) - bar_w) * 0.5f;
+  const float bar_y = margin + 5.0f * s;
+
+  if (out_bar_rect) {
+    *out_bar_rect = Gdiplus::RectF(bar_x, bar_y, bar_w, bar_h);
+  }
+  if (out_btn_rects) {
+    const float start_x = bar_x + bar_pad_x;
+    const float btn_y = bar_y + bar_pad_y;
+    for (int i = 0; i < kButtonCount; ++i) {
+      (*out_btn_rects)[static_cast<size_t>(i)] = Gdiplus::RectF(
+          start_x + static_cast<float>(i) * (btn_w + gap), btn_y, btn_w, btn_h);
+    }
+  }
+}
+
+void DrawControlButtonGlyph(Gdiplus::Graphics& g,
+                            int index,
+                            const Gdiplus::RectF& rect,
+                            float s,
+                            bool is_playing,
+                            bool hovered,
+                            bool pressed,
+                            const Gdiplus::FontFamily* font_family) {
+  // 1. 按钮悬停 / 按下高亮圆角背景
+  if (hovered || pressed) {
+    Gdiplus::GraphicsPath btn_bg_path;
+    AddRoundedRectPath(btn_bg_path, rect, 7.0f * s);
+    Gdiplus::Color fill_color =
+        (index == 5)
+            ? Gdiplus::Color(static_cast<BYTE>(pressed ? 210 : 165), 239, 68, 68)
+            : Gdiplus::Color(static_cast<BYTE>(pressed ? 145 : 95), 56, 189,
+                             248);
+    Gdiplus::SolidBrush btn_bg_brush(fill_color);
+    g.FillPath(&btn_bg_brush, &btn_bg_path);
+  }
+
+  const Gdiplus::Color fg_color =
+      (hovered || pressed) ? Gdiplus::Color(255, 255, 255, 255)
+                           : Gdiplus::Color(232, 226, 232, 240);
+  Gdiplus::SolidBrush fg_brush(fg_color);
+  Gdiplus::Pen fg_pen(fg_color, 1.7f * s);
+  fg_pen.SetStartCap(Gdiplus::LineCapRound);
+  fg_pen.SetEndCap(Gdiplus::LineCapRound);
+  fg_pen.SetLineJoin(Gdiplus::LineJoinRound);
+
+  const float cx = rect.X + rect.Width * 0.5f;
+  const float cy = rect.Y + rect.Height * 0.5f;
+
+  switch (index) {
+    case 0: {  // prev: 上一首 (左竖线 + 向左实心三角)
+      g.FillRectangle(&fg_brush, cx - 5.4f * s, cy - 4.8f * s, 1.8f * s,
+                      9.6f * s);
+      const std::array<Gdiplus::PointF, 3> tri = {{
+          Gdiplus::PointF(cx - 3.2f * s, cy),
+          Gdiplus::PointF(cx + 4.8f * s, cy - 5.0f * s),
+          Gdiplus::PointF(cx + 4.8f * s, cy + 5.0f * s),
+      }};
+      g.FillPolygon(&fg_brush, tri.data(), static_cast<INT>(tri.size()));
+      break;
+    }
+    case 1: {  // togglePlay: 播放 / 暂停
+      if (is_playing) {
+        g.FillRectangle(&fg_brush, cx - 4.2f * s, cy - 4.8f * s, 2.7f * s,
+                        9.6f * s);
+        g.FillRectangle(&fg_brush, cx + 1.5f * s, cy - 4.8f * s, 2.7f * s,
+                        9.6f * s);
+      } else {
+        const std::array<Gdiplus::PointF, 3> tri = {{
+            Gdiplus::PointF(cx - 3.5f * s, cy - 5.2f * s),
+            Gdiplus::PointF(cx + 5.3f * s, cy),
+            Gdiplus::PointF(cx - 3.5f * s, cy + 5.2f * s),
+        }};
+        g.FillPolygon(&fg_brush, tri.data(), static_cast<INT>(tri.size()));
+      }
+      break;
+    }
+    case 2: {  // next: 下一首 (向右实心三角 + 右竖线)
+      const std::array<Gdiplus::PointF, 3> tri = {{
+          Gdiplus::PointF(cx - 4.8f * s, cy - 5.0f * s),
+          Gdiplus::PointF(cx + 3.2f * s, cy),
+          Gdiplus::PointF(cx - 4.8f * s, cy + 5.0f * s),
+      }};
+      g.FillPolygon(&fg_brush, tri.data(), static_cast<INT>(tri.size()));
+      g.FillRectangle(&fg_brush, cx + 3.6f * s, cy - 4.8f * s, 1.8f * s,
+                      9.6f * s);
+      break;
+    }
+    case 3: {  // cycleFont: 字号 (A+)
+      Gdiplus::Font label_font(font_family, 11.2f * s, Gdiplus::FontStyleBold,
+                               Gdiplus::UnitPixel);
+      Gdiplus::StringFormat fmt;
+      fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+      fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+      g.DrawString(L"A+", -1, &label_font, rect, &fmt, &fg_brush);
+      break;
+    }
+    case 4: {  // lock: 锁定穿透 (圆拱锁梁 + 圆角锁体)
+      g.DrawArc(&fg_pen, cx - 3.1f * s, cy - 5.6f * s, 6.2f * s, 6.0f * s,
+                180.0f, 180.0f);
+      g.DrawLine(&fg_pen, cx - 3.1f * s, cy - 2.6f * s, cx - 3.1f * s,
+                 cy - 0.8f * s);
+      g.DrawLine(&fg_pen, cx + 3.1f * s, cy - 2.6f * s, cx + 3.1f * s,
+                 cy - 0.8f * s);
+      Gdiplus::GraphicsPath lock_body;
+      AddRoundedRectPath(
+          lock_body,
+          Gdiplus::RectF(cx - 4.5f * s, cy - 1.0f * s, 9.0f * s, 6.5f * s),
+          1.6f * s);
+      g.FillPath(&fg_brush, &lock_body);
+      break;
+    }
+    case 5: {  // close: 关闭悬浮歌词
+      const float r = 4.1f * s;
+      g.DrawLine(&fg_pen, cx - r, cy - r, cx + r, cy + r);
+      g.DrawLine(&fg_pen, cx + r, cy - r, cx - r, cy + r);
+      break;
+    }
+  }
 }
 
 }  // namespace
@@ -55,18 +211,29 @@ FloatingLyricWindow::~FloatingLyricWindow() {
 
 void FloatingLyricWindow::SetCallbacks(
     std::function<void(double x, double y)> on_position_changed,
-    std::function<void(bool click_through)> on_click_through_changed) {
+    std::function<void(bool click_through)> on_click_through_changed,
+    std::function<void(const std::string& action)> on_overlay_action) {
   on_position_changed_ = std::move(on_position_changed);
   on_click_through_changed_ = std::move(on_click_through_changed);
+  on_overlay_action_ = std::move(on_overlay_action);
 }
 
 void FloatingLyricWindow::Destroy() {
   if (lyric_hwnd_) {
     HWND target = lyric_hwnd_;
     lyric_hwnd_ = nullptr;
-    DestroyWindow(target);
+    ::KillTimer(target, kHoverMonitorTimerId);
+    if (::GetCapture() == target) {
+      ::ReleaseCapture();
+    }
+    ::DestroyWindow(target);
   }
   visible_ = false;
+  is_hovered_ = false;
+  tracking_nc_leave_ = false;
+  tracking_client_leave_ = false;
+  hovered_button_index_ = -1;
+  pressed_button_index_ = -1;
 }
 
 double FloatingLyricWindow::GetScaleFactor() const {
@@ -97,7 +264,8 @@ bool FloatingLyricWindow::EnsureWindowCreated() {
     wc.hInstance = hinst;
     wc.hCursor = LoadCursorW(nullptr, IDC_SIZEALL);
     wc.lpszClassName = kFloatingLyricWindowClass;
-    if (RegisterClassExW(&wc) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
+    if (RegisterClassExW(&wc) != 0 ||
+        GetLastError() == ERROR_CLASS_ALREADY_EXISTS) {
       g_lyric_class_registered = true;
     }
   }
@@ -106,14 +274,16 @@ bool FloatingLyricWindow::EnsureWindowCreated() {
   SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
 
   const double scale = GetScaleFactor();
-  const int base_w = font_level_ == "xlarge" ? 840 : (font_level_ == "large" ? 780 : 720);
-  const int base_h = font_level_ == "xlarge" ? 136 : (font_level_ == "large" ? 124 : 112);
+  const auto [base_w, base_h] = ResolveBaseDimensions(font_level_);
   const int w = static_cast<int>(std::round(base_w * scale));
   const int h = static_cast<int>(std::round(base_h * scale));
 
   if (!has_custom_position_) {
-    pos_x_ = (work_area.left + work_area.right - w) / 2;
-    pos_y_ = work_area.bottom - h - static_cast<int>(std::round(56.0 * scale));
+    pos_x_ = (static_cast<int>(work_area.left) +
+              static_cast<int>(work_area.right) - w) /
+             2;
+    pos_y_ = static_cast<int>(work_area.bottom) - h -
+             static_cast<int>(std::round(56.0 * scale));
   }
 
   DWORD ex_style =
@@ -123,18 +293,8 @@ bool FloatingLyricWindow::EnsureWindowCreated() {
   }
 
   lyric_hwnd_ = CreateWindowExW(
-      ex_style,
-      kFloatingLyricWindowClass,
-      L"润音桌面歌词",
-      WS_POPUP,
-      pos_x_,
-      pos_y_,
-      w,
-      h,
-      nullptr,
-      nullptr,
-      hinst,
-      this);
+      ex_style, kFloatingLyricWindowClass, L"润音桌面歌词", WS_POPUP, pos_x_,
+      pos_y_, w, h, nullptr, nullptr, hinst, this);
 
   if (!lyric_hwnd_) {
     return false;
@@ -157,10 +317,7 @@ void FloatingLyricWindow::UpdateWindowSizeAndClampPosition(bool apply_position) 
   }
 
   const double scale = GetScaleFactor();
-  const int base_w =
-      font_level_ == "xlarge" ? 840 : (font_level_ == "large" ? 780 : 720);
-  const int base_h =
-      font_level_ == "xlarge" ? 136 : (font_level_ == "large" ? 124 : 112);
+  const auto [base_w, base_h] = ResolveBaseDimensions(font_level_);
   const int w = static_cast<int>(std::round(base_w * scale));
   const int h = static_cast<int>(std::round(base_h * scale));
 
@@ -176,18 +333,15 @@ void FloatingLyricWindow::UpdateWindowSizeAndClampPosition(bool apply_position) 
   }
 
   const int min_x = static_cast<int>(work_area.left);
-  const int max_x =
-      (std::max)(min_x, static_cast<int>(work_area.right) - w);
+  const int max_x = (std::max)(min_x, static_cast<int>(work_area.right) - w);
   const int min_y = static_cast<int>(work_area.top);
-  const int max_y =
-      (std::max)(min_y, static_cast<int>(work_area.bottom) - h);
+  const int max_y = (std::max)(min_y, static_cast<int>(work_area.bottom) - h);
 
   pos_x_ = (std::max)(min_x, (std::min)(pos_x_, max_x));
   pos_y_ = (std::max)(min_y, (std::min)(pos_y_, max_y));
 
   // 同步更新窗口尺寸与屏幕安全边界夹取位置（严禁误传 SWP_NOSIZE / SWP_NOMOVE）
-  SetWindowPos(lyric_hwnd_, HWND_TOPMOST, pos_x_, pos_y_, w, h,
-               SWP_NOACTIVATE);
+  SetWindowPos(lyric_hwnd_, HWND_TOPMOST, pos_x_, pos_y_, w, h, SWP_NOACTIVATE);
 }
 
 void FloatingLyricWindow::SetVisible(bool visible) {
@@ -199,7 +353,11 @@ void FloatingLyricWindow::SetVisible(bool visible) {
     ShowWindow(lyric_hwnd_, SW_SHOWNOACTIVATE);
     EnsureTopMost();
   } else {
+    is_hovered_ = false;
+    hovered_button_index_ = -1;
+    pressed_button_index_ = -1;
     if (lyric_hwnd_ && IsWindow(lyric_hwnd_)) {
+      ::KillTimer(lyric_hwnd_, kHoverMonitorTimerId);
       ShowWindow(lyric_hwnd_, SW_HIDE);
     }
   }
@@ -212,12 +370,29 @@ void FloatingLyricWindow::SetClickThrough(bool click_through) {
     if (click_through) {
       ex_style |= WS_EX_TRANSPARENT;
       is_hovered_ = false;
+      hovered_button_index_ = -1;
+      pressed_button_index_ = -1;
+      tracking_nc_leave_ = false;
+      tracking_client_leave_ = false;
+      ::KillTimer(lyric_hwnd_, kHoverMonitorTimerId);
+      if (::GetCapture() == lyric_hwnd_) {
+        ::ReleaseCapture();
+      }
     } else {
       ex_style &= ~WS_EX_TRANSPARENT;
     }
     SetWindowLongPtrW(lyric_hwnd_, GWL_EXSTYLE, ex_style);
     SetWindowPos(lyric_hwnd_, HWND_TOPMOST, 0, 0, 0, 0,
                  SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    RenderAndRefresh();
+  }
+}
+
+void FloatingLyricWindow::SetPlaying(bool is_playing) {
+  if (is_playing_ == is_playing) return;
+  is_playing_ = is_playing;
+  if (visible_ && !click_through_ && is_hovered_ && lyric_hwnd_ &&
+      IsWindow(lyric_hwnd_)) {
     RenderAndRefresh();
   }
 }
@@ -274,17 +449,114 @@ void FloatingLyricWindow::SetPosition(double x, double y) {
   }
 }
 
+int FloatingLyricWindow::HitTestControlButton(POINT client_pt) const {
+  if (click_through_ || !is_hovered_ || !lyric_hwnd_ || !IsWindow(lyric_hwnd_)) {
+    return -1;
+  }
+  RECT wnd_rect = {};
+  if (!GetWindowRect(lyric_hwnd_, &wnd_rect)) {
+    return -1;
+  }
+  const int width = static_cast<int>(wnd_rect.right - wnd_rect.left);
+  if (width <= 0) return -1;
+
+  std::array<Gdiplus::RectF, kButtonCount> btn_rects;
+  ComputeControlBarLayout(width, GetScaleFactor(), nullptr, &btn_rects);
+
+  const float px = static_cast<float>(client_pt.x);
+  const float py = static_cast<float>(client_pt.y);
+  for (int i = 0; i < kButtonCount; ++i) {
+    const auto& r = btn_rects[static_cast<size_t>(i)];
+    if (px >= r.X && px <= r.X + r.Width && py >= r.Y && py <= r.Y + r.Height) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+void FloatingLyricWindow::OnCursorMoved(HWND hwnd, bool is_non_client) {
+  if (click_through_) return;
+
+  POINT cursor = {};
+  ::GetCursorPos(&cursor);
+  ::ScreenToClient(hwnd, &cursor);
+
+  const bool was_hovered = is_hovered_;
+  is_hovered_ = true;
+  const int next_btn = HitTestControlButton(cursor);
+  const bool btn_changed = (next_btn != hovered_button_index_);
+  hovered_button_index_ = next_btn;
+
+  if (!was_hovered || btn_changed) {
+    RenderAndRefresh();
+  }
+
+  ::SetTimer(hwnd, kHoverMonitorTimerId, 80, nullptr);
+
+  if (is_non_client && !tracking_nc_leave_) {
+    TRACKMOUSEEVENT tme = {};
+    tme.cbSize = sizeof(TRACKMOUSEEVENT);
+    tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
+    tme.hwndTrack = hwnd;
+    ::TrackMouseEvent(&tme);
+    tracking_nc_leave_ = true;
+  } else if (!is_non_client && !tracking_client_leave_) {
+    TRACKMOUSEEVENT tme = {};
+    tme.cbSize = sizeof(TRACKMOUSEEVENT);
+    tme.dwFlags = TME_LEAVE;
+    tme.hwndTrack = hwnd;
+    ::TrackMouseEvent(&tme);
+    tracking_client_leave_ = true;
+  }
+}
+
+void FloatingLyricWindow::UpdateHoverStateFromCursor(HWND hwnd) {
+  if (click_through_) {
+    ::KillTimer(hwnd, kHoverMonitorTimerId);
+    return;
+  }
+  if (pressed_button_index_ >= 0) {
+    return;
+  }
+
+  POINT cursor = {};
+  ::GetCursorPos(&cursor);
+  RECT wnd_rect = {};
+  if (::GetWindowRect(hwnd, &wnd_rect) && ::PtInRect(&wnd_rect, cursor)) {
+    // 仍在整个歌词悬浮窗矩形内（防止 HTCAPTION <-> HTCLIENT 跨区瞬间误关微控栏）
+    POINT client_pt = cursor;
+    ::ScreenToClient(hwnd, &client_pt);
+    const int next_btn = HitTestControlButton(client_pt);
+    if (!is_hovered_ || next_btn != hovered_button_index_) {
+      is_hovered_ = true;
+      hovered_button_index_ = next_btn;
+      RenderAndRefresh();
+    }
+    return;
+  }
+
+  ::KillTimer(hwnd, kHoverMonitorTimerId);
+  tracking_nc_leave_ = false;
+  tracking_client_leave_ = false;
+  if (is_hovered_ || hovered_button_index_ != -1) {
+    is_hovered_ = false;
+    hovered_button_index_ = -1;
+    RenderAndRefresh();
+  }
+}
+
 void FloatingLyricWindow::RenderAndRefresh() {
   if (!gdiplus_initialized_ || !lyric_hwnd_ || !IsWindow(lyric_hwnd_)) return;
 
   RECT wnd_rect = {};
   if (!GetWindowRect(lyric_hwnd_, &wnd_rect)) return;
 
-  const int width = wnd_rect.right - wnd_rect.left;
-  const int height = wnd_rect.bottom - wnd_rect.top;
+  const int width = static_cast<int>(wnd_rect.right - wnd_rect.left);
+  const int height = static_cast<int>(wnd_rect.bottom - wnd_rect.top);
   if (width <= 0 || height <= 0) return;
 
   const double scale = GetScaleFactor();
+  const float s = static_cast<float>(scale);
 
   // 创建 32-bit Premultiplied ARGB 离屏位图以确保 UpdateLayeredWindow 完美抗锯齿与透明
   Gdiplus::Bitmap offscreen(width, height, PixelFormat32bppPARGB);
@@ -293,18 +565,18 @@ void FloatingLyricWindow::RenderAndRefresh() {
   g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
   g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-  const float margin = static_cast<float>(6.0 * scale);
+  const float margin = 6.0f * s;
   const Gdiplus::RectF card_rect(
       margin, margin, static_cast<float>(width) - margin * 2.0f,
       static_cast<float>(height) - margin * 2.0f);
-  const float radius = static_cast<float>(20.0 * scale);
+  const float radius = 20.0f * s;
 
   // 1. 绘制柔和黑曜石半透明胶囊背景
   Gdiplus::GraphicsPath card_path;
   AddRoundedRectPath(card_path, card_rect, radius);
 
   if (!click_through_) {
-    const BYTE bg_alpha = is_hovered_ ? 215 : 178;
+    const BYTE bg_alpha = is_hovered_ ? 218 : 178;
     Gdiplus::LinearGradientBrush bg_brush(
         Gdiplus::PointF(card_rect.X, card_rect.Y),
         Gdiplus::PointF(card_rect.X, card_rect.Y + card_rect.Height),
@@ -314,7 +586,7 @@ void FloatingLyricWindow::RenderAndRefresh() {
 
     const BYTE border_alpha = is_hovered_ ? 140 : 75;
     Gdiplus::Pen border_pen(Gdiplus::Color(border_alpha, 148, 163, 184),
-                            static_cast<float>(1.2 * scale));
+                            1.2f * s);
     g.DrawPath(&border_pen, &card_path);
   } else {
     // 穿透锁定态下极度轻盈透明，保证底层画面清晰
@@ -330,8 +602,31 @@ void FloatingLyricWindow::RenderAndRefresh() {
     active_family = &fallback_family;
   }
 
-  const float main_pt = static_cast<float>(font_size_ * scale);
-  const float sub_pt = static_cast<float>(font_size_ * 0.68 * scale);
+  // 3. 未锁定且悬停时，在顶部绘制 6 键矢量微控手柄胶囊
+  const bool show_controls = !click_through_ && is_hovered_;
+  if (show_controls) {
+    Gdiplus::RectF bar_rect;
+    std::array<Gdiplus::RectF, kButtonCount> btn_rects;
+    ComputeControlBarLayout(width, scale, &bar_rect, &btn_rects);
+
+    Gdiplus::GraphicsPath bar_path;
+    AddRoundedRectPath(bar_path, bar_rect, bar_rect.Height * 0.5f);
+    Gdiplus::SolidBrush bar_bg(Gdiplus::Color(185, 15, 23, 42));
+    g.FillPath(&bar_bg, &bar_path);
+
+    Gdiplus::Pen bar_border(Gdiplus::Color(85, 255, 255, 255), 1.0f * s);
+    g.DrawPath(&bar_border, &bar_path);
+
+    for (int i = 0; i < kButtonCount; ++i) {
+      DrawControlButtonGlyph(
+          g, i, btn_rects[static_cast<size_t>(i)], s, is_playing_,
+          hovered_button_index_ == i, pressed_button_index_ == i,
+          active_family);
+    }
+  }
+
+  const float main_pt = static_cast<float>(font_size_) * s;
+  const float sub_pt = static_cast<float>(font_size_ * 0.68) * s;
 
   Gdiplus::Font main_font(active_family, main_pt, Gdiplus::FontStyleBold,
                           Gdiplus::UnitPixel);
@@ -344,21 +639,22 @@ void FloatingLyricWindow::RenderAndRefresh() {
   fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
   fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
 
-  const float pad_x = static_cast<float>(22.0 * scale);
-  const float main_top = card_rect.Y + static_cast<float>(12.0 * scale);
+  const float pad_x = 22.0f * s;
+  const float main_top =
+      card_rect.Y + (show_controls ? 38.0f : 18.0f) * s;
   const float main_height = main_pt * 1.45f;
-  const float sub_top = main_top + main_height + static_cast<float>(2.0 * scale);
+  const float sub_top = main_top + main_height + 2.0f * s;
   const float sub_height =
-      (std::max)(18.0f, card_rect.Y + card_rect.Height - sub_top -
-                            static_cast<float>(10.0 * scale));
+      (std::max)(18.0f * s, card_rect.Y + card_rect.Height - sub_top -
+                                8.0f * s);
 
   const Gdiplus::RectF main_rect(card_rect.X + pad_x, main_top,
                                  card_rect.Width - pad_x * 2.0f, main_height);
   const Gdiplus::RectF sub_rect(card_rect.X + pad_x, sub_top,
                                 card_rect.Width - pad_x * 2.0f, sub_height);
 
-  // 3. 主歌词发光/阴影与高亮本体
-  const float shadow_offset = static_cast<float>(1.6 * scale);
+  // 4. 主歌词发光/阴影与高亮本体
+  const float shadow_offset = 1.6f * s;
   Gdiplus::SolidBrush main_shadow_brush(Gdiplus::Color(190, 0, 0, 0));
   Gdiplus::RectF main_shadow_rect = main_rect;
   main_shadow_rect.Offset(0.0f, shadow_offset);
@@ -367,7 +663,7 @@ void FloatingLyricWindow::RenderAndRefresh() {
 
   Gdiplus::SolidBrush main_glow_brush(Gdiplus::Color(90, 56, 189, 248));
   Gdiplus::RectF glow_rect = main_rect;
-  glow_rect.Offset(0.0f, -0.6f * static_cast<float>(scale));
+  glow_rect.Offset(0.0f, -0.6f * s);
   g.DrawString(current_line_.c_str(), -1, &main_font, glow_rect, &fmt,
                &main_glow_brush);
 
@@ -375,13 +671,13 @@ void FloatingLyricWindow::RenderAndRefresh() {
   g.DrawString(current_line_.c_str(), -1, &main_font, main_rect, &fmt,
                &main_text_brush);
 
-  // 4. 次行歌词或曲目提示
+  // 5. 次行歌词或曲目提示
   const std::wstring& second_text =
       !next_line_.empty() ? next_line_ : song_info_;
   if (!second_text.empty()) {
     Gdiplus::SolidBrush sub_shadow_brush(Gdiplus::Color(160, 0, 0, 0));
     Gdiplus::RectF sub_shadow_rect = sub_rect;
-    sub_shadow_rect.Offset(0.0f, static_cast<float>(1.0 * scale));
+    sub_shadow_rect.Offset(0.0f, 1.0f * s);
     g.DrawString(second_text.c_str(), -1, &sub_font, sub_shadow_rect, &fmt,
                  &sub_shadow_brush);
 
@@ -391,7 +687,7 @@ void FloatingLyricWindow::RenderAndRefresh() {
                  &sub_text_brush);
   }
 
-  // 5. 推送分层透明位图至桌面
+  // 6. 推送分层透明位图至桌面
   HDC screen_dc = GetDC(nullptr);
   if (!screen_dc) return;
   HDC mem_dc = CreateCompatibleDC(screen_dc);
@@ -454,32 +750,106 @@ LRESULT FloatingLyricWindow::HandleMessage(HWND hwnd,
     case WM_MOUSEACTIVATE:
       return MA_NOACTIVATE;
 
-    case WM_NCHITTEST:
+    case WM_NCHITTEST: {
       if (click_through_) {
         return HTTRANSPARENT;
       }
+      if (is_hovered_) {
+        POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        ::ScreenToClient(hwnd, &pt);
+        if (HitTestControlButton(pt) >= 0) {
+          return HTCLIENT;
+        }
+      }
       return HTCAPTION;
+    }
 
-    case WM_NCMOUSEMOVE:
-      if (!click_through_ && !is_hovered_) {
-        is_hovered_ = true;
-        RenderAndRefresh();
-        if (!tracking_mouse_leave_) {
-          TRACKMOUSEEVENT tme = {};
-          tme.cbSize = sizeof(TRACKMOUSEEVENT);
-          tme.dwFlags = TME_LEAVE | TME_NONCLIENT;
-          tme.hwndTrack = hwnd;
-          TrackMouseEvent(&tme);
-          tracking_mouse_leave_ = true;
+    case WM_SETCURSOR: {
+      if (!click_through_) {
+        const WORD hit = LOWORD(lparam);
+        if (hit == HTCLIENT) {
+          ::SetCursor(::LoadCursorW(nullptr, IDC_HAND));
+          return TRUE;
+        }
+        if (hit == HTCAPTION) {
+          ::SetCursor(::LoadCursorW(nullptr, IDC_SIZEALL));
+          return TRUE;
         }
       }
       break;
+    }
+
+    case WM_NCMOUSEMOVE:
+      OnCursorMoved(hwnd, true);
+      break;
+
+    case WM_MOUSEMOVE:
+      OnCursorMoved(hwnd, false);
+      return 0;
 
     case WM_NCMOUSELEAVE:
-      tracking_mouse_leave_ = false;
-      if (is_hovered_) {
-        is_hovered_ = false;
-        RenderAndRefresh();
+      tracking_nc_leave_ = false;
+      UpdateHoverStateFromCursor(hwnd);
+      return 0;
+
+    case WM_MOUSELEAVE:
+      tracking_client_leave_ = false;
+      UpdateHoverStateFromCursor(hwnd);
+      return 0;
+
+    case WM_TIMER:
+      if (wparam == kHoverMonitorTimerId) {
+        UpdateHoverStateFromCursor(hwnd);
+        return 0;
+      }
+      break;
+
+    case WM_LBUTTONDOWN: {
+      if (!click_through_) {
+        POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        const int hit_idx = HitTestControlButton(pt);
+        if (hit_idx >= 0) {
+          pressed_button_index_ = hit_idx;
+          hovered_button_index_ = hit_idx;
+          ::SetCapture(hwnd);
+          RenderAndRefresh();
+          return 0;
+        }
+      }
+      break;
+    }
+
+    case WM_LBUTTONUP: {
+      if (pressed_button_index_ >= 0) {
+        const int pressed = pressed_button_index_;
+        pressed_button_index_ = -1;
+        if (::GetCapture() == hwnd) {
+          ::ReleaseCapture();
+        }
+        POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+        const int release_idx = HitTestControlButton(pt);
+        if (!click_through_ && release_idx == pressed && release_idx >= 0 &&
+            release_idx < kButtonCount) {
+          const char* action =
+              kControlActions[static_cast<size_t>(release_idx)];
+          if (on_overlay_action_) {
+            on_overlay_action_(action);
+          }
+        }
+        if (visible_ && !click_through_ && ::IsWindow(hwnd)) {
+          RenderAndRefresh();
+        }
+        return 0;
+      }
+      break;
+    }
+
+    case WM_CAPTURECHANGED:
+      if (pressed_button_index_ >= 0) {
+        pressed_button_index_ = -1;
+        if (visible_ && !click_through_ && ::IsWindow(hwnd)) {
+          RenderAndRefresh();
+        }
       }
       return 0;
 
@@ -509,6 +879,7 @@ LRESULT FloatingLyricWindow::HandleMessage(HWND hwnd,
     }
 
     case WM_DESTROY:
+      ::KillTimer(hwnd, kHoverMonitorTimerId);
       if (lyric_hwnd_ == hwnd) {
         lyric_hwnd_ = nullptr;
       }

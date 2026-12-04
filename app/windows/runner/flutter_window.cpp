@@ -2,6 +2,7 @@
 
 #include <roapi.h>
 #include <shellapi.h>
+#include <shobjidl.h>
 #include <systemmediatransportcontrolsinterop.h>
 #include <windows.foundation.h>
 #include <windows.storage.streams.h>
@@ -9,11 +10,15 @@
 #include <wrl/event.h>
 
 #include <algorithm>
+#include <cctype>
+#include <cstring>
+#include <cwctype>
 #include <optional>
 #include <vector>
 
 #include "flutter/generated_plugin_registrant.h"
 #include "resource.h"
+#include "utils.h"
 
 #define WM_TRAY_ICON (WM_USER + 101)
 #define WM_MELLOW_AUDIO_EVENT (WM_APP + 201)
@@ -130,6 +135,61 @@ std::optional<double> FindDoubleArg(const flutter::EncodableMap* args,
   return std::nullopt;
 }
 
+std::string TrimAsciiWhitespace(const std::string& input) {
+  size_t start = 0;
+  while (start < input.size() &&
+         (input[start] == ' ' || input[start] == '\t' ||
+          input[start] == '\r' || input[start] == '\n')) {
+    ++start;
+  }
+  size_t end = input.size();
+  while (end > start &&
+         (input[end - 1] == ' ' || input[end - 1] == '\t' ||
+          input[end - 1] == '\r' || input[end - 1] == '\n')) {
+    --end;
+  }
+  return input.substr(start, end - start);
+}
+
+bool StartsWithIgnoreCase(const std::string& str, const char* prefix) {
+  const size_t prefix_len = strlen(prefix);
+  if (str.size() < prefix_len) return false;
+  for (size_t i = 0; i < prefix_len; ++i) {
+    const unsigned char c1 = static_cast<unsigned char>(str[i]);
+    const unsigned char c2 = static_cast<unsigned char>(prefix[i]);
+    if (std::tolower(c1) != std::tolower(c2)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool EndsWithIgnoreCaseW(const std::wstring& str, const wchar_t* suffix) {
+  const size_t suffix_len = wcslen(suffix);
+  if (str.size() < suffix_len) return false;
+  const size_t offset = str.size() - suffix_len;
+  for (size_t i = 0; i < suffix_len; ++i) {
+    if (towlower(str[offset + i]) != towlower(suffix[i])) {
+      return false;
+    }
+  }
+  return true;
+}
+
+bool IsValidHttpOrHttpsUrl(const std::string& url) {
+  if (url.empty()) return false;
+  if (!StartsWithIgnoreCase(url, "http://") &&
+      !StartsWithIgnoreCase(url, "https://")) {
+    return false;
+  }
+  for (const unsigned char ch : url) {
+    if (ch < 0x20 || ch == 0x7F || ch == '"' || ch == ' ') {
+      return false;
+    }
+  }
+  return true;
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -162,8 +222,11 @@ bool FlutterWindow::OnCreate() {
   SetupAppInstallerChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
-  flutter_controller_->engine()->SetNextFrameCallback([&]() {
-    this->Show();
+  flutter_controller_->engine()->SetNextFrameCallback([this]() {
+    HWND hwnd = this->GetHandle();
+    if (hwnd != nullptr && ::IsWindow(hwnd)) {
+      this->Show();
+    }
   });
 
   // Flutter can complete the first frame before the "show window" callback is
@@ -406,12 +469,82 @@ void FlutterWindow::UpdateWinRtSmtcMetadata(const std::string& title,
 }
 
 void FlutterWindow::UpdateWinRtSmtcPlaybackState(bool is_playing) {
+  if (floating_lyric_window_) {
+    floating_lyric_window_->SetPlaying(is_playing);
+  }
   InitWinRtSmtc();
   if (!smtc_) return;
   smtc_->put_IsEnabled(TRUE);
   smtc_->put_PlaybackStatus(
       is_playing ? ABI::Windows::Media::MediaPlaybackStatus_Playing
                  : ABI::Windows::Media::MediaPlaybackStatus_Paused);
+}
+
+void FlutterWindow::ApplyLockscreenLyricState() {
+  std::string display_title;
+  std::string display_artist;
+  if (lockscreen_lyric_enabled_ && !current_smtc_lyric_.empty()) {
+    display_title = current_smtc_lyric_;
+    display_artist = original_smtc_title_;
+    if (!original_smtc_artist_.empty()) {
+      display_artist = display_artist.empty()
+                           ? original_smtc_artist_
+                           : (display_artist + " - " + original_smtc_artist_);
+    }
+  } else {
+    if (original_smtc_title_.empty() && original_smtc_artist_.empty() &&
+        original_smtc_album_.empty()) {
+      return;
+    }
+    display_title = original_smtc_title_;
+    display_artist = original_smtc_artist_;
+  }
+
+  if (display_title == last_applied_smtc_title_ &&
+      display_artist == last_applied_smtc_artist_ &&
+      original_smtc_cover_url_ == last_smtc_cover_url_) {
+    return;
+  }
+  last_applied_smtc_title_ = display_title;
+  last_applied_smtc_artist_ = display_artist;
+  UpdateWinRtSmtcMetadata(display_title, display_artist, original_smtc_album_,
+                          original_smtc_cover_url_);
+}
+
+void FlutterWindow::HandleSmtcLyricUpdate(const flutter::EncodableMap* args,
+                                          const std::string& direct_lyric) {
+  std::string raw_lyric = direct_lyric;
+  if (raw_lyric.empty() && args) {
+    raw_lyric = FindStringArg(args, "lyric");
+    if (raw_lyric.empty()) {
+      raw_lyric = FindStringArg(args, "currentLine");
+    }
+  }
+  if (args) {
+    const auto enabled_opt = FindBoolArg(args, "enabled");
+    if (enabled_opt.has_value()) {
+      lockscreen_lyric_enabled_ = *enabled_opt;
+    } else {
+      const auto lock_opt = FindBoolArg(args, "lockscreenEnabled");
+      if (lock_opt.has_value()) {
+        lockscreen_lyric_enabled_ = *lock_opt;
+      }
+    }
+    if (original_smtc_title_.empty()) {
+      const std::string fallback_title = FindStringArg(args, "title");
+      if (!fallback_title.empty()) {
+        original_smtc_title_ = fallback_title;
+      }
+    }
+    if (original_smtc_artist_.empty()) {
+      const std::string fallback_artist = FindStringArg(args, "artist");
+      if (!fallback_artist.empty()) {
+        original_smtc_artist_ = fallback_artist;
+      }
+    }
+  }
+  current_smtc_lyric_ = TrimAsciiWhitespace(raw_lyric);
+  ApplyLockscreenLyricState();
 }
 
 void FlutterWindow::UpdateWinRtSmtcTimeline(int64_t position_ms,
@@ -454,8 +587,18 @@ void FlutterWindow::UpdateWinRtSmtcTimeline(int64_t position_ms,
 void FlutterWindow::ClearWinRtSmtc() {
   last_smtc_track_id_.clear();
   last_smtc_cover_url_.clear();
+  original_smtc_title_.clear();
+  original_smtc_artist_.clear();
+  original_smtc_album_.clear();
+  original_smtc_cover_url_.clear();
+  current_smtc_lyric_.clear();
+  last_applied_smtc_title_.clear();
+  last_applied_smtc_artist_.clear();
   last_smtc_position_ms_ = 0;
   last_smtc_duration_ms_ = 0;
+  if (floating_lyric_window_) {
+    floating_lyric_window_->SetPlaying(false);
+  }
   if (!smtc_) return;
   Microsoft::WRL::ComPtr<
       ABI::Windows::Media::ISystemMediaTransportControlsDisplayUpdater>
@@ -537,11 +680,18 @@ void FlutterWindow::SetupSmtcChannel() {
           if (track_changed) {
             last_smtc_track_id_ = track_id;
             last_smtc_position_ms_ = 0;
+            current_smtc_lyric_.clear();
           }
 
-          this->UpdateWinRtSmtcMetadata(
-              FindStringArg(args, "title"), FindStringArg(args, "artist"),
-              FindStringArg(args, "album"), FindStringArg(args, "coverUrl"));
+          original_smtc_title_ = FindStringArg(args, "title");
+          original_smtc_artist_ = FindStringArg(args, "artist");
+          original_smtc_album_ = FindStringArg(args, "album");
+          original_smtc_cover_url_ = FindStringArg(args, "coverUrl");
+          if (track_changed) {
+            last_applied_smtc_title_.clear();
+            last_applied_smtc_artist_.clear();
+          }
+          this->ApplyLockscreenLyricState();
 
           const auto duration_ms = FindInt64Arg(args, "durationMs");
           const auto position_ms = FindInt64Arg(args, "positionMs");
@@ -555,6 +705,17 @@ void FlutterWindow::SetupSmtcChannel() {
                                             last_smtc_duration_ms_);
             }
           }
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "updateLyricLine") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          std::string direct;
+          if (!args && call.arguments()) {
+            if (const auto* s = std::get_if<std::string>(call.arguments())) {
+              direct = *s;
+            }
+          }
+          this->HandleSmtcLyricUpdate(args, direct);
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "updatePlaybackState") {
           const auto* args =
@@ -831,6 +992,16 @@ void FlutterWindow::SetupFloatingLyricChannel() {
               "onClickThroughChanged",
               std::make_unique<flutter::EncodableValue>(args));
         }
+      },
+      [this](const std::string& action) {
+        if (floating_lyric_channel_) {
+          flutter::EncodableMap args;
+          args[flutter::EncodableValue("action")] =
+              flutter::EncodableValue(action);
+          floating_lyric_channel_->InvokeMethod(
+              "onOverlayAction",
+              std::make_unique<flutter::EncodableValue>(args));
+        }
       });
 
   floating_lyric_channel_ =
@@ -888,17 +1059,30 @@ void FlutterWindow::SetupFloatingLyricChannel() {
         } else if (call.method_name() == "isClickThrough") {
           result->Success(flutter::EncodableValue(this->is_click_through_));
         } else if (call.method_name() == "updateLyric") {
+          const std::string cur = FindStringArg(args, "currentLine");
+          const std::string next = FindStringArg(args, "nextLine");
+          const std::string title = FindStringArg(args, "title");
+          const std::string artist = FindStringArg(args, "artist");
           if (floating_lyric_window_) {
-            const std::string cur = FindStringArg(args, "currentLine");
-            const std::string next = FindStringArg(args, "nextLine");
-            const std::string title = FindStringArg(args, "title");
-            const std::string artist = FindStringArg(args, "artist");
             std::string info = title;
             if (!artist.empty()) {
               info = info.empty() ? artist : (info + " - " + artist);
             }
             floating_lyric_window_->UpdateLyric(
                 Utf8ToWide(cur), Utf8ToWide(next), Utf8ToWide(info));
+          }
+          if (original_smtc_title_.empty() && !title.empty()) {
+            original_smtc_title_ = title;
+          }
+          if (original_smtc_artist_.empty() && !artist.empty()) {
+            original_smtc_artist_ = artist;
+          }
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "setLockscreenLyricEnabled") {
+          const auto enabled = FindBoolArg(args, "enabled");
+          if (enabled.has_value()) {
+            lockscreen_lyric_enabled_ = *enabled;
+            ApplyLockscreenLyricState();
           }
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "setFontSize") {
@@ -1022,12 +1206,21 @@ void FlutterWindow::SetupWinAudioChannel() {
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "updateNowPlaying") {
           const std::string track_id = FindStringArg(args, "trackId");
-          if (!track_id.empty()) {
+          const bool track_changed =
+              !track_id.empty() && track_id != last_smtc_track_id_;
+          if (track_changed) {
             last_smtc_track_id_ = track_id;
+            current_smtc_lyric_.clear();
           }
-          this->UpdateWinRtSmtcMetadata(
-              FindStringArg(args, "title"), FindStringArg(args, "artist"),
-              FindStringArg(args, "album"), FindStringArg(args, "coverUrl"));
+          original_smtc_title_ = FindStringArg(args, "title");
+          original_smtc_artist_ = FindStringArg(args, "artist");
+          original_smtc_album_ = FindStringArg(args, "album");
+          original_smtc_cover_url_ = FindStringArg(args, "coverUrl");
+          if (track_changed) {
+            last_applied_smtc_title_.clear();
+            last_applied_smtc_artist_.clear();
+          }
+          this->ApplyLockscreenLyricState();
           const auto is_playing = FindBoolArg(args, "isPlaying");
           if (is_playing.has_value()) {
             this->UpdateWinRtSmtcPlaybackState(*is_playing);
@@ -1039,6 +1232,13 @@ void FlutterWindow::SetupWinAudioChannel() {
           }
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "updateLyricLine") {
+          std::string direct;
+          if (!args && call.arguments()) {
+            if (const auto* s = std::get_if<std::string>(call.arguments())) {
+              direct = *s;
+            }
+          }
+          this->HandleSmtcLyricUpdate(args, direct);
           result->Success(flutter::EncodableValue(true));
         } else if (call.method_name() == "clearNowPlaying") {
           this->ClearWinRtSmtc();
@@ -1073,6 +1273,9 @@ void FlutterWindow::DispatchPendingWinAudioEvents() {
         break;
       }
       case MellowWinAudioEngine::EventType::kPlayingChanged: {
+        if (floating_lyric_window_) {
+          floating_lyric_window_->SetPlaying(ev.bool_value);
+        }
         flutter::EncodableMap args;
         args[flutter::EncodableValue("isPlaying")] =
             flutter::EncodableValue(ev.bool_value);
@@ -1190,6 +1393,84 @@ void FlutterWindow::SetupWindowChannel() {
             result->Error("OPEN_FAILED", "无法启动目标文件",
                           flutter::EncodableValue());
           }
+        } else if (call.method_name() == "pickMusicDirectory") {
+          Microsoft::WRL::ComPtr<IFileOpenDialog> dialog;
+          HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                        CLSCTX_INPROC_SERVER,
+                                        IID_PPV_ARGS(&dialog));
+          if (hr == CO_E_NOTINITIALIZED) {
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+            hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                  CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dialog));
+          }
+          if (FAILED(hr) || !dialog) {
+            result->Error("DIALOG_INIT_FAILED", "无法初始化目录选择器",
+                          flutter::EncodableValue());
+            return;
+          }
+          FILEOPENDIALOGOPTIONS options = 0;
+          if (SUCCEEDED(dialog->GetOptions(&options))) {
+            dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST |
+                               FOS_FORCEFILESYSTEM);
+          }
+          dialog->SetTitle(L"选择本地音乐文件夹");
+          hr = dialog->Show(hwnd);
+          if (hr == HRESULT_FROM_WIN32(ERROR_CANCELLED)) {
+            result->Success(flutter::EncodableValue());
+            return;
+          }
+          if (FAILED(hr)) {
+            result->Error("DIALOG_SHOW_FAILED", "目录选择对话框打开失败",
+                          flutter::EncodableValue());
+            return;
+          }
+          Microsoft::WRL::ComPtr<IShellItem> item;
+          if (FAILED(dialog->GetResult(&item)) || !item) {
+            result->Success(flutter::EncodableValue());
+            return;
+          }
+          PWSTR psz_path = nullptr;
+          hr = item->GetDisplayName(SIGDN_FILESYSPATH, &psz_path);
+          if (SUCCEEDED(hr) && psz_path != nullptr) {
+            const std::string utf8_path = Utf8FromUtf16(psz_path);
+            ::CoTaskMemFree(psz_path);
+            result->Success(flutter::EncodableValue(utf8_path));
+          } else {
+            if (psz_path != nullptr) {
+              ::CoTaskMemFree(psz_path);
+            }
+            result->Success(flutter::EncodableValue());
+          }
+        } else if (call.method_name() == "startDrag") {
+          if (hwnd && ::IsWindow(hwnd)) {
+            ::ReleaseCapture();
+            ::SendMessageW(hwnd, WM_NCLBUTTONDOWN,
+                           static_cast<WPARAM>(HTCAPTION), 0);
+          }
+          result->Success(flutter::EncodableValue(true));
+        } else if (call.method_name() == "openUrl") {
+          std::string url = FindStringArg(args, "url");
+          if (url.empty() && call.arguments()) {
+            if (const auto* raw = std::get_if<std::string>(call.arguments())) {
+              url = *raw;
+            }
+          }
+          url = TrimAsciiWhitespace(url);
+          if (!IsValidHttpOrHttpsUrl(url)) {
+            result->Error("INVALID_URL", "仅允许通过浏览器打开 http/https 链接",
+                          flutter::EncodableValue());
+            return;
+          }
+          const std::wstring wide_url = Utf8ToWide(url);
+          HINSTANCE exec_res = ::ShellExecuteW(
+              nullptr, L"open", wide_url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+          if (reinterpret_cast<INT_PTR>(exec_res) > 32) {
+            result->Success(flutter::EncodableValue(true));
+          } else {
+            result->Error("OPEN_URL_FAILED", "无法唤起默认浏览器",
+                          flutter::EncodableValue());
+          }
         } else if (call.method_name() == "getAppVersion") {
           flutter::EncodableMap version_map;
           version_map[flutter::EncodableValue("versionName")] =
@@ -1213,9 +1494,9 @@ void FlutterWindow::SetupAppInstallerChannel() {
           &flutter::StandardMethodCodec::GetInstance());
 
   app_installer_channel_->SetMethodCallHandler(
-      [](const flutter::MethodCall<flutter::EncodableValue>& call,
-         std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
-             result) {
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
         if (call.method_name() == "getAppVersion") {
           flutter::EncodableMap version_map;
           version_map[flutter::EncodableValue("versionName")] =
@@ -1223,6 +1504,57 @@ void FlutterWindow::SetupAppInstallerChannel() {
           version_map[flutter::EncodableValue("versionCode")] =
               flutter::EncodableValue(static_cast<int64_t>(FLUTTER_VERSION_BUILD));
           result->Success(flutter::EncodableValue(version_map));
+        } else if (call.method_name() == "launchInstaller") {
+          const auto* args =
+              std::get_if<flutter::EncodableMap>(call.arguments());
+          std::string path = FindStringArg(args, "filePath");
+          if (path.empty()) {
+            path = FindStringArg(args, "path");
+          }
+          path = TrimAsciiWhitespace(path);
+          if (path.empty()) {
+            result->Error("INVALID_PATH", "安装器路径不能为空",
+                          flutter::EncodableValue());
+            return;
+          }
+          const std::wstring wide_path = Utf8ToWide(path);
+          const DWORD attrs = ::GetFileAttributesW(wide_path.c_str());
+          if (attrs == INVALID_FILE_ATTRIBUTES ||
+              (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            result->Error("FILE_NOT_FOUND", "安装器文件不存在",
+                          flutter::EncodableValue());
+            return;
+          }
+          if (!EndsWithIgnoreCaseW(wide_path, L".exe") &&
+              !EndsWithIgnoreCaseW(wide_path, L".msi")) {
+            result->Error("UNSUPPORTED_INSTALLER", "仅支持拉起 .exe / .msi 安装器",
+                          flutter::EncodableValue());
+            return;
+          }
+
+          SHELLEXECUTEINFOW sei = {};
+          sei.cbSize = sizeof(SHELLEXECUTEINFOW);
+          sei.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+          sei.hwnd = this->GetHandle();
+          sei.lpVerb = L"runas";
+          sei.lpFile = wide_path.c_str();
+          sei.lpParameters = nullptr;
+          sei.lpDirectory = nullptr;
+          sei.nShow = SW_SHOWNORMAL;
+
+          if (::ShellExecuteExW(&sei)) {
+            result->Success(flutter::EncodableValue(true));
+          } else {
+            const DWORD err = ::GetLastError();
+            if (err == ERROR_CANCELLED) {
+              result->Success(flutter::EncodableValue(false));
+            } else {
+              result->Error(
+                  "LAUNCH_FAILED",
+                  "启动安装器失败 (error=" + std::to_string(err) + ")",
+                  flutter::EncodableValue());
+            }
+          }
         } else {
           result->NotImplemented();
         }
@@ -1258,6 +1590,19 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     case WM_MELLOW_JS_SANDBOX_EVENT:
       DispatchPendingJsSandboxEvents();
       return 0;
+    case WM_MELLOW_BRING_TO_FRONT: {
+      if (::IsIconic(hwnd)) {
+        ::ShowWindow(hwnd, SW_RESTORE);
+      } else if (!::IsWindowVisible(hwnd)) {
+        ::ShowWindow(hwnd, SW_SHOW);
+      }
+      ::SetForegroundWindow(hwnd);
+      ::BringWindowToTop(hwnd);
+      if (floating_lyric_window_ && floating_lyric_window_->IsVisible()) {
+        floating_lyric_window_->EnsureTopMost();
+      }
+      return 0;
+    }
     case WM_APPCOMMAND: {
       short cmd = GET_APPCOMMAND_LPARAM(lparam);
       HandleAppCommand(cmd);

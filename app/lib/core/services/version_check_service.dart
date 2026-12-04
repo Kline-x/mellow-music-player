@@ -211,6 +211,9 @@ class VersionCheckService {
   @visibleForTesting
   bool isWindowsOverride = false;
 
+  @visibleForTesting
+  bool isIosOverride = false;
+
   /// 仅限单元测试显式放行空 SHA256 或自定义最小体积，正式环境严禁开启
   @visibleForTesting
   bool allowEmptySha256ForTest = false;
@@ -221,14 +224,23 @@ class VersionCheckService {
   @visibleForTesting
   Directory? downloadDirectoryOverride;
 
+  bool get _hasPlatformOverride =>
+      isAndroidOverride || isMacOsOverride || isWindowsOverride || isIosOverride;
+
   bool get isAndroidPlatform =>
-      isAndroidOverride || (!kIsWeb && Platform.isAndroid);
+      isAndroidOverride ||
+      (!_hasPlatformOverride && !kIsWeb && Platform.isAndroid);
 
   bool get isMacOsPlatform =>
-      isMacOsOverride || (!kIsWeb && Platform.isMacOS);
+      isMacOsOverride ||
+      (!_hasPlatformOverride && !kIsWeb && Platform.isMacOS);
 
   bool get isWindowsPlatform =>
-      isWindowsOverride || (!kIsWeb && Platform.isWindows);
+      isWindowsOverride ||
+      (!_hasPlatformOverride && !kIsWeb && Platform.isWindows);
+
+  bool get isIosPlatform =>
+      isIosOverride || (!_hasPlatformOverride && !kIsWeb && Platform.isIOS);
 
   /// 当前客户端基准版本号 (启动/检查时动态从原生通道同步，兜底对齐 pubspec.yaml)
   int currentVersionCode = 7;
@@ -260,11 +272,9 @@ class VersionCheckService {
 
   /// 第三方反代镜像列表（仅作为官方源直连失败时的后置备选，且产物受强 SHA256 校验保护）
   static const List<String> gitHubProxyMirrors = [
-    'https://ghproxy.net/',
-    'https://ghfast.top/',
     'https://gh-proxy.com/',
-    'https://mirror.ghproxy.com/',
-    'https://ghproxy.cc/',
+    'https://gh-proxy.org/',
+    'https://hk.gh-proxy.org/',
   ];
 
   /// 净化版本号字符串，仅保留安全字符 `[a-zA-Z0-9._+-]` 防止路径穿越或命令注入
@@ -431,12 +441,15 @@ class VersionCheckService {
     return remoteNormCode > localNormCode;
   }
 
-  /// 远程清单探测地址（优先官方 GitHub 直连与 jsDelivr，第三方反代仅做末位兜底）
+  /// 远程清单探测地址（首选官方 Release 最新已签发资产清单及其存活加速镜像，分支主清单作为末位兜底）
   static List<String> get manifestEndpoints => [
+        'https://github.com/$appRepo/releases/latest/download/version_manifest.json',
+        'https://gh-proxy.com/https://github.com/$appRepo/releases/latest/download/version_manifest.json',
+        'https://gh-proxy.org/https://github.com/$appRepo/releases/latest/download/version_manifest.json',
+        'https://hk.gh-proxy.org/https://github.com/$appRepo/releases/latest/download/version_manifest.json',
         'https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
         'https://cdn.jsdelivr.net/gh/$appRepo@main/version_manifest.json',
-        'https://ghproxy.net/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
-        'https://ghfast.top/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
+        'https://gh-proxy.com/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
       ];
 
   /// 检查是否有最新版本
@@ -492,6 +505,17 @@ class VersionCheckService {
           if (jsonMap != null) {
             networkSuccess = true;
             final info = AppVersionInfo.fromJson(jsonMap);
+            final platformInfo = _resolvePlatformInfo(info);
+            final platformSha = platformInfo?.sha256?.trim() ?? '';
+            final requiresSha = platformInfo != null &&
+                platformInfo.installMode != 'app_store' &&
+                !allowEmptySha256ForTest;
+            if (requiresSha && platformSha.isEmpty) {
+              debugPrint(
+                '[VersionCheckService] 节点 $endpoint 返回占位草稿清单（当前平台 sha256 为空），跳过并探测下一节点',
+              );
+              continue;
+            }
             if (isNewerVersion(info)) {
               return info;
             } else {
@@ -548,6 +572,18 @@ class VersionCheckService {
       return;
     }
 
+    if (isIosPlatform || _resolvePlatformInfo(info)?.installMode == 'browser') {
+      final platformInfo = _resolvePlatformInfo(info);
+      final targetUrl =
+          platformInfo?.storeUrl ?? platformInfo?.downloadUrl ?? info.downloadUrl;
+      final opened = await openReleaseInBrowser(url: targetUrl);
+      if (!opened) {
+        throw Exception('无法唤起系统浏览器打开下载页面');
+      }
+      onProgress(1.0, null);
+      return;
+    }
+
     if (Platform.isLinux) {
       await _downloadAndOpenLinuxPackage(
         info,
@@ -558,6 +594,54 @@ class VersionCheckService {
     }
 
     throw UnsupportedError('当前平台不支持应用内直装更新，请前往官方 Release 页面获取安装包');
+  }
+
+  /// 通过原生窗口通道（或桌面回退）在系统浏览器中打开指定链接或 GitHub Releases 页面
+  Future<bool> openReleaseInBrowser({
+    AppVersionInfo? info,
+    String? url,
+  }) async {
+    final platformInfo = info != null ? _resolvePlatformInfo(info) : null;
+    final rawTarget = (url != null && url.trim().isNotEmpty)
+        ? url.trim()
+        : (platformInfo?.storeUrl ??
+            platformInfo?.downloadUrl ??
+            info?.downloadUrl ??
+            'https://github.com/$appRepo/releases/latest');
+
+    final parsed = Uri.tryParse(rawTarget);
+    if (parsed == null ||
+        (parsed.scheme.toLowerCase() != 'http' &&
+            parsed.scheme.toLowerCase() != 'https')) {
+      debugPrint('[VersionCheckService] 拒绝打开非 http/https 链接: $rawTarget');
+      return false;
+    }
+
+    if (kIsWeb) return false;
+
+    try {
+      final res = await _windowChannel.invokeMethod<dynamic>('openUrl', {
+        'url': rawTarget,
+      });
+      if (res is bool) return res;
+      return true;
+    } on MissingPluginException {
+      if (Platform.isLinux) {
+        try {
+          final proc = await Process.run('xdg-open', [rawTarget], runInShell: false);
+          return proc.exitCode == 0;
+        } catch (_) {}
+      } else if (Platform.isMacOS) {
+        try {
+          final proc = await Process.run('open', [rawTarget], runInShell: false);
+          return proc.exitCode == 0;
+        } catch (_) {}
+      }
+      return false;
+    } catch (e) {
+      debugPrint('[VersionCheckService] openReleaseInBrowser 调用失败: $e');
+      return false;
+    }
   }
 
   Future<void> _downloadAndInstallAndroidApk(
@@ -589,17 +673,24 @@ class VersionCheckService {
       onProgress: onProgress,
       cancelToken: cancelToken,
     );
-    // 严禁 runInShell: true，防止恶意构造字符命令注入；采用 detached 模式脱离父进程
-    await Process.start(
-      saveFile.path,
-      [],
-      mode: ProcessStartMode.detached,
-      runInShell: false,
+    final launched = await _installerChannel.invokeMethod<dynamic>(
+      'launchInstaller',
+      {'filePath': saveFile.path},
     );
-    await _prepareExitForWindowsInstaller();
+    if (launched == true) {
+      await _prepareExitForWindowsInstaller();
+      return;
+    }
+    throw PlatformException(
+      code: 'INSTALL_CANCELLED',
+      message: '您已取消安装授权，可随时重试或通过浏览器下载安装包',
+    );
   }
 
-  /// Windows 拉起安装器后刷盘并准备退出信号，及时释放当前进程对 EXE/DLL 的文件锁
+  /// 主动请求退出当前应用（供 Windows 安装器或 macOS 拖拽覆盖后释放文件锁复用）
+  Future<void> requestAppExit() => _prepareExitForWindowsInstaller();
+
+  /// Windows/macOS 安装引导后刷盘并准备退出信号，及时释放当前进程对程序本体的文件锁
   Future<void> _prepareExitForWindowsInstaller() async {
     try {
       await StorageService.instance.flushShards();
@@ -614,8 +705,9 @@ class VersionCheckService {
 
     if (!kIsWeb &&
         !isWindowsOverride &&
+        !isMacOsOverride &&
         !Platform.environment.containsKey('FLUTTER_TEST') &&
-        Platform.isWindows) {
+        (Platform.isWindows || Platform.isMacOS)) {
       try {
         await const MethodChannel('com.kline.mellow_music/tray')
             .invokeMethod('setMinimizeToTray', {'enabled': false});
@@ -672,10 +764,11 @@ class VersionCheckService {
     if (isAndroidOverride) return info.platforms['android'];
     if (isMacOsOverride) return info.platforms['macos'];
     if (isWindowsOverride) return info.platforms['windows'];
+    if (isIosOverride) return info.platforms['ios'];
     return info.currentPlatformInfo;
   }
 
-  /// 统一安全流式下载与校验核心（带并发锁、无 Content-Length 进度/速率反馈及强 SHA256 校验）
+  /// 统一安全流式下载与校验核心（带并发锁、本地已校验包 0 流量缓存命中、无 Content-Length 进度反馈及强 SHA256 校验）
   Future<File> _downloadVerifiedPackage(
     AppVersionInfo info, {
     required String fileName,
@@ -712,6 +805,19 @@ class VersionCheckService {
       if ((expectedSha == null || expectedSha.isEmpty) &&
           !allowEmptySha256ForTest) {
         throw Exception('安全校验拒绝：版本清单缺少安装包 SHA256 校验摘要');
+      }
+
+      // 命中本地同名且完整通过 SHA256 校验的已下载安装包时，直接 0 流量秒装
+      if (await saveFile.exists()) {
+        final cachedErr = await verifyDownloadedFile(saveFile, platformInfo);
+        if (cachedErr == null) {
+          debugPrint('[VersionCheckService] 命中本地已校验安装包缓存，0 流量秒装: ${saveFile.path}');
+          onProgress(1.0, '本地缓存校验通过');
+          return saveFile;
+        }
+        try {
+          await saveFile.delete();
+        } catch (_) {}
       }
 
       // 并发轻量 GET 测速并对直连/反代候选节点按实测响应排序
@@ -919,7 +1025,7 @@ class VersionCheckService {
         downloadUrl:
             'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk',
         backupUrl:
-            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk',
+            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk',
         fileSize: 20938241,
         installMode: 'in_app_download',
       ),
@@ -927,7 +1033,7 @@ class VersionCheckService {
         downloadUrl:
             'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
         backupUrl:
-            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
+            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
         fileSize: 42100000,
         installMode: 'in_app_download',
       ),
@@ -935,7 +1041,7 @@ class VersionCheckService {
         downloadUrl:
             'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-macOS.dmg',
         backupUrl:
-            'https://ghproxy.net/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-macOS.dmg',
+            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-macOS.dmg',
         fileSize: 38200000,
         installMode: 'in_app_download',
       ),

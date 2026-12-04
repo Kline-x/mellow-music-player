@@ -108,9 +108,11 @@ void main() {
       final candidates =
           VersionCheckService.buildAcceleratedDownloadUrls(originalUrl);
 
-      // 断言生成了国内高速镜像代理节点，且原链接排在候选队列中
-      expect(candidates.any((u) => u.contains('ghproxy.net')), isTrue);
-      expect(candidates.any((u) => u.contains('ghfast.top')), isTrue);
+      // 断言生成了存活的高速镜像代理节点，且原链接排在候选队列首位
+      expect(candidates.first, originalUrl);
+      expect(candidates.any((u) => u.contains('gh-proxy.com')), isTrue);
+      expect(candidates.any((u) => u.contains('gh-proxy.org')), isTrue);
+      expect(candidates.any((u) => u.contains('hk.gh-proxy.org')), isTrue);
       expect(candidates.contains(originalUrl), isTrue);
 
       // 校验版本清单解析

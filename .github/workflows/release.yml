@@ -351,15 +351,19 @@ jobs:
           merge-multiple: true
 
       - name: Generate SHA256SUMS & Resolved Version Manifest
+        env:
+          RELEASE_TAG: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || '' }}
         run: |
           ls -lh release-assets
           (cd release-assets && sha256sum * > SHA256SUMS.txt)
           cat release-assets/SHA256SUMS.txt
           python3 - <<'PY'
+          from datetime import datetime, timezone
           import hashlib
           import json
           import os
           import re
+          import sys
 
           def file_sha256(path):
               h = hashlib.sha256()
@@ -372,26 +376,46 @@ jobs:
               pubspec = f.read()
           m = re.search(r'^version:\s*([0-9]+\.[0-9]+\.[0-9]+)\+([0-9]+)', pubspec, re.MULTILINE)
           pub_name, pub_code = m.group(1), int(m.group(2))
+          release_tag = (os.environ.get('RELEASE_TAG') or '').strip() or f'v{pub_name}'
 
           with open('version_manifest.json', 'r', encoding='utf-8') as f:
               manifest = json.load(f)
 
           manifest['versionName'] = pub_name
           manifest['versionCode'] = pub_code
+          manifest['publishDate'] = datetime.now(timezone.utc).strftime('%Y-%m-%d')
+          manifest.pop('_sha256Policy', None)
+
+          repo_base = f'https://github.com/Kline-x/mellow-music-player/releases/download/{release_tag}'
+          mirror_prefix = 'https://gh-proxy.com/'
           asset_map = {
-              'windows': 'Mellow-Music-Windows-x64-Setup.exe',
-              'macos': 'Mellow-Music-macOS.dmg',
-              'android': 'Mellow-Music-Android-arm64.apk',
-              'linux': 'Mellow-Music-Linux-amd64.deb',
+              'windows': ('Mellow-Music-Windows-x64-Setup.exe', 'in_app_download'),
+              'macos': ('Mellow-Music-macOS.dmg', 'in_app_download'),
+              'android': ('Mellow-Music-Android-arm64.apk', 'in_app_download'),
+              'linux': ('Mellow-Music-Linux-amd64.deb', 'in_app_download'),
+              'ios': ('Mellow-Music-iOS.ipa', 'browser'),
           }
           platforms = manifest.setdefault('platforms', {})
-          for key, filename in asset_map.items():
+          missing_assets = []
+          for key, (filename, default_mode) in asset_map.items():
               asset_path = os.path.join('release-assets', filename)
-              if os.path.isfile(asset_path):
-                  entry = platforms.setdefault(key, {})
-                  entry['sha256'] = file_sha256(asset_path)
-                  entry['fileSize'] = os.path.getsize(asset_path)
-                  entry.pop('sha256Placeholder', None)
+              if not os.path.isfile(asset_path):
+                  missing_assets.append(f'{key}:{filename}')
+                  continue
+              download_url = f'{repo_base}/{filename}'
+              entry = platforms.setdefault(key, {})
+              entry['downloadUrl'] = download_url
+              entry['backupUrl'] = f'{mirror_prefix}{download_url}'
+              entry['installMode'] = entry.get('installMode') or default_mode
+              if key == 'ios':
+                  entry['storeUrl'] = f'https://github.com/Kline-x/mellow-music-player/releases/tag/{release_tag}'
+              entry['sha256'] = file_sha256(asset_path)
+              entry['fileSize'] = os.path.getsize(asset_path)
+              entry.pop('sha256Placeholder', None)
+
+          if missing_assets:
+              print('ERROR: 缺少发版产物，无法生成完整全端清单:', missing_assets)
+              sys.exit(1)
 
           with open('release-assets/version_manifest.json', 'w', encoding='utf-8') as f:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
