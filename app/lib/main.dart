@@ -12,6 +12,7 @@ import 'core/audio/equalizer_manager.dart';
 import 'core/audio/player_backend.dart';
 import 'core/audio/web_audio_dsp_backend.dart';
 import 'core/storage/storage_service.dart';
+import 'core/services/remote_api_service.dart';
 import 'core/services/version_check_service.dart';
 import 'core/sources/lx_script_sandbox.dart';
 import 'core/window/desktop_floating_lyric_service.dart';
@@ -74,6 +75,8 @@ void main() async {
 
   // 首帧立即上屏后，后台异步非阻塞并行初始化非核心重量级服务，根除启动黑屏与卡顿
   Future.microtask(() async {
+    final isFlutterTest =
+        !kIsWeb && Platform.environment.containsKey('FLUTTER_TEST');
     try {
       await VersionCheckService.instance.syncCurrentVersionFromPlatform();
     } catch (e) {
@@ -86,15 +89,30 @@ void main() async {
       debugPrint('[Init] LxSourceEngine 初始化异常: $e');
     }
 
-    if (!kIsWeb &&
-        (defaultTargetPlatform == TargetPlatform.macOS ||
-            defaultTargetPlatform == TargetPlatform.windows ||
-            defaultTargetPlatform == TargetPlatform.linux)) {
+    if (!kIsWeb) {
+      // 全端（含 Android/iOS/Windows/macOS/Linux）初始化悬浮窗与锁屏歌词控制通道
       try {
         await DesktopFloatingLyricService.instance.init();
-        await DesktopTrayService.instance.init();
       } catch (e) {
-        debugPrint('[Init] 桌面辅助服务初始化异常: $e');
+        debugPrint('[Init] 悬浮与锁屏歌词服务初始化异常: $e');
+      }
+
+      if (defaultTargetPlatform == TargetPlatform.macOS ||
+          defaultTargetPlatform == TargetPlatform.windows ||
+          defaultTargetPlatform == TargetPlatform.linux) {
+        try {
+          await DesktopTrayService.instance.init();
+        } catch (e) {
+          debugPrint('[Init] 桌面托盘服务初始化异常: $e');
+        }
+      }
+
+      if (!isFlutterTest) {
+        try {
+          await RemoteApiService.instance.init();
+        } catch (e) {
+          debugPrint('[Init] 局域网控歌 API 服务初始化异常: $e');
+        }
       }
     }
   });
@@ -108,6 +126,28 @@ class MellowMusicApp extends StatefulWidget {
 }
 
 class _MellowMusicAppState extends State<MellowMusicApp> {
+  static const List<String> _fontFamilyFallback = <String>[
+    'PingFang SC',
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'Noto Sans CJK SC',
+    'sans-serif',
+  ];
+
+  static String? _resolvePlatformFontFamily(TargetPlatform platform) {
+    switch (platform) {
+      case TargetPlatform.macOS:
+      case TargetPlatform.iOS:
+        return 'PingFang SC';
+      case TargetPlatform.windows:
+        return 'Microsoft YaHei UI';
+      case TargetPlatform.android:
+      case TargetPlatform.linux:
+      case TargetPlatform.fuchsia:
+        return null;
+    }
+  }
+
   late final AppLifecycleListener _lifecycleListener;
 
   @override
@@ -123,6 +163,17 @@ class _MellowMusicAppState extends State<MellowMusicApp> {
         return AppExitResponse.exit;
       },
     );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!kIsWeb) {
+      try {
+        final player = context.read<AudioPlayerService>();
+        RemoteApiService.instance.attachAudioPlayer(player);
+      } catch (_) {}
+    }
   }
 
   @override
@@ -146,6 +197,7 @@ class _MellowMusicAppState extends State<MellowMusicApp> {
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
+    final platformFontFamily = _resolvePlatformFontFamily(defaultTargetPlatform);
 
     return MaterialApp(
       title: 'Mellow Music · 润音',
@@ -170,7 +222,8 @@ class _MellowMusicAppState extends State<MellowMusicApp> {
             systemNavigationBarIconBrightness: Brightness.dark,
           ),
         ),
-        fontFamily: 'PingFang SC',
+        fontFamily: platformFontFamily,
+        fontFamilyFallback: _fontFamilyFallback,
         useMaterial3: true,
       ),
       darkTheme: ThemeData(
@@ -191,7 +244,8 @@ class _MellowMusicAppState extends State<MellowMusicApp> {
             systemNavigationBarIconBrightness: Brightness.light,
           ),
         ),
-        fontFamily: 'PingFang SC',
+        fontFamily: platformFontFamily,
+        fontFamilyFallback: _fontFamilyFallback,
         useMaterial3: true,
       ),
       home: const AdaptiveScaffold(),

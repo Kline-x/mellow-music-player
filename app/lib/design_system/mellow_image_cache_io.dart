@@ -23,6 +23,7 @@ class MellowImageDiskCache {
   static HttpClient? _sharedHttpClient;
 
   static bool get isFlutterTestEnvironment {
+    if (kIsWeb) return false;
     try {
       return Platform.environment.containsKey('FLUTTER_TEST');
     } catch (_) {
@@ -30,8 +31,10 @@ class MellowImageDiskCache {
     }
   }
 
+  static String get _pathSeparator => kIsWeb ? '/' : Platform.pathSeparator;
+
   static Directory get _cacheDirectory => Directory(
-        '${Directory.systemTemp.path}${Platform.pathSeparator}mellow_cover_cache',
+        '${Directory.systemTemp.path}${_pathSeparator}mellow_cover_cache',
       );
 
   static String _cacheKeyFor(String url) {
@@ -40,7 +43,7 @@ class MellowImageDiskCache {
 
   static File _targetFileFor(String url) {
     return File(
-      '${_cacheDirectory.path}${Platform.pathSeparator}${_cacheKeyFor(url)}.img',
+      '${_cacheDirectory.path}$_pathSeparator${_cacheKeyFor(url)}.img',
     );
   }
 

@@ -6,6 +6,7 @@ import '../../../core/audio/track_model.dart';
 import '../../../core/sources/online_music_service.dart';
 import '../../../core/storage/storage_service.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
@@ -56,6 +57,11 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
   bool _showSuggestions = false;
   Timer? _debounceTimer;
 
+  // 播放异常 Toast 监听状态
+  AudioPlayerService? _playerService;
+  String? _lastShownNotice;
+  bool _isPageActive = true;
+
   static const List<String> _hotSearches = [
     '周杰伦',
     '陈奕迅',
@@ -79,7 +85,50 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _isPageActive = TickerMode.valuesOf(context).enabled;
+    try {
+      final player = context.read<AudioPlayerService>();
+      if (!identical(_playerService, player)) {
+        _playerService?.removeListener(_onPlayerNoticeChanged);
+        _playerService = player;
+        _lastShownNotice = player.playbackNotice;
+        player.addListener(_onPlayerNoticeChanged);
+      }
+    } on ProviderNotFoundException {
+      // 允许无 AudioPlayerService 的独立测试构建
+    } catch (_) {}
+  }
+
+  void _onPlayerNoticeChanged() {
+    final notice = _playerService?.playbackNotice;
+    if (notice == null || notice.isEmpty) {
+      _lastShownNotice = null;
+      return;
+    }
+    if (notice == _lastShownNotice || !_isPageActive || !mounted) {
+      return;
+    }
+    _lastShownNotice = notice;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || !_isPageActive) return;
+      final isErr = notice.contains('失败') ||
+          notice.contains('异常') ||
+          notice.contains('无可用') ||
+          notice.contains('屏蔽');
+      showMellowToast(
+        context,
+        notice,
+        icon: isErr ? Icons.error_outline_rounded : Icons.info_outline_rounded,
+        isError: isErr,
+      );
+    });
+  }
+
+  @override
   void dispose() {
+    _playerService?.removeListener(_onPlayerNoticeChanged);
     _debounceTimer?.cancel();
     _scrollController.removeListener(_onScroll);
     _scrollController.dispose();
@@ -117,6 +166,8 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
 
     setState(() {
       _showSuggestions = false;
+      _isLoadingSuggestions = false;
+      _suggestedTracks = [];
       _isLoading = true;
       _hasSearched = true;
       _currentQuery = clean;
@@ -272,10 +323,10 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
       _songPage = 1;
       _hasMoreSongs = true;
       _isLoadingMoreSongs = false;
-      _searchResults.clear();
-      _artistResults.clear();
-      _playlistResults.clear();
-      _suggestedTracks.clear();
+      _searchResults = [];
+      _artistResults = [];
+      _playlistResults = [];
+      _suggestedTracks = [];
       _showSuggestions = false;
       _isLoadingSuggestions = false;
       _isLoading = false;
@@ -286,15 +337,16 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
     _debounceTimer?.cancel();
     final query = text.trim();
     if (query.isEmpty) {
+      _searchToken++;
       setState(() {
         _suggestedTracks = [];
         _isLoadingSuggestions = false;
         _showSuggestions = false;
         _hasSearched = false;
         _currentQuery = '';
-        _searchResults.clear();
-        _artistResults.clear();
-        _playlistResults.clear();
+        _searchResults = [];
+        _artistResults = [];
+        _playlistResults = [];
       });
       return;
     }
@@ -661,7 +713,7 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
               final t = _searchResults[idx];
               return MobileTrackTile(
                 track: t,
-                onTap: () => player.playPlaylist(_searchResults, startIndex: idx),
+                onTap: () => player.playTrack(t),
               );
             },
           ),
@@ -1131,7 +1183,9 @@ class _MobileSearchPageState extends State<MobileSearchPage> {
                   GestureDetector(
                     behavior: HitTestBehavior.opaque,
                     onTap: () {
-                      player.playPlaylist([track, ..._suggestedTracks]);
+                      _focusNode.unfocus();
+                      setState(() => _showSuggestions = false);
+                      player.playTrack(track);
                     },
                     child: Container(
                       width: 32,

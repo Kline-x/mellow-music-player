@@ -37,6 +37,7 @@ class _DesktopDiscoverViewState extends State<DesktopDiscoverView> {
       ? List.from(mockArtistsProfiles)
       : [];
   bool _isLoadingContent = false;
+  bool _isStartingRoam = false;
 
   @override
   void initState() {
@@ -168,24 +169,63 @@ class _DesktopDiscoverViewState extends State<DesktopDiscoverView> {
                                   runSpacing: 10,
                                   children: [
                                     SoftButton(
-                                      label: '开启漫游播放',
-                                      icon: Icons.play_arrow_rounded,
+                                      label: _isStartingRoam ? '正在生成漫游...' : '开启漫游播放',
+                                      icon: _isStartingRoam
+                                          ? Icons.hourglass_top_rounded
+                                          : Icons.play_arrow_rounded,
                                       isActive: true,
                                       isPill: true,
                                       padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
-                                      onTap: () {
-                                        final dailyTracks = DailyRecommendService.instance.getDailyRecommendTracks(limit: 30);
-                                        if (dailyTracks.isNotEmpty) {
-                                          player.playPlaylist(dailyTracks, startIndex: 0);
-                                        } else if (player.playlist.isNotEmpty) {
-                                          player.playTrack(player.playlist[0]);
-                                        } else {
-                                          final pool = getAllKnownTracks();
-                                          if (pool.isNotEmpty) {
-                                            player.playPlaylist(pool, startIndex: 0);
-                                          }
-                                        }
-                                      },
+                                      onTap: _isStartingRoam
+                                          ? null
+                                          : () async {
+                                              final dailyService =
+                                                  DailyRecommendService.instance;
+                                              var dailyTracks = dailyService
+                                                  .getDailyRecommendTracks(
+                                                      limit: 30);
+                                              if (dailyTracks.isEmpty ||
+                                                  (!dailyService.hasTracks &&
+                                                      !AudioPlayerService
+                                                          .isRunningInTest)) {
+                                                setState(() =>
+                                                    _isStartingRoam = true);
+                                                try {
+                                                  final fetched =
+                                                      await dailyService
+                                                          .getDailyRecommendTracksAsync(
+                                                              limit: 30);
+                                                  if (fetched.isNotEmpty) {
+                                                    dailyTracks = fetched;
+                                                  }
+                                                } catch (_) {
+                                                } finally {
+                                                  if (mounted) {
+                                                    setState(() =>
+                                                        _isStartingRoam = false);
+                                                  }
+                                                }
+                                              }
+                                              if (!mounted) return;
+                                              if (dailyTracks.isNotEmpty) {
+                                                player.playPlaylist(
+                                                  dailyTracks,
+                                                  startIndex: 0,
+                                                );
+                                              } else if (player
+                                                  .playlist.isNotEmpty) {
+                                                player.playTrack(
+                                                    player.playlist[0]);
+                                              } else {
+                                                final pool = getAllKnownTracks();
+                                                if (pool.isNotEmpty) {
+                                                  player.playPlaylist(
+                                                    pool,
+                                                    startIndex: 0,
+                                                  );
+                                                }
+                                              }
+                                            },
                                     ),
                                     SoftButton(
                                       label: '查看完整推荐',

@@ -11,6 +11,7 @@ import '../../core/sources/online_music_service.dart';
 import '../../core/sources/scenario_playlist_service.dart';
 import '../../core/storage/storage_service.dart';
 import '../../core/sync/webdav_sync_service.dart';
+import '../../core/window/desktop_floating_lyric_service.dart';
 import '../../design_system/mellow_image.dart';
 import '../../design_system/mellow_logo.dart';
 import '../../design_system/mellow_toast.dart';
@@ -19,6 +20,7 @@ import '../../design_system/soft_card.dart';
 import '../../design_system/theme_provider.dart';
 import '../../design_system/tokens.dart';
 import '../common/modals.dart';
+import '../common/remote_api_settings_card.dart';
 import '../common/update_dialog.dart';
 import 'mobile_pages.dart';
 import 'widgets/mobile_profile_sheets.dart';
@@ -145,22 +147,25 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
     return ListenableBuilder(
       listenable: DailyRecommendService.instance,
       builder: (context, _) {
-        return ListView(
-          physics: const BouncingScrollPhysics(),
-          padding: EdgeInsets.fromLTRB(16, topPad, 16, bottomPad),
-          children: [
-            _buildHeader(context),
-            const SizedBox(height: 14),
-            _buildSearchPill(context),
-            const SizedBox(height: 20),
-            _buildKingKongSection(context),
-            const SizedBox(height: 18),
-            _buildPersonalFmEntry(context),
-            const SizedBox(height: 22),
-            _buildDailyRecommendSection(context),
-            const SizedBox(height: 26),
-            _buildCuratedPlaylistsSection(context),
-          ],
+        return _TopSafeFadeMask(
+          hasFloatingIsland: hasFloatingIsland,
+          child: ListView(
+            physics: const BouncingScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(16, topPad, 16, bottomPad),
+            children: [
+              _buildHeader(context),
+              const SizedBox(height: 14),
+              _buildSearchPill(context),
+              const SizedBox(height: 20),
+              _buildKingKongSection(context),
+              const SizedBox(height: 18),
+              _buildPersonalFmEntry(context),
+              const SizedBox(height: 22),
+              _buildDailyRecommendSection(context),
+              const SizedBox(height: 26),
+              _buildCuratedPlaylistsSection(context),
+            ],
+          ),
         );
       },
     );
@@ -224,24 +229,20 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
               GestureDetector(
                 key: const Key('discover_avatar_to_profile'),
                 onTap: () => MobileShellNavScope.maybeOf(context)?.switchTab?.call(3),
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(12),
-                  child: Container(
-                    width: 36,
-                    height: 36,
-                    decoration: BoxDecoration(
-                      border: Border.all(
-                        color: theme.accentColor.withValues(alpha: 0.3),
-                        width: 1.2,
-                      ),
-                      borderRadius: BorderRadius.circular(12),
+                child: Container(
+                  width: 36,
+                  height: 36,
+                  decoration: BoxDecoration(
+                    border: Border.all(
+                      color: theme.accentColor.withValues(alpha: 0.35),
+                      width: 1.2,
                     ),
-                    child: const MellowImage(
-                      url:
-                          'https://p2.music.126.net/cW3ZzXz8q3n2ZpE4I_pG2w==/109951165432654366.jpg',
-                      width: 36,
-                      height: 36,
-                    ),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: _MellowBuiltInAvatar(
+                    size: 36,
+                    borderRadius: BorderRadius.circular(11),
+                    iconSize: 19,
                   ),
                 ),
               ),
@@ -996,6 +997,7 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
         else
           SingleChildScrollView(
             scrollDirection: Axis.horizontal,
+            clipBehavior: Clip.none,
             physics: const BouncingScrollPhysics(),
             child: Row(
               children: List.generate(playlists.length, (idx) {
@@ -1237,9 +1239,11 @@ class _MobileExploreTabState extends State<MobileExploreTab>
     final bottomPad = mobileScrollBottomPadding(context);
     final topPad = hasFloatingIsland ? 42.0 : 12.0;
 
-    return CustomScrollView(
-      physics: const BouncingScrollPhysics(),
-      slivers: [
+    return _TopSafeFadeMask(
+      hasFloatingIsland: hasFloatingIsland,
+      child: CustomScrollView(
+        physics: const BouncingScrollPhysics(),
+        slivers: [
         SliverPadding(
           padding: EdgeInsets.fromLTRB(16, topPad, 16, 12),
           sliver: SliverToBoxAdapter(
@@ -1329,6 +1333,7 @@ class _MobileExploreTabState extends State<MobileExploreTab>
                 // 2. 风格流派横向选择器
                 SingleChildScrollView(
                   scrollDirection: Axis.horizontal,
+                  clipBehavior: Clip.none,
                   physics: const BouncingScrollPhysics(),
                   child: Row(
                     children: _tags.map((tag) {
@@ -1408,6 +1413,7 @@ class _MobileExploreTabState extends State<MobileExploreTab>
                   height: 98,
                   child: ListView.separated(
                     scrollDirection: Axis.horizontal,
+                    clipBehavior: Clip.none,
                     physics: const BouncingScrollPhysics(),
                     itemCount: ScenarioPlaylistService.presetScenarios.length,
                     separatorBuilder: (_, __) => const SizedBox(width: 10),
@@ -1777,6 +1783,7 @@ class _MobileExploreTabState extends State<MobileExploreTab>
             ),
           ),
       ],
+      ),
     );
   }
 }
@@ -1836,9 +1843,11 @@ class MobileLibraryTab extends StatelessWidget {
         playlists: p.importedPlaylists,
       ),
       builder: (context, data, _) {
-        return ListView(
-          physics: const BouncingScrollPhysics(),
-          padding: EdgeInsets.fromLTRB(16, topPad, 16, bottomPad),
+        return _TopSafeFadeMask(
+          hasFloatingIsland: hasFloatingIsland,
+          child: ListView(
+            physics: const BouncingScrollPhysics(),
+            padding: EdgeInsets.fromLTRB(16, topPad, 16, bottomPad),
           children: [
             Text(
               '我的音乐资料库',
@@ -2254,6 +2263,7 @@ class MobileLibraryTab extends StatelessWidget {
                   ),
                 ),
           ],
+        ),
         );
       },
     );
@@ -2297,21 +2307,23 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
     final topPad = hasFloatingIsland ? 42.0 : 16.0;
     final versionName = VersionCheckService().currentVersionName;
 
-    return ListView(
-      physics: const BouncingScrollPhysics(),
-      padding: EdgeInsets.fromLTRB(16, topPad, 16, bottomPad),
-      children: [
-        // 用户卡片（移除虚假 PRO 徽章，改为真实版本号徽标）
-        SoftCard(
-          padding: const EdgeInsets.all(20),
-          child: Row(
-            children: [
-              const MellowAvatar(
-                radius: 28,
-                url:
-                    'https://p2.music.126.net/L3cE6x8y2g6n7Q0o4w0z_g==/109951165123987114.jpg',
-              ),
-              const SizedBox(width: 14),
+    return _TopSafeFadeMask(
+      hasFloatingIsland: hasFloatingIsland,
+      child: ListView(
+        physics: const BouncingScrollPhysics(),
+        padding: EdgeInsets.fromLTRB(16, topPad, 16, bottomPad),
+        children: [
+          // 用户卡片（移除虚假 PRO 徽章，改为真实版本号徽标 + 内置高质感渐变音符头像）
+          SoftCard(
+            padding: const EdgeInsets.all(20),
+            child: Row(
+              children: [
+                _MellowBuiltInAvatar(
+                  size: 56,
+                  borderRadius: BorderRadius.circular(28),
+                  iconSize: 28,
+                ),
+                const SizedBox(width: 14),
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -2653,6 +2665,220 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
         ),
         const SizedBox(height: 16),
 
+        // 桌面与锁屏歌词控制面板
+        ListenableBuilder(
+          listenable: DesktopFloatingLyricService.instance,
+          builder: (context, _) {
+            final lyricService = DesktopFloatingLyricService.instance;
+            return SoftCard(
+              key: const Key('profile_floating_lyric_card'),
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      Text(
+                        '桌面与锁屏歌词',
+                        style: TextStyle(
+                          fontWeight: FontWeight.bold,
+                          fontSize: 14.5,
+                          color: theme.textPrimary,
+                        ),
+                      ),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                            horizontal: 8, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: theme.accentColor.withValues(alpha: 0.14),
+                          borderRadius: MellowRadii.borderPill,
+                        ),
+                        child: Text(
+                          '全端同步',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.bold,
+                            color: theme.accentColor,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '开启桌面悬浮歌词',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13.5,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '在系统桌面置顶显示双行悬浮歌词，支持微控切歌与拖拽定位',
+                              style: TextStyle(
+                                  fontSize: 11, color: theme.textMuted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch.adaptive(
+                        key: const Key('profile_floating_lyric_switch'),
+                        value: lyricService.isEnabled,
+                        activeThumbColor: theme.accentColor,
+                        onChanged: (val) => lyricService.setEnabled(val),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 18),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '锁定歌词触摸穿透',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13.5,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '锁定后悬浮歌词进入半透明模式，触摸手势直接穿透到底层应用',
+                              style: TextStyle(
+                                  fontSize: 11, color: theme.textMuted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch.adaptive(
+                        key: const Key('profile_floating_lyric_lock_switch'),
+                        value: lyricService.isLocked,
+                        activeThumbColor: theme.accentColor,
+                        onChanged: (val) => lyricService.setLocked(val),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 18),
+                  Wrap(
+                    alignment: WrapAlignment.spaceBetween,
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    spacing: 10,
+                    runSpacing: 8,
+                    children: [
+                      Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '悬浮歌词字号档位',
+                            style: TextStyle(
+                              fontWeight: FontWeight.w600,
+                              fontSize: 13.5,
+                              color: theme.textPrimary,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            '按场景调节桌面双行歌词大小',
+                            style: TextStyle(
+                                fontSize: 11, color: theme.textMuted),
+                          ),
+                        ],
+                      ),
+                      Wrap(
+                        spacing: 8,
+                        children: const [
+                          (id: 'normal', label: '标准'),
+                          (id: 'large', label: '放大'),
+                          (id: 'xlarge', label: '超大'),
+                        ].map((item) {
+                          final isSelected =
+                              lyricService.fontSizeLevel == item.id;
+                          return GestureDetector(
+                            onTap: () =>
+                                lyricService.setFontSizeLevel(item.id),
+                            child: Container(
+                              padding: const EdgeInsets.symmetric(
+                                  horizontal: 12, vertical: 6),
+                              decoration: BoxDecoration(
+                                color: isSelected
+                                    ? theme.accentColor
+                                    : theme.accentColor
+                                        .withValues(alpha: 0.08),
+                                borderRadius: MellowRadii.borderPill,
+                              ),
+                              child: Text(
+                                item.label,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: isSelected
+                                      ? FontWeight.bold
+                                      : FontWeight.normal,
+                                  color: isSelected
+                                      ? Colors.white
+                                      : theme.textPrimary,
+                                ),
+                              ),
+                            ),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                  ),
+                  const Divider(height: 18),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '开启锁屏与车载蓝牙实时歌词',
+                              style: TextStyle(
+                                fontWeight: FontWeight.w600,
+                                fontSize: 13.5,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 2),
+                            Text(
+                              '播放时同步推送当前歌词至锁屏媒体通知栏与车载蓝牙屏幕',
+                              style: TextStyle(
+                                  fontSize: 11, color: theme.textMuted),
+                            ),
+                          ],
+                        ),
+                      ),
+                      Switch.adaptive(
+                        key: const Key('profile_lockscreen_lyric_switch'),
+                        value: lyricService.lockscreenLyricEnabled,
+                        activeThumbColor: theme.accentColor,
+                        onChanged: (val) =>
+                            lyricService.setLockscreenLyricEnabled(val),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+        const SizedBox(height: 16),
+
+        // 局域网双轨控歌 HTTP API 配置面板
+        const RemoteApiSettingsCard(),
+        const SizedBox(height: 16),
+
         // 强调色选择
         SoftCard(
           padding: const EdgeInsets.all(16),
@@ -2845,6 +3071,135 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
           ),
         ),
       ],
+      ),
+    );
+  }
+}
+
+/// 顶部灵动岛区域滚动安全渐隐遮罩：避免列表内容滑入顶部灵动岛区时硬截断穿帮
+class _TopSafeFadeMask extends StatelessWidget {
+  final bool hasFloatingIsland;
+  final Widget child;
+
+  const _TopSafeFadeMask({
+    required this.hasFloatingIsland,
+    required this.child,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    if (!hasFloatingIsland) return child;
+    return ShaderMask(
+      shaderCallback: (bounds) {
+        if (bounds.height <= 48) {
+          return const LinearGradient(
+            colors: [Colors.black, Colors.black],
+          ).createShader(bounds);
+        }
+        final clearStop = (14.0 / bounds.height).clamp(0.01, 0.12);
+        final solidStop =
+            (40.0 / bounds.height).clamp(clearStop + 0.01, 0.20);
+        return LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: const [
+            Colors.transparent,
+            Colors.transparent,
+            Colors.black,
+            Colors.black,
+          ],
+          stops: [0.0, clearStop, solidStop, 1.0],
+        ).createShader(bounds);
+      },
+      blendMode: BlendMode.dstIn,
+      child: child,
+    );
+  }
+}
+
+/// 内置高质感渐变音符头像（彻底消除失效外链图片依赖，秒开零网络抖动）
+class _MellowBuiltInAvatar extends StatelessWidget {
+  final double size;
+  final BorderRadius borderRadius;
+  final double iconSize;
+
+  const _MellowBuiltInAvatar({
+    required this.size,
+    required this.borderRadius,
+    required this.iconSize,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final secondaryColor = Color.lerp(
+          theme.accentColor,
+          const Color(0xFF7C3AED),
+          0.52,
+        ) ??
+        theme.accentColor;
+
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: [
+            theme.accentColor,
+            secondaryColor,
+          ],
+        ),
+        borderRadius: borderRadius,
+        boxShadow: [
+          BoxShadow(
+            color: theme.accentColor.withValues(alpha: 0.28),
+            blurRadius: 10,
+            offset: const Offset(0, 3),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: borderRadius,
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            Positioned(
+              right: -size * 0.22,
+              bottom: -size * 0.22,
+              child: Container(
+                width: size * 0.78,
+                height: size * 0.78,
+                decoration: BoxDecoration(
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: Colors.white.withValues(alpha: 0.18),
+                    width: 1.5,
+                  ),
+                ),
+              ),
+            ),
+            Positioned(
+              left: size * 0.1,
+              top: size * 0.08,
+              child: Container(
+                width: size * 0.34,
+                height: size * 0.18,
+                decoration: BoxDecoration(
+                  borderRadius: MellowRadii.borderPill,
+                  color: Colors.white.withValues(alpha: 0.16),
+                ),
+              ),
+            ),
+            Icon(
+              Icons.music_note_rounded,
+              size: iconSize,
+              color: Colors.white.withValues(alpha: 0.96),
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

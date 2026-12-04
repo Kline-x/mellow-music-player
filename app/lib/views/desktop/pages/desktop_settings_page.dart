@@ -9,6 +9,7 @@ import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
+import '../../common/remote_api_settings_card.dart';
 import '../../common/update_dialog.dart';
 
 /// 10. 个性化设置中心 (SettingsView)
@@ -72,6 +73,8 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
     final theme = context.watch<ThemeProvider>();
     final isDark = theme.isDarkMode;
     final isWin = !kIsWeb && Platform.isWindows;
+    final isMac = !kIsWeb && Platform.isMacOS;
+    final shortcutLabel = isMac ? '⌘D' : 'Ctrl+D';
     final versionName = VersionCheckService().currentVersionName;
 
     return CustomScrollView(
@@ -225,64 +228,81 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
               ),
               const SizedBox(height: 16),
 
-              // 4. 系统托盘与常驻设置
-              SoftCard(
-                padding: const EdgeInsets.all(20),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Row(
-                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                      children: [
-                        Flexible(
-                          child: Text('系统托盘与常驻后台', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: theme.textPrimary)),
-                        ),
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
-                          decoration: BoxDecoration(
-                            color: theme.accentColor.withValues(alpha: 0.15),
-                            borderRadius: MellowRadii.borderPill,
+              // 4. 系统托盘与常驻设置（仅桌面原生端可见，Web 端自动隐藏）
+              if (!kIsWeb) ...[
+                SoftCard(
+                  padding: const EdgeInsets.all(20),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Row(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Flexible(
+                            child: Text('系统托盘与常驻后台', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: theme.textPrimary)),
                           ),
-                          child: Text('桌面原生集成', style: TextStyle(color: theme.accentColor, fontSize: 11, fontWeight: FontWeight.bold)),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 14),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('关闭主窗口时最小化至系统托盘', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
-                              const SizedBox(height: 4),
-                              Text('关闭主窗口时不退出程序，在系统状态栏/任务栏托盘保持后台静默播放与快捷播控菜单', style: TextStyle(fontSize: 12, color: theme.textMuted)),
-                            ],
+                          const SizedBox(width: 8),
+                          Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2.5),
+                            decoration: BoxDecoration(
+                              color: theme.accentColor.withValues(alpha: 0.15),
+                              borderRadius: MellowRadii.borderPill,
+                            ),
+                            child: Text('桌面原生集成', style: TextStyle(color: theme.accentColor, fontSize: 11, fontWeight: FontWeight.bold)),
                           ),
-                        ),
-                        Switch.adaptive(
-                          value: _minimizeToTray,
-                          activeThumbColor: theme.accentColor,
-                          onChanged: (val) async {
-                            setState(() {
-                              _minimizeToTray = val;
-                            });
-                            await WindowsTrayService.instance.setMinimizeToTray(val);
-                          },
-                        ),
-                      ],
-                    ),
-                  ],
+                        ],
+                      ),
+                      const SizedBox(height: 14),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text('关闭主窗口时最小化至系统托盘', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
+                                const SizedBox(height: 4),
+                                Text('关闭主窗口时不退出程序，在系统状态栏/任务栏托盘保持后台静默播放与快捷播控菜单', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                              ],
+                            ),
+                          ),
+                          Switch.adaptive(
+                            value: _minimizeToTray,
+                            activeThumbColor: theme.accentColor,
+                            onChanged: (val) async {
+                              setState(() {
+                                _minimizeToTray = val;
+                              });
+                              await WindowsTrayService.instance.setMinimizeToTray(val);
+                            },
+                          ),
+                        ],
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(height: 16),
+                const SizedBox(height: 16),
+              ],
 
               // 5. 桌面悬浮动效歌词与系统级穿透置顶
               ListenableBuilder(
                 listenable: DesktopFloatingLyricService.instance,
                 builder: (context, _) {
                   final lyricService = DesktopFloatingLyricService.instance;
+                  final platformBadge = isWin
+                      ? 'Win32 原生置顶 / 穿透'
+                      : (isMac ? 'macOS NSPanel 原生置顶/穿透' : '桌面动效视窗');
+                  final pinTechHint = isWin
+                      ? ' (Win32 HWND_TOPMOST)'
+                      : (isMac ? ' (macOS NSWindow.floating)' : '');
+                  final clickThroughTechHint = isWin
+                      ? ' (Win32 WS_EX_TRANSPARENT)'
+                      : (isMac ? ' (macOS NSPanel.ignoresMouseEvents)' : '');
+                  final lockscreenHint = isMac
+                      ? '播放时同步推送当前歌词至 macOS 控制中心与锁屏媒体卡片'
+                      : (isWin
+                          ? '播放时同步推送当前歌词至 Windows 系统媒体控制中心 (SMTC)'
+                          : '播放时同步推送当前歌词至系统媒体中心与锁屏控制栏');
+
                   return SoftCard(
                     padding: const EdgeInsets.all(20),
                     child: Column(
@@ -302,7 +322,7 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                                 borderRadius: MellowRadii.borderPill,
                               ),
                               child: Text(
-                                isWin ? 'Win32 原生置顶 / 穿透' : '桌面动效视窗',
+                                platformBadge,
                                 style: TextStyle(color: theme.accentColor, fontSize: 11, fontWeight: FontWeight.bold),
                               ),
                             ),
@@ -317,7 +337,7 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                                 children: [
                                   Text('开启桌面悬浮动效歌词', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
                                   const SizedBox(height: 4),
-                                  Text('在桌面上浮动显示现代柔光质感双行歌词，支持鼠标拖拽与微控手柄 (Ctrl+D)', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                                  Text('在桌面上浮动显示现代柔光质感双行歌词，支持鼠标拖拽与微控手柄 ($shortcutLabel)', style: TextStyle(fontSize: 12, color: theme.textMuted)),
                                 ],
                               ),
                             ),
@@ -335,39 +355,62 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                               child: Column(
                                 crossAxisAlignment: CrossAxisAlignment.start,
                                 children: [
-                                  Text('主窗口始终置顶 (Always on Top)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
+                                  Text('锁屏与系统媒体中心实时歌词', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
                                   const SizedBox(height: 4),
-                                  Text('固定播放器窗口于屏幕最上层显示，避免被其他程序遮挡${isWin ? ' (Win32 HWND_TOPMOST)' : ''}', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                                  Text(lockscreenHint, style: TextStyle(fontSize: 12, color: theme.textMuted)),
                                 ],
                               ),
                             ),
                             Switch.adaptive(
-                              value: lyricService.isAlwaysOnTop,
+                              key: const Key('desktop_lockscreen_lyric_switch'),
+                              value: lyricService.lockscreenLyricEnabled,
                               activeThumbColor: theme.accentColor,
-                              onChanged: (val) => lyricService.setAlwaysOnTop(val),
+                              onChanged: (val) => lyricService.setLockscreenLyricEnabled(val),
                             ),
                           ],
                         ),
-                        const Divider(height: 20),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text('锁定歌词与鼠标点击穿透 (Click-Through)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
-                                  const SizedBox(height: 4),
-                                  Text('锁定后歌词小组件进入半透明状态，鼠标点击直接透传到底层游戏或网页 (Win32 WS_EX_TRANSPARENT)', style: TextStyle(fontSize: 12, color: theme.textMuted)),
-                                ],
+                        if (!kIsWeb) ...[
+                          const Divider(height: 20),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('主窗口始终置顶 (Always on Top)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
+                                    const SizedBox(height: 4),
+                                    Text('固定播放器窗口于屏幕最上层显示，避免被其他程序遮挡$pinTechHint', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                                  ],
+                                ),
                               ),
-                            ),
-                            Switch.adaptive(
-                              value: lyricService.isLocked,
-                              activeThumbColor: theme.accentColor,
-                              onChanged: (val) => lyricService.setLocked(val),
-                            ),
-                          ],
-                        ),
+                              Switch.adaptive(
+                                value: lyricService.isAlwaysOnTop,
+                                activeThumbColor: theme.accentColor,
+                                onChanged: (val) => lyricService.setAlwaysOnTop(val),
+                              ),
+                            ],
+                          ),
+                          const Divider(height: 20),
+                          Row(
+                            children: [
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('锁定歌词与鼠标点击穿透 (Click-Through)', style: TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: theme.textPrimary)),
+                                    const SizedBox(height: 4),
+                                    Text('锁定后歌词小组件进入半透明状态，鼠标点击直接透传到底层游戏或网页$clickThroughTechHint', style: TextStyle(fontSize: 12, color: theme.textMuted)),
+                                  ],
+                                ),
+                              ),
+                              Switch.adaptive(
+                                value: lyricService.isLocked,
+                                activeThumbColor: theme.accentColor,
+                                onChanged: (val) => lyricService.setLocked(val),
+                              ),
+                            ],
+                          ),
+                        ],
                         const Divider(height: 20),
                         Wrap(
                           alignment: WrapAlignment.spaceBetween,
@@ -448,8 +491,8 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                       runSpacing: 8,
                       children: [
                         _buildShortcutChip('空格 Space', '播放 / 暂停', theme),
-                        _buildShortcutChip('⌘/Ctrl + K', '全网即时搜索', theme),
-                        _buildShortcutChip('⌘/Ctrl + D', '桌面悬浮歌词', theme),
+                        _buildShortcutChip(isMac ? '⌘ + K' : 'Ctrl + K', '全网即时搜索', theme),
+                        _buildShortcutChip(isMac ? '⌘ + D' : 'Ctrl + D', '桌面悬浮歌词', theme),
                         _buildShortcutChip('← / →', '快退 / 快进 5 秒', theme),
                         _buildShortcutChip('↑ / ↓', '音量微调 ±5%', theme),
                         _buildShortcutChip('M', '一键静音切换', theme),
@@ -514,6 +557,10 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                   ],
                 ),
               ),
+              const SizedBox(height: 16),
+
+              // 8. 局域网双轨控歌 HTTP API 服务卡片
+              const RemoteApiSettingsCard(),
             ]),
           ),
         ),
