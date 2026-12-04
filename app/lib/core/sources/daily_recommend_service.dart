@@ -12,7 +12,7 @@ class DailyRecommendService extends ChangeNotifier {
   DailyRecommendService._internal() {
     _loadFromLocalCache();
     _scheduleNextDailyReset();
-    if (!Platform.environment.containsKey('FLUTTER_TEST')) {
+    if (!(!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST'))) {
       // 启动时后台非阻塞预热今日推荐
       Future.microtask(() => getDailyRecommendTracksAsync());
     }
@@ -56,7 +56,7 @@ class DailyRecommendService extends ChangeNotifier {
   /// 安排下一个早晨 06:00 的自动重置定时器 (解决用户挂机跨 06:00 不自动刷新的痛点)
   void _scheduleNextDailyReset() {
     _midnightResetTimer?.cancel();
-    if (Platform.environment.containsKey('FLUTTER_TEST')) {
+    if (!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) {
       return; // 离线单测模式下避免挂起跨日定时器，确保测试框架安全释放
     }
     final now = DateTime.now();
@@ -176,7 +176,8 @@ class DailyRecommendService extends ChangeNotifier {
       return _cachedTracks.take(limit).toList();
     }
     // 若当日尚无有效缓存，优先触发后台非阻塞异步抓取（避免在 build() 期间同步 notifyListeners）
-    if (!Platform.environment.containsKey('FLUTTER_TEST') && !_isLoading) {
+    if (!(!kIsWeb && Platform.environment.containsKey('FLUTTER_TEST')) &&
+        !_isLoading) {
       Future.microtask(() => getDailyRecommendTracksAsync(limit: limit));
     }
     if (_cachedTracks.isNotEmpty) {

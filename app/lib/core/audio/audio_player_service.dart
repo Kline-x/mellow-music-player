@@ -97,8 +97,25 @@ class AudioPlayerService extends ChangeNotifier {
   Duration _lastNotifiedPosition = Duration.zero;
   String? _activeLyricTrackId;
   int _activeLyricIndex = -1;
+  bool _isLoadingLyrics = false;
+  String? _loadingLyricsTrackId;
+  int _lyricRequestGeneration = 0;
   bool _isDisposed = false;
   bool get isDisposed => _isDisposed;
+
+  /// 当前曲目是否正在异步加载歌词中
+  bool get isLoadingLyrics => _isLoadingLyrics;
+
+  void _setLyricsLoading(bool loading, {String? trackId}) {
+    if (_isDisposed) return;
+    final nextTrackId = loading ? trackId : null;
+    if (_isLoadingLyrics == loading && _loadingLyricsTrackId == nextTrackId) {
+      return;
+    }
+    _isLoadingLyrics = loading;
+    _loadingLyricsTrackId = nextTrackId;
+    notifyListeners();
+  }
 
   bool get _usesSystemMediaVolumeOnly {
     if (kIsWeb) return false;
@@ -150,6 +167,9 @@ class AudioPlayerService extends ChangeNotifier {
   AudioQuality? _actualQuality;
   AudioQuality? get actualQuality => _actualQuality;
   String get actualQualityLabel {
+    if (currentTrack?.isPreview == true) {
+      return 'AAC · 试听';
+    }
     if (_actualQuality != null) {
       switch (_actualQuality!) {
         case AudioQuality.flac24bit:
@@ -295,6 +315,17 @@ class AudioPlayerService extends ChangeNotifier {
     _initAudioListeners();
     _initEqualizerListener();
     _initSmtc();
+    DesktopFloatingLyricService.instance.attachPlaybackController(
+      owner: this,
+      onPrevious: previous,
+      onTogglePlay: togglePlay,
+      onNext: next,
+      onLockscreenLyricEnabledChanged: (_) {
+        if (_isDisposed) return;
+        _syncActiveLyricLine(_position, force: true);
+        _syncNowPlayingMetadata(_isPlaying);
+      },
+    );
     WindowsTrayService.instance.init();
   }
 
@@ -816,8 +847,23 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   void _loadLyricIfNeed(Track track, {bool force = false}) {
-    final session = _playSessionId;
-    final cancelToken = _activeResolveCancelToken;
+    unawaited(_loadLyricAsync(track, force: force));
+  }
+
+  /// 强制重新拉取当前播放曲目歌词（跳过歌词内存缓存）
+  Future<void> reloadCurrentTrackLyrics() async {
+    if (_isDisposed) return;
+    final track = currentTrack;
+    if (track == null) return;
+    await _loadLyricAsync(track, force: true, forceRefreshCache: true);
+  }
+
+  Future<void> _loadLyricAsync(
+    Track track, {
+    bool force = false,
+    bool forceRefreshCache = false,
+  }) async {
+    if (_isDisposed) return;
     // 若歌词为空、或强制刷新、或当前歌词行数过少 (<= 10 行疑似预设 Mock 短词)、或包含假词特征，在正式环境下无条件向全网高可用歌词引擎发起实时检索
     final hasMockSignature = track.lyrics.any((l) =>
         l.text.contains('Mellow 官方声学工坊') ||
@@ -827,30 +873,57 @@ class AudioPlayerService extends ChangeNotifier {
         track.lyrics.isEmpty ||
         hasMockSignature ||
         (!isRunningInTest && track.lyrics.length <= 10);
-    if (shouldFetch) {
-      OnlineMusicService.fetchTrackLyric(
+    if (!shouldFetch) {
+      if (_isLoadingLyrics && _loadingLyricsTrackId != track.id) {
+        _lyricRequestGeneration++;
+        _setLyricsLoading(false);
+      }
+      return;
+    }
+
+    final session = _playSessionId;
+    final cancelToken = _activeResolveCancelToken;
+    final reqGen = ++_lyricRequestGeneration;
+    _setLyricsLoading(true, trackId: track.id);
+
+    try {
+      final lyrics = await OnlineMusicService.fetchTrackLyric(
         track.id,
         title: track.title,
         artist: track.artist,
         expectedDuration: track.duration,
         cancelToken: cancelToken,
-      ).then((lyrics) {
-        if (_isDisposed || session != _playSessionId) return;
-        if (lyrics.isNotEmpty &&
-            (lyrics.length > track.lyrics.length || force || hasMockSignature)) {
-          final idx = _playlist.indexWhere((t) => t.id == track.id);
-          if (idx != -1) {
-            _playlist[idx] = _playlist[idx].copyWith(lyrics: lyrics);
-            if (currentTrack?.id == track.id) {
-              _syncActiveLyricLine(_position, force: true);
-            }
-            notifyListeners();
-          }
+        forceRefresh: forceRefreshCache,
+      );
+      if (_isDisposed || session != _playSessionId) return;
+
+      final idx = _playlist.indexWhere((t) => t.id == track.id);
+      final currentLyrics = idx != -1 ? _playlist[idx].lyrics : track.lyrics;
+      final canOverwriteWithFetched = lyrics.isNotEmpty &&
+          (lyrics.length > currentLyrics.length ||
+              forceRefreshCache ||
+              hasMockSignature ||
+              (force && currentLyrics.length <= 10));
+      if (canOverwriteWithFetched && idx != -1) {
+        _playlist[idx] = _playlist[idx].copyWith(lyrics: lyrics);
+        if (currentTrack?.id == track.id) {
+          _syncActiveLyricLine(_position, force: true);
         }
-      }).catchError((Object e) {
-        if (e is DioException && e.type == DioExceptionType.cancel) return;
-        debugPrint('[AudioPlayerService] 异步拉取歌词异常: $e');
-      });
+      }
+      if (reqGen == _lyricRequestGeneration) {
+        _isLoadingLyrics = false;
+        _loadingLyricsTrackId = null;
+      }
+      notifyListeners();
+    } catch (e) {
+      if (e is DioException && e.type == DioExceptionType.cancel) return;
+      debugPrint('[AudioPlayerService] 异步拉取歌词异常: $e');
+    } finally {
+      if (!_isDisposed &&
+          reqGen == _lyricRequestGeneration &&
+          _isLoadingLyrics) {
+        _setLyricsLoading(false);
+      }
     }
   }
 
@@ -896,12 +969,21 @@ class AudioPlayerService extends ChangeNotifier {
   void _syncActiveLyricLine(Duration pos, {bool force = false}) {
     if (_isDisposed) return;
     final target = currentTrack;
+    final lockscreenEnabled =
+        DesktopFloatingLyricService.instance.lockscreenLyricEnabled;
+
     if (target == null || target.lyrics.isEmpty) {
       if (force || _activeLyricTrackId != target?.id || _activeLyricIndex != -1) {
         _activeLyricTrackId = target?.id;
         _activeLyricIndex = -1;
         currentLyricLineListenable.value = '';
         unawaited(_backend.updateLyricLine(''));
+        unawaited(WindowsSmtcService.instance.updateLyricLine(
+          '',
+          nextLine: '',
+          lockscreenEnabled: lockscreenEnabled,
+          track: target,
+        ));
         DesktopFloatingLyricService.instance.updateLyric(
           currentLine: '',
           nextLine: '',
@@ -931,7 +1013,15 @@ class AudioPlayerService extends ChangeNotifier {
         (nextIdx >= 0 && nextIdx < target.lyrics.length) ? target.lyrics[nextIdx].text : '';
 
     currentLyricLineListenable.value = currentLine;
-    unawaited(_backend.updateLyricLine(currentLine));
+    final pushedLockscreenLine = lockscreenEnabled ? currentLine : '';
+    final pushedLockscreenNext = lockscreenEnabled ? nextLine : '';
+    unawaited(_backend.updateLyricLine(pushedLockscreenLine));
+    unawaited(WindowsSmtcService.instance.updateLyricLine(
+      pushedLockscreenLine,
+      nextLine: pushedLockscreenNext,
+      lockscreenEnabled: lockscreenEnabled,
+      track: target,
+    ));
     DesktopFloatingLyricService.instance.updateLyric(
       currentLine: currentLine,
       nextLine: nextLine,
@@ -954,7 +1044,7 @@ class AudioPlayerService extends ChangeNotifier {
       }
     }
     _position = Duration.zero;
-    _duration = Duration.zero;
+    _duration = target.duration;
     _lastNotifiedPosition = Duration.zero;
     positionListenable.value = Duration.zero;
     _currentLoadedTrackId = null;
@@ -1011,6 +1101,7 @@ class AudioPlayerService extends ChangeNotifier {
     WindowsTrayService.instance.updateTooltip(track);
     _syncNowPlayingMetadata(true, overrideTrack: track);
     unawaited(_executeRealPlay(track));
+    _loadLyricIfNeed(track);
     notifyListeners();
   }
 
@@ -1019,6 +1110,9 @@ class AudioPlayerService extends ChangeNotifier {
       _playSessionId++;
       _transitioningSessionId = null;
     });
+    _lyricRequestGeneration++;
+    _isLoadingLyrics = false;
+    _loadingLyricsTrackId = null;
     _cancelActiveResolve('用户暂停播放');
     _autoSkipTimer?.cancel();
     _isPlaying = false;
@@ -1147,14 +1241,21 @@ class AudioPlayerService extends ChangeNotifier {
     final activeSource = stream.actualSource.isNotEmpty
         ? stream.actualSource
         : _inferSourceFromUrl(safeUrl, track.source);
+    final isResolvedFullSource = !isItunesPreview &&
+        !stream.isPreview &&
+        !safeUrl.startsWith('memory://');
+    final idx = _playlist.indexWhere((t) => t.id == track.id);
+    final existingLyrics = idx != -1 ? _playlist[idx].lyrics : const <LyricLine>[];
+    final latestLyrics =
+        existingLyrics.isNotEmpty ? existingLyrics : track.lyrics;
     final activeTrack = track.copyWith(
       audioUrl: safeUrl,
       source: activeSource,
-      isPreview: isItunesPreview || track.isPreview,
+      isPreview: isResolvedFullSource ? false : (isItunesPreview || track.isPreview),
+      lyrics: latestLyrics,
     );
     _actualQuality = stream.actualQuality;
 
-    final idx = _playlist.indexWhere((t) => t.id == track.id);
     if (idx != -1) {
       _playlist[idx] = activeTrack;
     }
@@ -1174,7 +1275,6 @@ class AudioPlayerService extends ChangeNotifier {
         _position = cappedPos;
         _lastNotifiedPosition = cappedPos;
         positionListenable.value = cappedPos;
-        _syncActiveLyricLine(cappedPos, force: true);
       }
     }
 
@@ -1194,6 +1294,7 @@ class AudioPlayerService extends ChangeNotifier {
     if (_isDisposed || session != _playSessionId) return false;
 
     _syncAudioEffectsToBackend();
+    _syncActiveLyricLine(_position, force: true);
     _syncNowPlayingMetadata(true, overrideTrack: activeTrack);
     WindowsTrayService.instance.updateTooltip(activeTrack);
     _persistQueueSnapshot();
@@ -1277,6 +1378,7 @@ class AudioPlayerService extends ChangeNotifier {
             url: 'memory://inmemory/${track.id}.mp3',
             actualSource: track.source,
             actualQuality: LxSourceEngine.instance.preferredQuality,
+            isPreview: track.isPreview,
           ),
           session,
         );
@@ -1464,12 +1566,20 @@ class AudioPlayerService extends ChangeNotifier {
             newSource.contains('itunes') ||
             safeNewUrl.contains('mzstatic.com') ||
             safeNewUrl.contains('apple.com');
+        final idx = _playlist.indexWhere((t) => t.id == track.id);
+        final existingLyrics = idx != -1
+            ? _playlist[idx].lyrics
+            : ((isCurrent && _playlist.isNotEmpty && _currentIndex < _playlist.length)
+                ? _playlist[_currentIndex].lyrics
+                : const <LyricLine>[]);
+        final latestLyrics =
+            existingLyrics.isNotEmpty ? existingLyrics : track.lyrics;
         final updated = track.copyWith(
           source: resolved.actualSource.isNotEmpty ? resolved.actualSource : newSource,
           audioUrl: safeNewUrl,
           isPreview: isItunesPreview,
+          lyrics: latestLyrics,
         );
-        final idx = _playlist.indexWhere((t) => t.id == track.id);
         if (idx != -1) {
           _playlist[idx] = updated;
         }
@@ -1506,7 +1616,7 @@ class AudioPlayerService extends ChangeNotifier {
         _persistQueueSnapshot();
         _setPlaybackNotice('已成功切换至【${formatSourceDisplayName(newSource)}】音源播放', autoDismissSeconds: 3);
         notifyListeners();
-        _loadLyricIfNeed(updated, force: true);
+        _loadLyricIfNeed(updated, force: latestLyrics.isEmpty);
         return true;
       }
     } catch (e) {
@@ -1988,6 +2098,7 @@ class AudioPlayerService extends ChangeNotifier {
       if (wasPlaying) {
         _startTrackAtCurrentIndex();
       } else {
+        _duration = _playlist[_currentIndex].duration;
         unawaited(_backend.pause());
         _syncActiveLyricLine(Duration.zero, force: true);
         _syncNowPlayingMetadata(false);
@@ -2015,6 +2126,9 @@ class AudioPlayerService extends ChangeNotifier {
     _shuffleCursor = -1;
     _activeLyricTrackId = null;
     _activeLyricIndex = -1;
+    _lyricRequestGeneration++;
+    _isLoadingLyrics = false;
+    _loadingLyricsTrackId = null;
     currentLyricLineListenable.value = '';
     pause();
     WindowsSmtcService.instance.clear();
@@ -2214,6 +2328,7 @@ class AudioPlayerService extends ChangeNotifier {
         ..clear()
         ..addAll(sanitized);
       _currentIndex = savedIndex.clamp(0, _playlist.length - 1).toInt();
+      _duration = _playlist[_currentIndex].duration;
       _isPlaying = false;
       _currentLoadedTrackId = null;
 
@@ -2293,6 +2408,10 @@ class AudioPlayerService extends ChangeNotifier {
     }
     _preResolvedTrackKey = null;
     _pendingRestorePosition = null;
+    _lyricRequestGeneration++;
+    _isLoadingLyrics = false;
+    _loadingLyricsTrackId = null;
+    DesktopFloatingLyricService.instance.detachPlaybackController(this);
     _shuffledOrder.clear();
     _shuffleCursor = -1;
     _positionSub?.cancel();

@@ -13,12 +13,20 @@ class DesktopFloatingLyricService extends ChangeNotifier {
 
   MethodChannel _channel = const MethodChannel(channelName);
   bool _isInitialized = false;
+  bool _nativeChannelUnavailable = false;
 
   bool _isEnabled = false;
   bool _isLocked = false;
   bool _isAlwaysOnTop = false;
+  bool _lockscreenLyricEnabled = true;
   String _fontSizeLevel = 'normal'; // 'normal', 'large', 'xlarge'
   Offset? _position;
+
+  Object? _playbackControllerOwner;
+  VoidCallback? _onPrevAction;
+  VoidCallback? _onTogglePlayAction;
+  VoidCallback? _onNextAction;
+  void Function(bool enabled)? _onLockscreenLyricChanged;
 
   // 最近推送的歌词快照：用于幂等去重与重新打开原生窗口时立即补推
   String? _lastTrackId;
@@ -30,19 +38,25 @@ class DesktopFloatingLyricService extends ChangeNotifier {
   bool get isEnabled => _isEnabled;
   bool get isLocked => _isLocked;
   bool get isAlwaysOnTop => _isAlwaysOnTop;
+  bool get lockscreenLyricEnabled => _lockscreenLyricEnabled;
   String get fontSizeLevel => _fontSizeLevel;
   Offset? get position => _position;
 
   bool get isWindows => !kIsWeb && defaultTargetPlatform == TargetPlatform.windows;
   bool get isMacOS => !kIsWeb && defaultTargetPlatform == TargetPlatform.macOS;
   bool get isLinux => !kIsWeb && defaultTargetPlatform == TargetPlatform.linux;
+  bool get isAndroid => !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
+  bool get isIOS => !kIsWeb && defaultTargetPlatform == TargetPlatform.iOS;
 
   /// Windows 与 macOS 使用真·独立顶层透明原生歌词窗口，不占用主窗口 Stack
   bool get hasNativeFloatingWindow => isWindows || isMacOS;
 
-  /// 仅 Windows 与 macOS 原生支持系统级置顶与独立小窗鼠标穿透
+  /// Windows / macOS 独立原生小窗与 Android SYSTEM_ALERT_WINDOW 系统悬浮窗支持能力标识
+  bool get supportsSystemOverlay => isWindows || isMacOS || isAndroid;
+
+  /// 仅 Windows 与 macOS 原生支持主窗口系统级置顶；独立悬浮窗支持点击穿透
   bool get supportsWindowPinning => isWindows || isMacOS;
-  bool get supportsClickThrough => isWindows || isMacOS;
+  bool get supportsClickThrough => isWindows || isMacOS || isAndroid;
 
   /// 根据字号档位映射标准字号像素值
   static double fontSizeForLevel(String level) {
@@ -69,6 +83,32 @@ class DesktopFloatingLyricService extends ChangeNotifier {
   @visibleForTesting
   void setMockMethodChannel(MethodChannel channel) {
     _channel = channel;
+    _nativeChannelUnavailable = false;
+  }
+
+  /// 绑定当前活跃播放服务回调，响应系统级悬浮窗微控操作与锁屏歌词开关切换
+  void attachPlaybackController({
+    required Object owner,
+    required VoidCallback onPrevious,
+    required VoidCallback onTogglePlay,
+    required VoidCallback onNext,
+    void Function(bool enabled)? onLockscreenLyricEnabledChanged,
+  }) {
+    _playbackControllerOwner = owner;
+    _onPrevAction = onPrevious;
+    _onTogglePlayAction = onTogglePlay;
+    _onNextAction = onNext;
+    _onLockscreenLyricChanged = onLockscreenLyricEnabledChanged;
+  }
+
+  /// 解绑播控回调（仅当 owner 匹配时安全清理，避免误清后继实例）
+  void detachPlaybackController(Object owner) {
+    if (!identical(_playbackControllerOwner, owner)) return;
+    _playbackControllerOwner = null;
+    _onPrevAction = null;
+    _onTogglePlayAction = null;
+    _onNextAction = null;
+    _onLockscreenLyricChanged = null;
   }
 
   /// 初始化服务并恢复本地持久化配置
@@ -77,6 +117,7 @@ class DesktopFloatingLyricService extends ChangeNotifier {
     _isEnabled = storage.getFloatingLyricEnabled() ?? false;
     _isLocked = storage.getFloatingLyricLocked() ?? false;
     _isAlwaysOnTop = storage.getFloatingLyricAlwaysOnTop() ?? false;
+    _lockscreenLyricEnabled = storage.getLockscreenLyricEnabled();
     _fontSizeLevel =
         _normalizeFontSizeLevel(storage.getFloatingLyricFontSize());
 
@@ -90,14 +131,25 @@ class DesktopFloatingLyricService extends ChangeNotifier {
 
     _channel.setMethodCallHandler(_handleNativeCall);
     _isInitialized = true;
+    _nativeChannelUnavailable = false;
 
-    // 同步初始配置至双端原生悬浮歌词窗口 (macOS NSPanel / Windows HWND)
-    if (hasNativeFloatingWindow) {
+    // 同步初始配置至跨端原生悬浮歌词/锁屏歌词通道
+    if (supportsSystemOverlay || isIOS) {
+      await _invokeNativeLockscreenLyricEnabled(_lockscreenLyricEnabled);
+    }
+
+    if (supportsSystemOverlay && !_nativeChannelUnavailable) {
+      if (isAndroid && _isEnabled) {
+        final granted = await canDrawOverlays();
+        if (!granted) {
+          _isEnabled = false;
+        }
+      }
       await _invokeNativeFontSize(_fontSizeLevel);
       if (_position != null) {
         await _invokeNativePosition(_position!);
       }
-      if (_isAlwaysOnTop) {
+      if (hasNativeFloatingWindow && _isAlwaysOnTop) {
         await _invokeNativeAlwaysOnTop(_isAlwaysOnTop);
       }
       await _invokeNativeSetVisible(_isEnabled);
@@ -114,6 +166,42 @@ class DesktopFloatingLyricService extends ChangeNotifier {
       case 'toggleFloatingLyric':
         await toggleEnabled();
         break;
+      case 'onOverlayAction':
+        final rawAction = call.arguments is Map
+            ? ((call.arguments as Map)['action'] ??
+                    (call.arguments as Map)['type'] ??
+                    '')
+                .toString()
+            : (call.arguments?.toString() ?? '');
+        switch (rawAction.trim()) {
+          case 'prev':
+          case 'previous':
+            _onPrevAction?.call();
+            break;
+          case 'togglePlay':
+          case 'toggle_play':
+          case 'playPause':
+          case 'play_pause':
+            _onTogglePlayAction?.call();
+            break;
+          case 'next':
+            _onNextAction?.call();
+            break;
+          case 'cycleFont':
+          case 'cycle_font':
+            await cycleFontSize();
+            break;
+          case 'lock':
+          case 'toggleLock':
+            await toggleLocked();
+            break;
+          case 'close':
+            await setEnabled(false);
+            break;
+          default:
+            break;
+        }
+        return true;
       case 'onAlwaysOnTopChanged':
         if (call.arguments is Map) {
           final args = call.arguments as Map;
@@ -149,13 +237,54 @@ class DesktopFloatingLyricService extends ChangeNotifier {
     }
   }
 
-  /// 开启 / 关闭桌面悬浮歌词
+  /// 查询当前系统悬浮窗覆盖层权限（仅 Android 需显式权限探测）
+  Future<bool> canDrawOverlays() async {
+    if (!isAndroid) return true;
+    if (_nativeChannelUnavailable) return true;
+    try {
+      final allowed = await _channel.invokeMethod<bool>('canDrawOverlays');
+      return allowed ?? true;
+    } on MissingPluginException {
+      _nativeChannelUnavailable = true;
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 请求 Android 系统悬浮窗覆盖权限
+  Future<bool> requestOverlayPermission() async {
+    if (!isAndroid) return true;
+    if (_nativeChannelUnavailable) return false;
+    try {
+      final requested =
+          await _channel.invokeMethod<bool>('requestOverlayPermission');
+      return requested ?? false;
+    } on MissingPluginException {
+      _nativeChannelUnavailable = true;
+      return false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// 开启 / 关闭系统级悬浮歌词（Android 开启前自动校验悬浮窗权限）
   Future<void> setEnabled(bool value) async {
     if (_isEnabled == value) return;
+
+    if (value && isAndroid && !_nativeChannelUnavailable) {
+      final allowed = await canDrawOverlays();
+      if (!allowed) {
+        await requestOverlayPermission();
+        return;
+      }
+    }
+
     _isEnabled = value;
     await StorageService.instance.saveFloatingLyricEnabled(value);
+    notifyListeners();
 
-    if (hasNativeFloatingWindow) {
+    if (supportsSystemOverlay && !_nativeChannelUnavailable) {
       await _invokeNativeSetVisible(value);
       if (value) {
         await _invokeNativeFontSize(_fontSizeLevel);
@@ -174,7 +303,17 @@ class DesktopFloatingLyricService extends ChangeNotifier {
         await _invokeNativeClickThrough(false);
       }
     }
+  }
 
+  /// 开启 / 关闭锁屏与蓝牙车载实时歌词并持久化
+  Future<void> setLockscreenLyricEnabled(bool value) async {
+    if (_lockscreenLyricEnabled == value) return;
+    _lockscreenLyricEnabled = value;
+    await StorageService.instance.saveLockscreenLyricEnabled(value);
+    if (supportsSystemOverlay || isIOS) {
+      await _invokeNativeLockscreenLyricEnabled(value);
+    }
+    _onLockscreenLyricChanged?.call(value);
     notifyListeners();
   }
 
@@ -185,13 +324,13 @@ class DesktopFloatingLyricService extends ChangeNotifier {
     await setEnabled(!_isEnabled);
   }
 
-  /// 切换锁定状态 (在 Windows/macOS 上独立作用于歌词小窗开启鼠标点击穿透)
+  /// 切换锁定状态 (在 Windows/macOS/Android 上独立作用于歌词小窗开启鼠标/触摸点击穿透)
   Future<void> setLocked(bool value) async {
     if (_isLocked == value) return;
     _isLocked = value;
     await StorageService.instance.saveFloatingLyricLocked(value);
 
-    if (hasNativeFloatingWindow && _isEnabled) {
+    if (supportsSystemOverlay && _isEnabled) {
       await _invokeNativeClickThrough(value);
     }
 
@@ -226,7 +365,7 @@ class DesktopFloatingLyricService extends ChangeNotifier {
     final normalized = _normalizeFontSizeLevel(level);
     _fontSizeLevel = normalized;
     await StorageService.instance.saveFloatingLyricFontSize(normalized);
-    if (hasNativeFloatingWindow) {
+    if (supportsSystemOverlay) {
       await _invokeNativeFontSize(normalized);
     }
     notifyListeners();
@@ -251,7 +390,7 @@ class DesktopFloatingLyricService extends ChangeNotifier {
   Future<void> savePosition(Offset pos) async {
     _position = pos;
     await StorageService.instance.saveFloatingLyricPosition(pos.dx, pos.dy);
-    if (hasNativeFloatingWindow) {
+    if (supportsSystemOverlay) {
       await _invokeNativePosition(pos);
     }
     notifyListeners();
@@ -275,7 +414,7 @@ class DesktopFloatingLyricService extends ChangeNotifier {
     _lastNextLine = nextLine;
     _lastTrack = track;
 
-    if (!hasNativeFloatingWindow || !_isEnabled) return;
+    if (!supportsSystemOverlay || !_isEnabled) return;
     await _invokeNativeUpdateLyric(
       currentLine: currentLine,
       nextLine: nextLine,
@@ -336,6 +475,15 @@ class DesktopFloatingLyricService extends ChangeNotifier {
     try {
       await _channel
           .invokeMethod('setClickThrough', {'clickThrough': clickThrough});
+    } catch (_) {}
+  }
+
+  Future<void> _invokeNativeLockscreenLyricEnabled(bool enabled) async {
+    try {
+      await _channel
+          .invokeMethod('setLockscreenLyricEnabled', {'enabled': enabled});
+    } on MissingPluginException {
+      _nativeChannelUnavailable = true;
     } catch (_) {}
   }
 
