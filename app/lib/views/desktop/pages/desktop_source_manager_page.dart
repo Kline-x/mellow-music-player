@@ -657,7 +657,6 @@ class DesktopSourceManagerView extends StatelessWidget {
                 const SizedBox(width: 10),
                 Switch.adaptive(
                   value: isEnabled,
-                  activeThumbColor: theme.accentColor,
                   onChanged: (val) => engine.setSourceEnabled(meta.id, val),
                 ),
               ],

@@ -809,10 +809,21 @@ class LxCustomScriptDriver implements LxSourceDriver {
             _isInited = true;
             return true;
           }
-          // 沙箱不可用或未捕获有效 inited 时自动回退：若无静态 endpoint 则标记占位模板
+          // 沙箱不可用或未捕获有效 inited 时自动回退：
+          // 若为随包内置真实落雪脚本且因网络波动瞬时超时，保留可执行身份并在后续自动重试初始化，
+          // 绝不将其误盖帽成「未配端点 · 模板」
           _sandboxInited = false;
           _sandboxSources = const {};
-          if (endpoint == null) {
+          final isBundledReal =
+              LxSourceEngine.bundledRealScriptIds.contains(_effectiveMetadata.id);
+          final isTransientTimeout =
+              (loadRes.error ?? '').contains('超时') ||
+              (loadRes.error ?? '').toLowerCase().contains('timeout');
+          if (isBundledReal && isTransientTimeout) {
+            _isInited = false;
+            return false;
+          }
+          if (endpoint == null && !isBundledReal) {
             _effectiveMetadata = _effectiveMetadata.copyWith(
               isTemplatePlaceholder: true,
             );

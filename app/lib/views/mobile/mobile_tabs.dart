@@ -2491,7 +2491,6 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                         Switch(
                           key: const Key('profile_dynamic_island_switch'),
                           value: enabled,
-                          activeThumbColor: theme.accentColor,
                           onChanged: (val) =>
                               MellowDynamicIslandController.setEnabled(val),
                         ),
@@ -2732,7 +2731,6 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                       Switch.adaptive(
                         key: const Key('profile_floating_lyric_switch'),
                         value: lyricService.isEnabled,
-                        activeThumbColor: theme.accentColor,
                         onChanged: (val) => lyricService.setEnabled(val),
                       ),
                     ],
@@ -2764,7 +2762,6 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                       Switch.adaptive(
                         key: const Key('profile_floating_lyric_lock_switch'),
                         value: lyricService.isLocked,
-                        activeThumbColor: theme.accentColor,
                         onChanged: (val) => lyricService.setLocked(val),
                       ),
                     ],
@@ -2862,7 +2859,6 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                       Switch.adaptive(
                         key: const Key('profile_lockscreen_lyric_switch'),
                         value: lyricService.lockscreenLyricEnabled,
-                        activeThumbColor: theme.accentColor,
                         onChanged: (val) =>
                             lyricService.setLockscreenLyricEnabled(val),
                       ),

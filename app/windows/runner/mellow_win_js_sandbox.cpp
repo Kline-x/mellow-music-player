@@ -1448,7 +1448,7 @@ void MellowWinJsSandbox::WorkerLoop() {
         sess->context = ctx;
         sess->init_completed = false;
         sess->init_deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(3000);
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(8000);
         sess->init_result = std::move(cmd.result);
 
         env.sessions_by_id[sess->source_id] = sess;
@@ -1727,7 +1727,7 @@ void MellowWinJsSandbox::WorkerLoop() {
       }
     }
 
-    // 2. 检查 3s 初始化超时与 10s 动作调用超时
+    // 2. 检查 8s 初始化超时与 10s 动作调用超时
     const auto check_now = std::chrono::steady_clock::now();
     std::vector<std::string> expired_inits;
     for (const auto& kv : env.sessions_by_id) {
@@ -1736,7 +1736,7 @@ void MellowWinJsSandbox::WorkerLoop() {
       }
     }
     for (const auto& id : expired_inits) {
-      CallbackHolder::DisposeSessionById(&env, id, "落雪脚本初始化超时 (3s)");
+      CallbackHolder::DisposeSessionById(&env, id, "落雪脚本初始化超时 (8s)");
     }
 
     for (auto act_it = env.pending_actions.begin();

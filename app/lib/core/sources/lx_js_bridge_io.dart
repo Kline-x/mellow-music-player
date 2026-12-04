@@ -168,7 +168,7 @@ class LxJsBridgeIo implements LxJsBridge {
         'bootstrapJs': bootstrapJs,
         'scriptJs': scriptJs,
         'scriptInfo': effectiveInfo,
-      }).timeout(const Duration(seconds: 5));
+      }).timeout(const Duration(seconds: 10));
 
       if (raw is Map) {
         return LxSandboxLoadResult.fromRawMap(raw);

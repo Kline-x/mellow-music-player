@@ -224,10 +224,10 @@ $scriptJs
       );
 
       return await loadCompleter.future.timeout(
-        const Duration(seconds: 3),
+        const Duration(seconds: 8),
         onTimeout: () => const LxSandboxLoadResult(
           ok: false,
-          error: 'Web Worker 沙箱脚本初始化超时 (未在 3 秒内触发 inited)',
+          error: 'Web Worker 沙箱脚本初始化超时 (未在 8 秒内触发 inited)',
         ),
       );
     } catch (e) {

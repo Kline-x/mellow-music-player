@@ -267,7 +267,6 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                           ),
                           Switch.adaptive(
                             value: _minimizeToTray,
-                            activeThumbColor: theme.accentColor,
                             onChanged: (val) async {
                               setState(() {
                                 _minimizeToTray = val;
@@ -343,7 +342,6 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                             ),
                             Switch.adaptive(
                               value: lyricService.isEnabled,
-                              activeThumbColor: theme.accentColor,
                               onChanged: (val) => lyricService.setEnabled(val),
                             ),
                           ],
@@ -364,7 +362,6 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                             Switch.adaptive(
                               key: const Key('desktop_lockscreen_lyric_switch'),
                               value: lyricService.lockscreenLyricEnabled,
-                              activeThumbColor: theme.accentColor,
                               onChanged: (val) => lyricService.setLockscreenLyricEnabled(val),
                             ),
                           ],
@@ -385,7 +382,6 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                               ),
                               Switch.adaptive(
                                 value: lyricService.isAlwaysOnTop,
-                                activeThumbColor: theme.accentColor,
                                 onChanged: (val) => lyricService.setAlwaysOnTop(val),
                               ),
                             ],
@@ -405,7 +401,6 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                               ),
                               Switch.adaptive(
                                 value: lyricService.isLocked,
-                                activeThumbColor: theme.accentColor,
                                 onChanged: (val) => lyricService.setLocked(val),
                               ),
                             ],

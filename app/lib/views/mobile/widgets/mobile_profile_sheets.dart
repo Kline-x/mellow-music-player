@@ -677,7 +677,6 @@ class _MobileSourceManagerSheet extends StatelessWidget {
                               ),
                             Switch(
                               value: src.isEnabled,
-                              activeThumbColor: theme.accentColor,
                               onChanged: (val) =>
                                   engine.setSourceEnabled(src.id, val),
                             ),

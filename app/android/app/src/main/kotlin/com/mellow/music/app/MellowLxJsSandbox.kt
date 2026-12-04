@@ -40,7 +40,7 @@ class MellowLxJsSandbox(
 
     companion object {
         const val CHANNEL_NAME = "com.kline.mellow_music/lx_js_sandbox"
-        private const val INIT_TIMEOUT_MS = 3_000L
+        private const val INIT_TIMEOUT_MS = 8_000L
         private const val ACTION_TIMEOUT_MS = 10_000L
         private const val SANDBOX_HTML =
             "<!DOCTYPE html><html><head><meta charset=\"utf-8\"></head><body></body></html>"
@@ -178,7 +178,7 @@ class MellowLxJsSandbox(
             val timeoutRunnable = Runnable {
                 finishLoadSession(
                     session,
-                    mapOf("ok" to false, "error" to "落雪脚本初始化超时 (3s)"),
+                    mapOf("ok" to false, "error" to "落雪脚本初始化超时 (8s)"),
                     disposeOnFailure = true
                 )
             }

@@ -395,7 +395,6 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
         Switch.adaptive(
           key: const Key('remote_api_enable_switch'),
           value: _service.enabled,
-          activeThumbColor: theme.accentColor,
           onChanged: _isBusy ? null : _toggleService,
         ),
       ],
@@ -730,7 +729,6 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
             Switch.adaptive(
               key: const Key('remote_api_auth_switch'),
               value: _service.authEnabled,
-              activeThumbColor: theme.accentColor,
               onChanged: (val) => _service.setAuthEnabled(val),
             ),
           ],
