@@ -477,7 +477,7 @@ class _MobileDiscoverTabState extends State<MobileDiscoverTab> {
                         borderRadius: MellowRadii.borderPill,
                       ),
                       child: Text(
-                        '无线漫游',
+                        '无限漫游',
                         style: TextStyle(
                           fontSize: 9.5,
                           fontWeight: FontWeight.bold,

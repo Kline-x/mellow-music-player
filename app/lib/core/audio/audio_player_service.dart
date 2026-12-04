@@ -1529,6 +1529,20 @@ class AudioPlayerService extends ChangeNotifier {
   }
 
   static String formatSourceDisplayName(String source) {
+    const builtinPlaceholderIds = <String>{
+      'lx_default_aggregate',
+      'lx_sixyin',
+      'lx_huibq',
+      'lx_ikun',
+    };
+    final lookupId = source.startsWith('lx-') ? source.substring(3) : source;
+    final drv = LxSourceEngine.instance.getDriver(lookupId);
+    if (drv != null &&
+        !drv.metadata.isBuiltIn &&
+        !builtinPlaceholderIds.contains(drv.metadata.id) &&
+        drv.metadata.name.trim().isNotEmpty) {
+      return drv.metadata.name;
+    }
     if (source.contains('sixyin')) return '六音无损源';
     if (source.contains('huibq')) return 'Huibq无损源';
     if (source.contains('ikun')) return 'ikun加速源';

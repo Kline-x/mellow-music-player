@@ -1084,7 +1084,9 @@ class OnlineMusicService {
     final cleanArtist = artist.trim();
     final firstArtist = cleanArtist.split(RegExp(r'[/,&、·]')).first.trim();
 
-    if (targetSource.contains('kuwo') || targetSource == 'kw') {
+    final isLxPrefixed = targetSource.startsWith('lx-');
+
+    if (!isLxPrefixed && (targetSource.contains('kuwo') || targetSource == 'kw')) {
       try {
         final uri =
             'http://search.kuwo.cn/r.s?client=kt&all=${Uri.encodeComponent('$cleanTitle $firstArtist')}&pn=0&rn=3&vipver=1&ft=music&encoding=utf8&rformat=json&mobi=1';
@@ -1125,7 +1127,7 @@ class OnlineMusicService {
           }
         }
       } catch (_) {}
-    } else if (targetSource.contains('netease') || targetSource == 'wy') {
+    } else if (!isLxPrefixed && (targetSource.contains('netease') || targetSource == 'wy')) {
       try {
         final neTracks = await neteaseService.search('$cleanTitle $firstArtist', limit: 3);
         ResolvedAudioStream? trial;
@@ -1153,7 +1155,7 @@ class OnlineMusicService {
         }
         if (trial != null) return trial;
       } catch (_) {}
-    } else if (targetSource.contains('qq') || targetSource == 'tx') {
+    } else if (!isLxPrefixed && (targetSource.contains('qq') || targetSource == 'tx')) {
       try {
         final lxSong = LxSongInfo(
           id: trackId ?? 'tx_${cleanTitle.hashCode}',
@@ -1182,7 +1184,7 @@ class OnlineMusicService {
           }
         }
       } catch (_) {}
-    } else if (targetSource.contains('kugou') || targetSource == 'kg') {
+    } else if (!isLxPrefixed && (targetSource.contains('kugou') || targetSource == 'kg')) {
       try {
         final uri =
             'http://mobilecdn.kugou.com/api/v3/search/song?format=json&keyword=${Uri.encodeComponent('$cleanTitle $firstArtist')}&page=1&pagesize=3';
@@ -1249,7 +1251,7 @@ class OnlineMusicService {
           }
         }
       } catch (_) {}
-    } else if (targetSource.contains('migu') || targetSource == 'mg') {
+    } else if (!isLxPrefixed && (targetSource.contains('migu') || targetSource == 'mg')) {
       try {
         final lxSong = LxSongInfo(
           id: trackId ?? 'mg_${cleanTitle.hashCode}',
@@ -1278,7 +1280,7 @@ class OnlineMusicService {
           }
         }
       } catch (_) {}
-    } else if (targetSource.contains('mellow') || targetSource.contains('preset')) {
+    } else if (!isLxPrefixed && (targetSource.contains('mellow') || targetSource.contains('preset'))) {
       try {
         final lxSong = LxSongInfo(
           id: trackId ?? 'mellow_${cleanTitle.hashCode}',
@@ -1306,7 +1308,7 @@ class OnlineMusicService {
           }
         }
       } catch (_) {}
-    } else if (targetSource.contains('itunes')) {
+    } else if (!isLxPrefixed && targetSource.contains('itunes')) {
       try {
         final itunesList = await itunesService.search('$cleanTitle $firstArtist', limit: 2);
         if (itunesList.isNotEmpty && itunesList.first.audioUrl != null) {
@@ -1322,16 +1324,29 @@ class OnlineMusicService {
           );
         }
       } catch (_) {}
-    } else if (targetSource.contains('sixyin') ||
+    } else if (isLxPrefixed ||
+        targetSource.contains('sixyin') ||
         targetSource.contains('lx') ||
         targetSource.contains('custom') ||
         targetSource.contains('alger') ||
         targetSource.contains('huibq') ||
         targetSource.contains('ikun') ||
-        targetSource.contains('official')) {
+        targetSource.contains('official') ||
+        LxSourceEngine.instance.drivers.containsKey(targetSource)) {
       final engine = LxSourceEngine.instance;
       String driverId = targetSource;
+      if (!engine.drivers.containsKey(driverId) && driverId.startsWith('lx-')) {
+        final stripped = driverId.substring(3);
+        if (engine.drivers.containsKey(stripped)) {
+          driverId = stripped;
+        }
+      }
+      final bool isExplicitCustomTarget =
+          isLxPrefixed || engine.drivers.containsKey(driverId);
       if (!engine.drivers.containsKey(driverId)) {
+        if (isLxPrefixed) {
+          return null;
+        }
         if (targetSource.contains('official')) {
           driverId = 'lx_official_builtin';
         } else {
@@ -1340,6 +1355,11 @@ class OnlineMusicService {
       }
 
       final lxDriver = engine.getDriver(driverId);
+      if (isExplicitCustomTarget &&
+          lxDriver is LxCustomScriptDriver &&
+          lxDriver.isTemplatePlaceholder) {
+        return null;
+      }
       if (lxDriver != null) {
         String primaryPlatform = 'wy';
         String primaryMid = '';

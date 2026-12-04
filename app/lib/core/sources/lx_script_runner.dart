@@ -84,22 +84,88 @@ class LxScriptRunner {
   // 0.1 落雪自定义脚本注释头解析与真实 JS 沙箱执行
   // ===========================================================================
 
+  /// 提取脚本顶部连续注释头区域（支持单/多块注释与 `//` 行注释，严禁扫入 `*/` 后的正式 JS 正文）
+  static String _extractHeaderCommentZone(String script) {
+    final clean = script.startsWith('\uFEFF') ? script.substring(1) : script;
+    final buf = StringBuffer();
+    int i = 0;
+    final len = clean.length;
+
+    while (i < len) {
+      while (i < len &&
+          (clean[i] == ' ' ||
+              clean[i] == '\t' ||
+              clean[i] == '\r' ||
+              clean[i] == '\n')) {
+        i++;
+      }
+      if (i >= len) break;
+
+      if (i + 1 < len && clean[i] == '/' && clean[i + 1] == '*') {
+        int contentStart = i + 2;
+        if (contentStart < len && clean[contentStart] == '!') {
+          contentStart++;
+        }
+        final closeIdx = clean.indexOf('*/', contentStart);
+        if (closeIdx == -1) {
+          final eol = clean.indexOf('\n', contentStart);
+          buf.writeln(eol == -1
+              ? clean.substring(contentStart)
+              : clean.substring(contentStart, eol));
+          break;
+        }
+        buf.writeln(clean.substring(contentStart, closeIdx));
+        i = closeIdx + 2;
+      } else if (i + 1 < len && clean[i] == '/' && clean[i + 1] == '/') {
+        final eol = clean.indexOf('\n', i + 2);
+        if (eol == -1) {
+          buf.writeln(clean.substring(i + 2));
+          break;
+        }
+        buf.writeln(clean.substring(i + 2, eol));
+        i = eol + 1;
+      } else {
+        break;
+      }
+    }
+    return buf.toString();
+  }
+
   /// 解析导入脚本头部注释 `@name` / `@description` / `@version` / `@author` / `@homepage`
   static LxScriptHeaderMeta parseScriptHeader(String script) {
-    String extract(String tag, String fallback) {
+    var headerZone = _extractHeaderCommentZone(script);
+    if (headerZone.trim().isEmpty) {
+      headerZone = RegExp(r'/\*!?(.*?)\*/', dotAll: true)
+              .firstMatch(script)
+              ?.group(1) ??
+          '';
+    }
+
+    String extract(String tag, String fallback, {int? maxLength}) {
+      if (headerZone.trim().isEmpty) return fallback;
       final reg = RegExp(
-        r'@' + tag + r'(?:\s*[:：]?\s+)([^\r\n]+)',
+        r'@' +
+            tag +
+            r'(?:\s*[:：]\s*|\s+)(.+?)(?=\s+(?:\*\s+)?@[a-zA-Z_]\w*(?:\s*[:：]|\s)|[\r\n]|\*/|$)',
         caseSensitive: false,
       );
-      final m = reg.firstMatch(script);
+      final m = reg.firstMatch(headerZone);
       if (m == null) return fallback;
       var val = m.group(1)!.trim();
-      val = val.replaceFirst(RegExp(r'\s*\*/\s*$'), '').trim();
+      val = val
+          .replaceFirst(RegExp(r'^\*+\s*'), '')
+          .replaceFirst(RegExp(r'\s*\*+/\s*$'), '')
+          .replaceFirst(RegExp(r'\s*\*+\s*$'), '')
+          .trim();
+      if (val.isEmpty) return fallback;
+      if (maxLength != null && val.length > maxLength) {
+        val = val.substring(0, maxLength).trimRight();
+      }
       return val.isNotEmpty ? val : fallback;
     }
 
-    final name = extract('name', '自定义第三方音源');
-    final description = extract('description', '第三方导入的音乐解析脚本');
+    final name = extract('name', '自定义第三方音源', maxLength: 60);
+    final description = extract('description', '第三方导入的音乐解析脚本', maxLength: 200);
     final version = extract('version', '1.0.0');
     final author = extract('author', 'Community');
     final homepage = extract('homepage', '');
