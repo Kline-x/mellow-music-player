@@ -397,9 +397,9 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'],
       engine.registerDriver(alphaDriver);
       engine.registerDriver(betaDriver);
 
-      // 故意保持主源为默认占位聚合源，绝非 custom_alpha_demo / custom_beta_demo
-      engine.setActiveSource('lx_default_aggregate');
-      expect(engine.activeSourceId, equals('lx_default_aggregate'));
+      // 故意保持主源为落雪官方内置聚合直连源，绝非 custom_alpha_demo / custom_beta_demo
+      engine.setActiveSource('lx_official_builtin');
+      expect(engine.activeSourceId, equals('lx_official_builtin'));
 
       // 1. 携带 lx- 前缀直点非主源脚本 custom_beta_demo，必须直接路由至 custom_beta_demo
       final resolvedBeta =
@@ -479,7 +479,7 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'],
       await betaDriver.initialize();
       engine.registerDriver(alphaDriver);
       engine.registerDriver(betaDriver);
-      engine.setActiveSource('lx_default_aggregate');
+      engine.setActiveSource('lx_official_builtin');
 
       final theme = ThemeProvider();
       final player = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
@@ -867,6 +867,225 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'],
         }
       }
       expect(offenders, isEmpty, reason: '发现残留错别字「无线漫游」的文件: $offenders');
+    });
+  });
+
+  // =========================================================================
+  // 修复 7 (Wave E D2-1 & D2-2 专项回归)：默认有效主源迁移、屏蔽单测假源与多端一致性
+  // =========================================================================
+  group('Wave E D2-1 & D2-2：默认官方直连主源迁移、启停回退与移动端列表计数一致性', () {
+    test('升级覆盖旧持久化 lx_default_aggregate / mellow / 空壳源自动迁移至 lx_official_builtin',
+        () async {
+      for (final legacyId in [
+        'lx_default_aggregate',
+        LxPlatformId.mellow,
+        'lx_sixyin',
+        'lx_huibq',
+        'lx_ikun',
+      ]) {
+        SharedPreferences.setMockInitialValues({});
+        await StorageService.instance.init();
+        await StorageService.instance.saveActiveSourceId(legacyId);
+
+        final freshEngine = LxSourceEngine();
+        addTearDown(freshEngine.dispose);
+        await freshEngine.initFromStorage();
+
+        expect(
+          freshEngine.activeSourceId,
+          equals('lx_official_builtin'),
+          reason: '历史持久化主源 $legacyId 必须自动迁移至 lx_official_builtin',
+        );
+        expect(
+          StorageService.instance.getActiveSourceId(),
+          equals('lx_official_builtin'),
+        );
+      }
+
+      // 真实外部用户脚本作为主源时，冷启动后必须完整保留而不被误覆盖
+      const realCustomScript = '''/*!
+ * @id user_valid_keep_active
+ * @name 保留的真实自定义主源
+ * @version 1.0.0
+ * @author RealUser
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async () => ({ url: 'https://cdn.example.com/keep.flac' }));
+send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'], qualitys: ['flac'] } } });
+''';
+      SharedPreferences.setMockInitialValues({});
+      await StorageService.instance.init();
+      await StorageService.instance.saveCustomScripts([realCustomScript]);
+      await StorageService.instance.saveActiveSourceId('user_valid_keep_active');
+
+      final keepEngine = LxSourceEngine();
+      addTearDown(keepEngine.dispose);
+      await keepEngine.initFromStorage();
+      expect(keepEngine.activeSourceId, equals('user_valid_keep_active'));
+    });
+
+    testWidgets(
+        '切主源至 kw 后在移动端面板点击落雪官方内置音源顺畅切回，且卸载/停用自定义主源自动回退至 lx_official_builtin',
+        (tester) async {
+      configureMobileViewport(tester);
+      final engine = LxSourceEngine.instance;
+      addTearDown(() {
+        engine.setSourceEnabled('lx_official_builtin', true);
+        engine.setActiveSource('lx_official_builtin');
+      });
+
+      // 1. 导入自定义主源并激活 -> 卸载后必须平滑回退到真实可用的 lx_official_builtin
+      const customPrimaryScript = '''/*!
+ * @id d2_custom_primary_01
+ * @name D2 临时自定义主源
+ * @version 1.0.0
+ * @author Tester
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async () => ({ url: 'https://cdn.example.com/d2.flac' }));
+send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'], qualitys: ['flac'] } } });
+''';
+      engine.importScript(customPrimaryScript, customId: 'd2_custom_primary_01');
+      engine.setActiveSource('d2_custom_primary_01');
+      expect(engine.activeSourceId, equals('d2_custom_primary_01'));
+
+      engine.unregisterDriver('d2_custom_primary_01');
+      expect(engine.activeSourceId, equals('lx_official_builtin'));
+      expect(
+        StorageService.instance.getActiveSourceId(),
+        equals('lx_official_builtin'),
+      );
+
+      // 2. 验证 lx_official_builtin 启停开关持久化更新后仍为 LxOfficialSourceDriver
+      engine.setSourceEnabled('lx_official_builtin', false);
+      expect(
+        engine.getDriver('lx_official_builtin')!.metadata.isEnabled,
+        isFalse,
+      );
+      expect(
+        engine.getDriver('lx_official_builtin')!.runtimeType.toString(),
+        equals('LxOfficialSourceDriver'),
+      );
+      expect(engine.activeSourceId, isNot(equals(LxPlatformId.mellow)));
+      engine.setSourceEnabled('lx_official_builtin', true);
+      expect(
+        engine.getDriver('lx_official_builtin')!.metadata.isEnabled,
+        isTrue,
+      );
+
+      // 3. 切主源至 kw，并在移动端面板点击第一项「落雪官方内置音源 (多平台聚合)」顺畅切回
+      engine.setActiveSource(LxPlatformId.kw);
+      expect(engine.activeSourceId, equals(LxPlatformId.kw));
+
+      final theme = ThemeProvider();
+      final player = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      addTearDown(player.dispose);
+
+      await tester.pumpWidget(
+        buildApp(
+          player: player,
+          theme: theme,
+          child: Scaffold(
+            body: Builder(
+              builder: (hostCtx) => Center(
+                child: ElevatedButton(
+                  onPressed: () => showMobileSourceManagerSheet(hostCtx),
+                  child: const Text('打开音源面板'),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('打开音源面板'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('落雪官方内置音源 (多平台聚合)'), findsOneWidget);
+      expect(find.text('官方直连'), findsOneWidget);
+
+      await tester.tap(find.text('落雪官方内置音源 (多平台聚合)'));
+      await tester.pump(const Duration(milliseconds: 250));
+
+      expect(engine.activeSourceId, equals('lx_official_builtin'));
+      expect(find.text('当前主源: 落雪官方源'), findsOneWidget);
+      expect(
+        find.text('已切换主音源为「落雪官方内置音源 (多平台聚合)」'),
+        findsOneWidget,
+      );
+      expect(find.byType(SnackBar), findsNothing);
+
+      await tester.pump(const Duration(seconds: 3));
+    });
+
+    testWidgets('移动端「我的」页计数与数据源管理弹层列表严格剔除润音内置基准源且数量 100% 一致',
+        (tester) async {
+      configureMobileViewport(tester);
+      final engine = LxSourceEngine.instance;
+      final expectedVisible = engine.visibleSources;
+      expect(
+        expectedVisible.any(
+          (s) => s.id == LxPlatformId.mellow || s.id == 'lx_default_aggregate',
+        ),
+        isFalse,
+      );
+      expect(expectedVisible.length, lessThan(engine.sources.length));
+
+      final theme = ThemeProvider();
+      final player = AudioPlayerService(backend: InMemoryAudioPlayerBackend());
+      addTearDown(player.dispose);
+
+      await tester.pumpWidget(
+        buildApp(
+          player: player,
+          theme: theme,
+          child: const Scaffold(
+            body: MobileProfileTab(),
+          ),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 250));
+
+      // 1. 「我的」页副标题显示的音源数量必须等于 visibleSources.length
+      final expectedSubtitle =
+          '当前主源：落雪官方源 · 共 ${expectedVisible.length} 个音源';
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('profile_source_manager_tile')),
+        220,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.text(expectedSubtitle), findsOneWidget);
+
+      // 2. 点开数据源弹层，校验列表总量与逐项剔除假源一致性
+      await tester.tap(find.byKey(const Key('profile_source_manager_tile')));
+      await tester.pumpAndSettle();
+
+      final listFinder = find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.byType(ListView),
+      );
+      expect(listFinder, findsOneWidget);
+      final listView = tester.widget<ListView>(listFinder);
+      expect(listView.semanticChildCount, equals(expectedVisible.length));
+
+      // 首屏即不包含润音内置基准源与空壳默认聚合源，且首项为落雪官方内置音源
+      expect(find.text('润音内置基准源'), findsNothing);
+      expect(find.text('默认落雪聚合音源'), findsNothing);
+      expect(find.text('落雪官方内置音源 (多平台聚合)'), findsOneWidget);
+
+      // 滚动到底部核查全列表没有任何假源漏网
+      final sheetScrollable = find.descendant(
+        of: find.byType(BottomSheet),
+        matching: find.byType(Scrollable),
+      );
+      for (int i = 0; i < 6; i++) {
+        await tester.drag(sheetScrollable.first, const Offset(0, -300));
+        await tester.pump(const Duration(milliseconds: 80));
+        expect(find.text('润音内置基准源'), findsNothing);
+        expect(find.text('默认落雪聚合音源'), findsNothing);
+      }
     });
   });
 }

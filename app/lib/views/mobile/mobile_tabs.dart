@@ -2532,7 +2532,7 @@ class _MobileProfileTabState extends State<MobileProfileTab> {
                         iconColor: const Color(0xFF10B981),
                         title: '数据源与脚本管理',
                         subtitle:
-                            '当前主源：${AudioPlayerService.formatSourceDisplayName(engine.activeSourceId)} · 共 ${engine.sources.length} 个音源',
+                            '当前主源：${AudioPlayerService.formatSourceDisplayName(engine.activeSourceId)} · 共 ${engine.visibleSources.length} 个音源',
                         onTap: () => showMobileSourceManagerSheet(context),
                       ),
                     ],

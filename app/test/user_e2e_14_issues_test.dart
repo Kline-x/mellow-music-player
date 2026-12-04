@@ -320,7 +320,7 @@ void main() {
       expect(player.favoriteTracks, isEmpty);
     });
 
-    testWidgets('ISSUE-FIX: DesktopSourceManagerView 官方音源列表彻底剔除 mellow 与 lx_official_builtin', (tester) async {
+    testWidgets('ISSUE-FIX: DesktopSourceManagerView 彻底剔除 mellow 与冗余空壳默认聚合源并展示落雪官方内置源', (tester) async {
       final theme = ThemeProvider();
       tester.view.physicalSize = const Size(1280, 2400);
       tester.view.devicePixelRatio = 1.0;
@@ -342,7 +342,9 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('润音内置基准源'), findsNothing);
-      expect(find.text('落雪官方内置音源 (多平台聚合)'), findsNothing);
+      expect(find.text('默认落雪聚合音源'), findsNothing);
+      expect(find.text('落雪官方内置音源 (多平台聚合)'), findsNWidgets(2));
+      expect(find.text('内置多平台直连'), findsOneWidget);
       expect(find.text('酷我音乐'), findsOneWidget);
       expect(find.text('网易云音乐'), findsOneWidget);
       expect(find.text('QQ音乐'), findsOneWidget);

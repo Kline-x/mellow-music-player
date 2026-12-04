@@ -1180,6 +1180,7 @@ class LxSourceEngine extends ChangeNotifier {
   String _activeSourceId = LxPlatformId.mellow;
   AudioQuality _preferredQuality = AudioQuality.flac;
   Duration timeoutDuration = const Duration(seconds: 5);
+  bool _initializedFromStorage = false;
 
   final StreamController<String> _eventController = StreamController<String>.broadcast();
   final bool enableTestingUrls;
@@ -1197,6 +1198,7 @@ class LxSourceEngine extends ChangeNotifier {
 
   /// 从本地持久化存储恢复配置与已导入的脚本
   Future<void> initFromStorage() async {
+    _initializedFromStorage = true;
     final storage = StorageService.instance;
 
     // 1. 恢复首选音质
@@ -1277,14 +1279,19 @@ class LxSourceEngine extends ChangeNotifier {
       _persistCustomScripts();
     }
 
-    // 3. 恢复主活跃音源
+    // 3. 恢复主活跃音源（屏蔽单测专用 mellow 及旧空壳占位源，自动迁移至落雪官方内置直连源）
     final savedActiveId = storage.getActiveSourceId();
-    if (savedActiveId != null && _drivers.containsKey(savedActiveId)) {
+    final savedDrv = savedActiveId != null ? _drivers[savedActiveId] : null;
+    if (savedActiveId != null &&
+        savedDrv != null &&
+        savedActiveId != LxPlatformId.mellow &&
+        !(savedDrv is LxCustomScriptDriver && savedDrv.isTemplatePlaceholder)) {
       _activeSourceId = savedActiveId;
-    } else if (_drivers.containsKey('lx_default_aggregate')) {
-      _activeSourceId = 'lx_default_aggregate';
     } else {
-      _activeSourceId = 'lx_official_builtin';
+      _activeSourceId = _drivers.containsKey('lx_official_builtin')
+          ? 'lx_official_builtin'
+          : LxPlatformId.kw;
+      await storage.saveActiveSourceId(_activeSourceId);
     }
 
     notifyListeners();
@@ -1330,6 +1337,29 @@ class LxSourceEngine extends ChangeNotifier {
   }
 
   List<LxSourceMetadata> get sources => registeredSources;
+
+  /// 用户可见的音源元数据列表（过滤单测 Mock 驱动 mellow 与处于空壳占位态的 lx_default_aggregate，并将真实可用落雪官方内置音源置顶）
+  List<LxSourceMetadata> get visibleSources {
+    final list = _drivers.values
+        .where((d) {
+          if (d.metadata.id == LxPlatformId.mellow) return false;
+          if (d.metadata.id == 'lx_default_aggregate' &&
+              d is LxCustomScriptDriver &&
+              d.isTemplatePlaceholder) {
+            return false;
+          }
+          return true;
+        })
+        .map((d) => d.metadata)
+        .toList();
+    final officialIndex =
+        list.indexWhere((m) => m.id == 'lx_official_builtin');
+    if (officialIndex > 0) {
+      final official = list.removeAt(officialIndex);
+      list.insert(0, official);
+    }
+    return list;
+  }
 
   /// 所有音源驱动映射
   Map<String, LxSourceDriver> get drivers => Map.unmodifiable(_drivers);
@@ -1386,13 +1416,38 @@ class LxSourceEngine extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 根据当前引擎上下文计算安全回退主源 ID
+  ///
+  /// 真实应用经过 [initFromStorage] 初始化后优先回退至已启用的 `lx_official_builtin`，
+  /// 避免掉回单测专用 Mock 源 `mellow`；未调用过 [initFromStorage] 的纯内存单测保持回退 `mellow`。
+  String _resolveFallbackSourceId({String? excludingSourceId}) {
+    final hasEnabledOfficial = excludingSourceId != 'lx_official_builtin' &&
+        _drivers.containsKey('lx_official_builtin') &&
+        _drivers['lx_official_builtin']!.metadata.isEnabled;
+    final hasEnabledMellow = excludingSourceId != LxPlatformId.mellow &&
+        _drivers.containsKey(LxPlatformId.mellow) &&
+        _drivers[LxPlatformId.mellow]!.metadata.isEnabled;
+
+    if (_initializedFromStorage) {
+      if (hasEnabledOfficial) return 'lx_official_builtin';
+      if (excludingSourceId != LxPlatformId.kw &&
+          _drivers.containsKey(LxPlatformId.kw) &&
+          _drivers[LxPlatformId.kw]!.metadata.isEnabled) {
+        return LxPlatformId.kw;
+      }
+      return hasEnabledMellow ? LxPlatformId.mellow : LxPlatformId.kw;
+    }
+
+    if (hasEnabledMellow) return LxPlatformId.mellow;
+    if (hasEnabledOfficial) return 'lx_official_builtin';
+    return LxPlatformId.kw;
+  }
+
   /// 移除音源并释放关联网络资源
   void unregisterDriver(String sourceId) {
     if (_activeSourceId == sourceId) {
-      // 自动切回官方或标杆源
-      _activeSourceId = _drivers.containsKey(LxPlatformId.mellow)
-          ? LxPlatformId.mellow
-          : (_drivers.containsKey('lx_official_builtin') ? 'lx_official_builtin' : LxPlatformId.kw);
+      // 自动切回真实官方内置主源或基准源
+      _activeSourceId = _resolveFallbackSourceId(excludingSourceId: sourceId);
       StorageService.instance.saveActiveSourceId(_activeSourceId);
     }
     final removed = _drivers.remove(sourceId);
@@ -1436,12 +1491,12 @@ class LxSourceEngine extends ChangeNotifier {
         unawaited(LxJsBridge.instance.disposeScript(sourceId));
       }
       _drivers[sourceId] = driver.copyWithMetadata(updatedMeta);
+    } else if (driver is LxOfficialSourceDriver) {
+      _drivers[sourceId] = driver.copyWithMetadata(updatedMeta);
     }
 
     if (!isEnabled && _activeSourceId == sourceId) {
-      _activeSourceId = _drivers.containsKey(LxPlatformId.mellow)
-          ? LxPlatformId.mellow
-          : (_drivers.containsKey('lx_official_builtin') ? 'lx_official_builtin' : LxPlatformId.kw);
+      _activeSourceId = _resolveFallbackSourceId(excludingSourceId: sourceId);
       StorageService.instance.saveActiveSourceId(_activeSourceId);
     }
     _eventController.add('音源 [${driver.metadata.name}] 状态变更为: ${isEnabled ? "启用" : "停用"}');

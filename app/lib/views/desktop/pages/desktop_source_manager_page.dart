@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/sources/lx_script_sandbox.dart';
 import '../../../core/sources/lx_source_model.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
@@ -22,7 +23,7 @@ class DesktopSourceManagerView extends StatelessWidget {
       listenable: LxSourceEngine.instance,
       builder: (context, _) {
         final engine = LxSourceEngine.instance;
-        final allSources = engine.sources.where((s) => s.id != 'mellow' && s.id != 'lx_official_builtin').toList();
+        final allSources = engine.visibleSources;
         final builtinSources = allSources.where((s) => s.isBuiltIn).toList();
         final customSources = allSources.where((s) => !s.isBuiltIn).toList();
         final readyCount = allSources.where((s) {
@@ -33,10 +34,15 @@ class DesktopSourceManagerView extends StatelessWidget {
           }
           return !s.isTemplatePlaceholder;
         }).length;
-        final effectiveDriver = (engine.activeSourceId != 'mellow' && engine.activeSourceId != 'lx_official_builtin')
-            ? engine.drivers[engine.activeSourceId]
-            : engine.drivers['lx_sixyin'];
-        final activeName = effectiveDriver?.metadata.name ?? '落雪推荐音源 (智能调度)';
+        final activeCandidate = engine.drivers[engine.activeSourceId];
+        final isActivePlaceholder = activeCandidate is LxCustomScriptDriver &&
+            activeCandidate.isTemplatePlaceholder;
+        final effectiveDriver = (engine.activeSourceId != LxPlatformId.mellow &&
+                activeCandidate != null &&
+                !isActivePlaceholder)
+            ? activeCandidate
+            : engine.drivers['lx_official_builtin'];
+        final activeName = effectiveDriver?.metadata.name ?? '落雪官方内置音源 (多平台聚合)';
 
         return CustomScrollView(
           physics: const BouncingScrollPhysics(),
@@ -496,6 +502,18 @@ class DesktopSourceManagerView extends StatelessWidget {
                             ),
                           ),
                         )
+                      else if (meta.id == 'lx_official_builtin')
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                          decoration: BoxDecoration(
+                            color: Colors.green.withValues(alpha: 0.12),
+                            borderRadius: MellowRadii.borderPill,
+                          ),
+                          child: const Text(
+                            '内置多平台直连',
+                            style: TextStyle(fontSize: 10.5, color: Colors.green, fontWeight: FontWeight.bold),
+                          ),
+                        )
                       else
                         Container(
                           padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
@@ -568,17 +586,17 @@ class DesktopSourceManagerView extends StatelessWidget {
                     final ok = await engine.testSourceHealth(meta.id);
                     sw.stop();
                     if (context.mounted) {
-                      ScaffoldMessenger.of(context).showSnackBar(
-                        SnackBar(
-                          content: Text(ok
-                              ? '「${meta.name}」连通正常，响应耗时: ${sw.elapsedMilliseconds}ms'
-                              : (isPlaceholder
-                                  ? '「${meta.name}」未配置有效端点（模板占位不可用）'
-                                  : '「${meta.name}」检测超时或端点未就绪')),
-                          backgroundColor: ok ? Colors.teal.shade700 : Colors.redAccent.shade400,
-                          behavior: SnackBarBehavior.floating,
-                          margin: mellowDialogSafeMargin(context),
-                        ),
+                      showMellowToast(
+                        context,
+                        ok
+                            ? '「${meta.name}」连通正常，响应耗时: ${sw.elapsedMilliseconds}ms'
+                            : (isPlaceholder
+                                ? '「${meta.name}」未配置有效端点（模板占位不可用）'
+                                : '「${meta.name}」检测超时或端点未就绪'),
+                        isError: !ok,
+                        icon: ok
+                            ? Icons.network_check_rounded
+                            : Icons.error_outline_rounded,
                       );
                     }
                   },
@@ -595,20 +613,16 @@ class DesktopSourceManagerView extends StatelessWidget {
                         ? () {
                             try {
                               engine.setActiveSource(meta.id);
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text('主音源已切换为「${meta.name}」'),
-                                  behavior: SnackBarBehavior.floating,
-                                  margin: mellowDialogSafeMargin(context),
-                                ),
+                              showMellowToast(
+                                context,
+                                '主音源已切换为「${meta.name}」',
+                                icon: Icons.check_circle_rounded,
                               );
                             } catch (e) {
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                SnackBar(
-                                  content: Text('切换失败: $e'),
-                                  behavior: SnackBarBehavior.floating,
-                                  margin: mellowDialogSafeMargin(context),
-                                ),
+                              showMellowToast(
+                                context,
+                                '切换失败: $e',
+                                isError: true,
                               );
                             }
                           }
@@ -684,12 +698,10 @@ class DesktopSourceManagerView extends StatelessWidget {
     if (confirmed) {
       engine.unregisterDriver(meta.id);
       if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('已成功卸载音源「${meta.name}」'),
-            behavior: SnackBarBehavior.floating,
-            margin: mellowDialogSafeMargin(context),
-          ),
+        showMellowToast(
+          context,
+          '已成功卸载音源「${meta.name}」',
+          icon: Icons.delete_outline_rounded,
         );
       }
     }

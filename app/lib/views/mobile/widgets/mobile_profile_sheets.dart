@@ -407,7 +407,7 @@ class _MobileSourceManagerSheet extends StatelessWidget {
     return ListenableBuilder(
       listenable: engine,
       builder: (context, _) {
-        final sources = engine.sources;
+        final sources = engine.visibleSources;
         final activeId = engine.activeSourceId;
         return Container(
           height: MediaQuery.sizeOf(context).height * 0.72,
@@ -501,6 +501,10 @@ class _MobileSourceManagerSheet extends StatelessWidget {
                       badgeFg = theme.isDarkMode
                           ? const Color(0xFFFBBF24)
                           : const Color(0xFFD97706);
+                    } else if (src.id == 'lx_official_builtin') {
+                      badgeText = '官方直连';
+                      badgeBg = theme.accentColor.withValues(alpha: 0.14);
+                      badgeFg = theme.accentColor;
                     } else if (isCustom) {
                       badgeText = isSandboxActive ? 'JS 沙箱' : '自定义';
                       badgeBg = theme.accentColor.withValues(alpha: 0.14);
@@ -583,7 +587,10 @@ class _MobileSourceManagerSheet extends StatelessWidget {
                                           badgeText,
                                           style: TextStyle(
                                             fontSize: 9.5,
-                                            fontWeight: isPlaceholder || isCustom
+                                            fontWeight: isPlaceholder ||
+                                                    isCustom ||
+                                                    src.id ==
+                                                        'lx_official_builtin'
                                                 ? FontWeight.w600
                                                 : FontWeight.normal,
                                             color: badgeFg,
