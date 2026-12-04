@@ -47,6 +47,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: '3.47.4'
           cache: true
 
       - name: Install Dependencies
@@ -84,6 +85,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: '3.47.4'
           cache: true
 
       - name: Install Dependencies
@@ -109,7 +111,7 @@ jobs:
   # 3. macOS 原生桌面端编译预检 (macOS)
   verify-macos-desktop-build:
     name: Verify macOS Desktop Debug Build
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -118,6 +120,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: '3.47.4'
           cache: true
 
       - name: Install Dependencies
@@ -140,6 +143,7 @@ jobs:
         uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
+          flutter-version: '3.47.4'
           cache: true
 
       - name: Install Dependencies

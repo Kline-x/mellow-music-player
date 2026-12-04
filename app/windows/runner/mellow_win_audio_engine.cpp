@@ -1557,8 +1557,9 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
   uint32_t target_rate = 44100;
   uint32_t target_channels = 2;
   Microsoft::WRL::ComPtr<IMFMediaType> native_type;
-  if (SUCCEEDED(reader->GetNativeMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-                                           0, &native_type)) &&
+  if (SUCCEEDED(reader->GetNativeMediaType(
+          static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0,
+          &native_type)) &&
       native_type) {
     UINT32 native_rate = 0;
     if (SUCCEEDED(native_type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,
@@ -1593,7 +1594,8 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
       media_type->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
     }
     return SUCCEEDED(reader->SetCurrentMediaType(
-        MF_SOURCE_READER_FIRST_AUDIO_STREAM, nullptr, media_type.Get()));
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr,
+        media_type.Get()));
   };
 
   bool negotiated = try_negotiate(MFAudioFormat_Float, target_channels, target_rate);
@@ -1623,8 +1625,9 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
   uint32_t src_channels = target_channels;
   bool is_float_pcm = true;
   uint32_t bits_per_sample = 32;
-  if (SUCCEEDED(reader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM,
-                                            &actual_type)) &&
+  if (SUCCEEDED(reader->GetCurrentMediaType(
+          static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
+          &actual_type)) &&
       actual_type) {
     UINT32 actual_rate = 0;
     UINT32 actual_ch = 0;
@@ -1657,7 +1660,8 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
   PROPVARIANT dur_var;
   PropVariantInit(&dur_var);
   if (SUCCEEDED(reader->GetPresentationAttribute(
-          MF_SOURCE_READER_MEDIASOURCE, MF_PD_DURATION, &dur_var))) {
+          static_cast<DWORD>(MF_SOURCE_READER_MEDIASOURCE), MF_PD_DURATION,
+          &dur_var))) {
     if (dur_var.vt == VT_UI8) {
       duration_ms = static_cast<int64_t>(dur_var.uhVal.QuadPart / 10000ULL);
     } else if (dur_var.vt == VT_I8) {
@@ -1830,8 +1834,9 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
     DWORD flags = 0;
     LONGLONG sample_ts = 0;
     Microsoft::WRL::ComPtr<IMFSample> sample;
-    hr = reader->ReadSample(MF_SOURCE_READER_FIRST_AUDIO_STREAM, 0, nullptr,
-                            &flags, &sample_ts, &sample);
+    hr = reader->ReadSample(
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr,
+        &flags, &sample_ts, &sample);
     if (FAILED(hr)) {
       emit_error("MF_READ_FAILED", "音频解码流读取异常");
       break;

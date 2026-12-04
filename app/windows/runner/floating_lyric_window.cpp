@@ -175,10 +175,12 @@ void FloatingLyricWindow::UpdateWindowSizeAndClampPosition(bool apply_position) 
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0);
   }
 
-  const int min_x = work_area.left;
-  const int max_x = (std::max)(work_area.left, static_cast<int>(work_area.right) - w);
-  const int min_y = work_area.top;
-  const int max_y = (std::max)(work_area.top, static_cast<int>(work_area.bottom) - h);
+  const int min_x = static_cast<int>(work_area.left);
+  const int max_x =
+      (std::max)(min_x, static_cast<int>(work_area.right) - w);
+  const int min_y = static_cast<int>(work_area.top);
+  const int max_y =
+      (std::max)(min_y, static_cast<int>(work_area.bottom) - h);
 
   pos_x_ = (std::max)(min_x, (std::min)(pos_x_, max_x));
   pos_y_ = (std::max)(min_y, (std::min)(pos_y_, max_y));

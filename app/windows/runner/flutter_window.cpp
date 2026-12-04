@@ -358,7 +358,11 @@ void FlutterWindow::UpdateWinRtSmtcMetadata(const std::string& title,
     const ScopedHString h_album(Utf8ToWide(album));
     music->put_Title(h_title.Get());
     music->put_Artist(h_artist.Get());
-    music->put_AlbumTitle(h_album.Get());
+    Microsoft::WRL::ComPtr<ABI::Windows::Media::IMusicDisplayProperties2>
+        music2;
+    if (SUCCEEDED(music.As(&music2)) && music2) {
+      music2->put_AlbumTitle(h_album.Get());
+    }
   }
 
   // 按 cover_url 去重，避免同专辑/同曲目重复更新导致系统卡片封面反复下载闪烁
