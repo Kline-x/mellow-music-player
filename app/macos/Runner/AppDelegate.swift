@@ -32,7 +32,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     return panel
   }()
 
-  private var activeSecurityScopedURLs: [URL] = []
+  private var activeSecurityScopedURLs: [String: URL] = [:]
 
   private var targetWindow: NSWindow? {
     return mainWindow
@@ -62,7 +62,8 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
   }
 
   override func applicationWillTerminate(_ notification: Notification) {
-    for url in activeSecurityScopedURLs {
+    MellowLxJsSandbox.shared.disposeAll()
+    for url in activeSecurityScopedURLs.values {
       url.stopAccessingSecurityScopedResource()
     }
     activeSecurityScopedURLs.removeAll()
@@ -125,6 +126,9 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
 
     // 1. 原生实时 DSP 音频与控制中心通道
     MellowAppleAudioEngine.shared.register(with: messenger)
+
+    // 1.5 原生 JavaScriptCore 零膨胀落雪沙箱通道
+    MellowLxJsSandbox.shared.register(with: messenger)
 
     // 2. 托盘通道
     trayChannel = FlutterMethodChannel(
@@ -315,6 +319,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
       case "init":
         result(true)
       case "updateMetadata":
+        let trackId = (args?["trackId"] as? String) ?? (args?["id"] as? String) ?? ""
         let title = args?["title"] as? String ?? ""
         let artist = args?["artist"] as? String ?? ""
         let album = args?["album"] as? String ?? ""
@@ -322,6 +327,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
         let durationMs = (args?["durationMs"] as? NSNumber)?.int64Value ?? 0
         let isPlaying = args?["isPlaying"] as? Bool
         MellowAppleAudioEngine.shared.updateNowPlaying(
+          trackId: trackId,
           title: title,
           artist: artist,
           album: album,
@@ -456,8 +462,7 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
           result(nil)
           return
         }
-        _ = url.startAccessingSecurityScopedResource()
-        self?.activeSecurityScopedURLs.append(url)
+        self?.registerActiveSecurityScopedURL(url)
         self?.saveSecurityScopedBookmark(for: url)
         result(url.path)
       }
@@ -471,29 +476,57 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
     }
   }
 
+  private func registerActiveSecurityScopedURL(_ url: URL) {
+    let pathKey = url.standardizedFileURL.path
+    if let existingUrl = activeSecurityScopedURLs[pathKey] {
+      if existingUrl == url {
+        return
+      }
+      existingUrl.stopAccessingSecurityScopedResource()
+      activeSecurityScopedURLs.removeValue(forKey: pathKey)
+    }
+    if url.startAccessingSecurityScopedResource() {
+      activeSecurityScopedURLs[pathKey] = url
+    }
+  }
+
   private func saveSecurityScopedBookmark(for url: URL) {
+    let pathKey = url.standardizedFileURL.path
     do {
       let data = try url.bookmarkData(
         options: [.withSecurityScope],
         includingResourceValuesForKeys: nil,
         relativeTo: nil
       )
-      var existing = UserDefaults.standard.array(forKey: Self.bookmarksKey) as? [Data] ?? []
-      if !existing.contains(data) {
-        existing.append(data)
-        // 最多保留最近 16 个目录授权
-        if existing.count > 16 {
-          existing.removeFirst(existing.count - 16)
+      var bookmarkDict = UserDefaults.standard.dictionary(forKey: Self.bookmarksKey) as? [String: Data] ?? [:]
+      bookmarkDict[pathKey] = data
+      // 最多保留最近 16 个目录授权，按路径键去重防止冗余堆积
+      if bookmarkDict.count > 16 {
+        let keysToKeep = Array(bookmarkDict.keys.filter { $0 != pathKey }.sorted().suffix(15))
+        var trimmed: [String: Data] = [:]
+        for key in keysToKeep {
+          trimmed[key] = bookmarkDict[key]
         }
-        UserDefaults.standard.set(existing, forKey: Self.bookmarksKey)
+        trimmed[pathKey] = data
+        bookmarkDict = trimmed
       }
+      UserDefaults.standard.set(bookmarkDict, forKey: Self.bookmarksKey)
     } catch {}
   }
 
   private func restoreSecurityScopedBookmarks() {
-    let saved = UserDefaults.standard.array(forKey: Self.bookmarksKey) as? [Data] ?? []
-    var refreshed: [Data] = []
-    for data in saved {
+    let candidates: [Data]
+    if let savedDict = UserDefaults.standard.dictionary(forKey: Self.bookmarksKey) as? [String: Data] {
+      candidates = Array(savedDict.values)
+    } else if let legacyList = UserDefaults.standard.array(forKey: Self.bookmarksKey) as? [Data] {
+      // 平滑兼容迁移旧版本数组格式书签
+      candidates = legacyList
+    } else {
+      return
+    }
+
+    var refreshed: [String: Data] = [:]
+    for data in candidates {
       var isStale = false
       do {
         let url = try URL(
@@ -502,24 +535,26 @@ class AppDelegate: FlutterAppDelegate, NSWindowDelegate {
           relativeTo: nil,
           bookmarkDataIsStale: &isStale
         )
-        if url.startAccessingSecurityScopedResource() {
-          activeSecurityScopedURLs.append(url)
+        let pathKey = url.standardizedFileURL.path
+        // 若目录已被删除且无法访问，视为失效书签予以剔除
+        guard FileManager.default.fileExists(atPath: pathKey) else {
+          continue
         }
+        registerActiveSecurityScopedURL(url)
         if isStale,
            let fresh = try? url.bookmarkData(
              options: [.withSecurityScope],
              includingResourceValuesForKeys: nil,
              relativeTo: nil
            ) {
-          refreshed.append(fresh)
+          refreshed[pathKey] = fresh
         } else {
-          refreshed.append(data)
+          refreshed[pathKey] = data
         }
       } catch {}
     }
-    if !refreshed.isEmpty {
-      UserDefaults.standard.set(refreshed, forKey: Self.bookmarksKey)
-    }
+    // 无条件回写，确保全部失效的目录书签能够被正常清理
+    UserDefaults.standard.set(refreshed, forKey: Self.bookmarksKey)
   }
 
   // MARK: - 托盘菜单动作
