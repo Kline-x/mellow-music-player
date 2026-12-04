@@ -168,6 +168,16 @@ void main() {
               'source': 'kw',
             }
           ],
+          'loveList': [
+            {
+              'id': 'lx_fav_1',
+              'name': '红心测试曲目',
+              'singer': '周杰伦',
+              'albumName': '叶惠美',
+              'interval': '04:00',
+              'source': 'kw',
+            }
+          ],
           'userList': [
             {
               'id': 'lx_list_1',
@@ -200,7 +210,10 @@ void main() {
 
       final received = await receiveFuture.timeout(const Duration(seconds: 3));
       expect(received.favorites.length, 1);
-      expect(received.favorites.first.track.title, 'LX 格式曲目');
+      expect(received.favorites.first.track.title, '红心测试曲目');
+      // 严禁 defaultList 试听队列污染红心收藏或墓碑记录
+      expect(received.favorites.any((f) => f.track.title == 'LX 格式曲目'), isFalse);
+      expect(received.favorites.any((f) => f.isRemoved), isFalse);
       expect(received.playlists.length, 1);
       expect(received.playlists.first.name, '外部导入歌单');
     });

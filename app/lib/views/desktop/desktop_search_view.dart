@@ -12,6 +12,7 @@ import '../../core/audio/track_model.dart';
 import '../../core/sources/online_music_service.dart';
 import '../../core/storage/storage_service.dart';
 import '../common/modals.dart';
+import 'pages/desktop_song_table_view.dart';
 
 /// 桌面端独立全屏搜索主视图 (DesktopSearchView)
 /// 使用 ListView.builder (SliverChildBuilderDelegate) 对单曲结果实行惰性虚拟化渲染
@@ -338,59 +339,83 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     final hasResults = _searchResults.isNotEmpty ||
         _playlistResults.isNotEmpty ||
         _artistResults.isNotEmpty;
-    final isVirtualizedSongList = !_isLoading &&
-        _currentQuery.isNotEmpty &&
-        hasResults &&
-        _activeCategory == 'songs' &&
-        _searchResults.isNotEmpty;
-
-    // 虚拟化结构：始终维护唯一 ListView (SliverList)，单曲列表按可视区按需实例化
-    final int itemCount = isVirtualizedSongList
-        ? 3 + _searchResults.length // [0: 头部+搜索框, 1: 操作栏+表头, 2..N+1: 歌曲行, N+2: 底部]
-        : 2; // [0: 头部+搜索框, 1: 状态/歌单/歌手/预搜索视图]
 
     return Scrollbar(
       controller: _scrollController,
       thumbVisibility: false,
-      child: ListView.builder(
+      child: CustomScrollView(
         controller: _scrollController,
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(32, 24, 32, 128),
-        itemCount: itemCount,
-        itemBuilder: (context, index) {
-          if (index == 0) {
-            return _buildSearchHeaderAndInput(theme, player, isDark);
-          }
-
-          if (isVirtualizedSongList) {
-            if (index == 1) {
-              return _buildSongsTableHeaderSection(theme, player, isDark);
-            }
-            final songIndex = index - 2;
-            if (songIndex < _searchResults.length) {
-              final track = _searchResults[songIndex];
-              return RepaintBoundary(
-                child: _buildSongRow(context, theme, player, track, songIndex),
-              );
-            }
-            return _buildSongsFooterSection(theme);
-          }
-
-          if (_isLoading) {
-            return _buildLoadingState(theme);
-          } else if (_currentQuery.isNotEmpty && hasResults) {
-            if (_activeCategory == 'playlists') {
-              return _buildPlaylistsResultsView(theme, player);
-            } else if (_activeCategory == 'artists') {
-              return _buildArtistsResultsView(theme, player);
-            }
-            return _buildEmptySongsCategory(theme);
-          } else if (_currentQuery.isNotEmpty) {
-            return _buildEmptyResultsView(theme);
-          } else {
-            return _buildPreSearchView(theme);
-          }
-        },
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(32, 24, 32, 0),
+            sliver: SliverToBoxAdapter(
+              child: _buildSearchHeaderAndInput(theme, player, isDark),
+            ),
+          ),
+          if (_isLoading)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+              sliver: SliverToBoxAdapter(
+                child: _buildLoadingState(theme),
+              ),
+            )
+          else if (_currentQuery.isNotEmpty && hasResults) ...[
+            if (_activeCategory == 'songs') ...[
+              if (_searchResults.isEmpty)
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+                  sliver: SliverToBoxAdapter(
+                    child: _buildEmptySongsCategory(theme),
+                  ),
+                )
+              else ...[
+                SliverPadding(
+                  padding: const EdgeInsets.symmetric(horizontal: 32),
+                  sliver: SliverToBoxAdapter(
+                    child: _buildSongsTableHeaderSection(theme, player, isDark),
+                  ),
+                ),
+                SliverPadding(
+                  padding: const EdgeInsets.symmetric(horizontal: 32),
+                  sliver: SliverList.builder(
+                    itemCount: _searchResults.length,
+                    itemBuilder: (context, songIndex) {
+                      final track = _searchResults[songIndex];
+                      return RepaintBoundary(
+                        child: _buildSongRow(
+                            context, theme, player, track, songIndex),
+                      );
+                    },
+                  ),
+                ),
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+                  sliver: SliverToBoxAdapter(
+                    child: _buildSongsFooterSection(theme),
+                  ),
+                ),
+              ],
+            ] else if (_activeCategory == 'playlists') ...[
+              ..._buildPlaylistsResultsSlivers(theme),
+            ] else if (_activeCategory == 'artists') ...[
+              ..._buildArtistsResultsSlivers(theme),
+            ],
+          ] else if (_currentQuery.isNotEmpty)
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+              sliver: SliverToBoxAdapter(
+                child: _buildEmptyResultsView(theme),
+              ),
+            )
+          else
+            SliverPadding(
+              padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+              sliver: SliverToBoxAdapter(
+                child: _buildPreSearchView(theme),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -643,7 +668,7 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                             fontWeight: FontWeight.bold,
                             color: theme.textMuted)),
                   ),
-                  const SizedBox(width: 96), // 对齐操作按钮区
+                  const SizedBox(width: 128), // 对齐操作按钮区
                 ],
               ),
             ),
@@ -681,196 +706,245 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
           builder: (context, rowState, _) {
             final isPlayingCurrent = rowState.$1;
             final isFav = rowState.$2;
+            final isPreview = mellowIsPreviewTrack(track);
 
             return Padding(
               padding: const EdgeInsets.only(bottom: 6),
-              child: SoftCard(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
-                borderRadius: MellowRadii.borderR12,
-                onTap: () {
-                  if (_focusNode.hasFocus) _focusNode.unfocus();
-                  player.playTrack(track);
+              child: GestureDetector(
+                behavior: HitTestBehavior.translucent,
+                onSecondaryTapDown: (details) async {
+                  final overlay = Overlay.of(context).context.findRenderObject()
+                      as RenderBox?;
+                  if (overlay == null) return;
+                  final selected = await showMenu<String>(
+                    context: context,
+                    color: theme.cardColor,
+                    shape: RoundedRectangleBorder(
+                        borderRadius: MellowRadii.borderR12),
+                    position: RelativeRect.fromRect(
+                      Rect.fromLTWH(details.globalPosition.dx,
+                          details.globalPosition.dy, 0, 0),
+                      Offset.zero & overlay.size,
+                    ),
+                    items: buildDesktopTrackMenuItems(
+                      theme: theme,
+                      isFavorite: isFav,
+                    ),
+                  );
+                  if (selected != null && context.mounted) {
+                    if (_focusNode.hasFocus) _focusNode.unfocus();
+                    handleDesktopTrackMenuAction(
+                      context,
+                      action: selected,
+                      player: player,
+                      track: track,
+                    );
+                  }
                 },
-                child: Row(
-                  children: [
-                    // 序号 (36px)
-                    SizedBox(
-                      width: 36,
-                      child: isPlayingCurrent
-                          ? Icon(Icons.volume_up_rounded,
-                              size: 16, color: theme.accentColor)
-                          : Text(
-                              (index + 1).toString().padLeft(2, '0'),
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: theme.textMuted,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                    ),
-                    // 封面 (44px + 14px = 58px)
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(8),
-                      child: MellowImage(
-                        url: track.coverUrl,
-                        width: 44,
-                        height: 44,
-                      ),
-                    ),
-                    const SizedBox(width: 14),
-                    // 标题与徽章（窄视口自动收起冗余徽章且严格不溢出）
-                    Expanded(
-                      flex: showAlbum ? 4 : 6,
-                      child: Row(
-                        children: [
-                          Flexible(
-                            child: Text(
-                              track.title,
-                              style: TextStyle(
-                                fontSize: 13.5,
-                                fontWeight: FontWeight.w600,
-                                color: isPlayingCurrent
-                                    ? theme.accentColor
-                                    : theme.textPrimary,
-                              ),
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          if (showBadges) ...[
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 4, vertical: 1),
-                              decoration: BoxDecoration(
-                                border: Border.all(
-                                  color:
-                                      theme.accentColor.withValues(alpha: 0.5),
-                                  width: 0.8,
-                                ),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                track.source.contains('flac') ? 'SQ' : 'HQ',
+                child: SoftCard(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+                  borderRadius: MellowRadii.borderR12,
+                  onTap: () {
+                    if (_focusNode.hasFocus) _focusNode.unfocus();
+                    player.playTrack(track);
+                  },
+                  child: Row(
+                    children: [
+                      // 序号 (36px)
+                      SizedBox(
+                        width: 36,
+                        child: isPlayingCurrent
+                            ? Icon(Icons.volume_up_rounded,
+                                size: 16, color: theme.accentColor)
+                            : Text(
+                                (index + 1).toString().padLeft(2, '0'),
                                 style: TextStyle(
-                                  fontSize: 9,
-                                  fontWeight: FontWeight.bold,
-                                  color: theme.accentColor,
+                                  fontSize: 12,
+                                  color: theme.textMuted,
+                                  fontWeight: FontWeight.w600,
                                 ),
                               ),
-                            ),
-                            const SizedBox(width: 4),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 4, vertical: 1),
-                              decoration: BoxDecoration(
-                                color:
-                                    theme.accentColor.withValues(alpha: 0.1),
-                                borderRadius: BorderRadius.circular(4),
-                              ),
-                              child: Text(
-                                AudioPlayerService.formatSourceDisplayName(
-                                    track.source),
-                                style: TextStyle(
-                                  fontSize: 8.5,
-                                  color: theme.accentColor,
-                                  fontWeight: FontWeight.bold,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ],
                       ),
-                    ),
-                    const SizedBox(width: 8),
-                    // 歌手
-                    Expanded(
-                      flex: showAlbum ? 3 : 4,
-                      child: Text(
-                        track.artist,
-                        style:
-                            TextStyle(fontSize: 13, color: theme.textSecondary),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
+                      // 封面 (44px + 14px = 58px)
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(8),
+                        child: MellowImage(
+                          url: track.coverUrl,
+                          width: 44,
+                          height: 44,
+                        ),
                       ),
-                    ),
-                    // 专辑
-                    if (showAlbum) ...[
-                      const SizedBox(width: 8),
+                      const SizedBox(width: 14),
+                      // 标题与徽章（窄视口自动收起冗余徽章且严格不溢出，试听徽标始终清晰可见）
                       Expanded(
-                        flex: 3,
+                        flex: showAlbum ? 4 : 6,
+                        child: Row(
+                          children: [
+                            Flexible(
+                              child: Text(
+                                track.title,
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: isPlayingCurrent
+                                      ? theme.accentColor
+                                      : theme.textPrimary,
+                                ),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            if (isPreview) ...[
+                              const SizedBox(width: 6),
+                              const MellowPreviewBadge(),
+                            ],
+                            if (showBadges) ...[
+                              const SizedBox(width: 6),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 4, vertical: 1),
+                                decoration: BoxDecoration(
+                                  border: Border.all(
+                                    color:
+                                        theme.accentColor.withValues(alpha: 0.5),
+                                    width: 0.8,
+                                  ),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  track.source.contains('flac') ? 'SQ' : 'HQ',
+                                  style: TextStyle(
+                                    fontSize: 9,
+                                    fontWeight: FontWeight.bold,
+                                    color: theme.accentColor,
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 4),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 4, vertical: 1),
+                                decoration: BoxDecoration(
+                                  color:
+                                      theme.accentColor.withValues(alpha: 0.1),
+                                  borderRadius: BorderRadius.circular(4),
+                                ),
+                                child: Text(
+                                  AudioPlayerService.formatSourceDisplayName(
+                                      track.source),
+                                  style: TextStyle(
+                                    fontSize: 8.5,
+                                    color: theme.accentColor,
+                                    fontWeight: FontWeight.bold,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      // 歌手
+                      Expanded(
+                        flex: showAlbum ? 3 : 4,
                         child: Text(
-                          track.album,
-                          style:
-                              TextStyle(fontSize: 12.5, color: theme.textMuted),
+                          track.artist,
+                          style: TextStyle(
+                              fontSize: 13, color: theme.textSecondary),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                    ],
-                    const SizedBox(width: 8),
-                    // 时长 (56px)
-                    SizedBox(
-                      width: 56,
-                      child: Text(
-                        '${track.duration.inMinutes.remainder(60).toString().padLeft(2, '0')}:${track.duration.inSeconds.remainder(60).toString().padLeft(2, '0')}',
-                        style: TextStyle(fontSize: 12, color: theme.textMuted),
+                      // 专辑
+                      if (showAlbum) ...[
+                        const SizedBox(width: 8),
+                        Expanded(
+                          flex: 3,
+                          child: Text(
+                            track.album,
+                            style: TextStyle(
+                                fontSize: 12.5, color: theme.textMuted),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(width: 8),
+                      // 时长 (56px)
+                      SizedBox(
+                        width: 56,
+                        child: Text(
+                          '${track.duration.inMinutes.remainder(60).toString().padLeft(2, '0')}:${track.duration.inSeconds.remainder(60).toString().padLeft(2, '0')}',
+                          style:
+                              TextStyle(fontSize: 12, color: theme.textMuted),
+                        ),
                       ),
-                    ),
-                    // 操作按钮群 (固定 96px，严格对齐表头)
-                    SizedBox(
-                      width: 96,
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.end,
-                        children: [
-                          GestureDetector(
-                            onTap: () => player.toggleFavorite(track.id, track),
-                            child: Icon(
-                              isFav
-                                  ? Icons.favorite_rounded
-                                  : Icons.favorite_border_rounded,
-                              size: 18,
-                              color: isFav
-                                  ? const Color(0xFFEF4444)
-                                  : theme.textMuted,
-                            ),
-                          ),
-                          const SizedBox(width: 14),
-                          GestureDetector(
-                            onTap: () {
-                              showDialog(
-                                context: context,
-                                builder: (_) =>
-                                    AddToPlaylistModal(track: track),
-                              );
-                            },
-                            child: Icon(Icons.playlist_add_rounded,
-                                size: 20, color: theme.textMuted),
-                          ),
-                          const SizedBox(width: 12),
-                          GestureDetector(
-                            onTap: () => player.playTrack(track),
-                            child: Container(
-                              padding: const EdgeInsets.all(5),
-                              decoration: BoxDecoration(
-                                color:
-                                    theme.accentColor.withValues(alpha: 0.15),
-                                shape: BoxShape.circle,
+                      // 操作按钮群 (固定 128px，严格对齐表头)
+                      SizedBox(
+                        width: 128,
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.end,
+                          children: [
+                            Tooltip(
+                              message: '下一首播放',
+                              child: GestureDetector(
+                                onTap: () => desktopInsertTrackAsPlayNext(
+                                    context, player, track),
+                                child: Icon(Icons.playlist_play_rounded,
+                                    size: 20, color: theme.textMuted),
                               ),
+                            ),
+                            const SizedBox(width: 10),
+                            GestureDetector(
+                              onTap: () =>
+                                  player.toggleFavorite(track.id, track),
                               child: Icon(
-                                isPlayingCurrent
-                                    ? Icons.pause_rounded
-                                    : Icons.play_arrow_rounded,
-                                size: 16,
-                                color: theme.accentColor,
+                                isFav
+                                    ? Icons.favorite_rounded
+                                    : Icons.favorite_border_rounded,
+                                size: 18,
+                                color: isFav
+                                    ? const Color(0xFFEF4444)
+                                    : theme.textMuted,
                               ),
                             ),
-                          ),
-                        ],
+                            const SizedBox(width: 10),
+                            GestureDetector(
+                              onTap: () {
+                                showDialog(
+                                  context: context,
+                                  builder: (_) =>
+                                      AddToPlaylistModal(track: track),
+                                );
+                              },
+                              child: Icon(Icons.playlist_add_rounded,
+                                  size: 20, color: theme.textMuted),
+                            ),
+                            const SizedBox(width: 10),
+                            GestureDetector(
+                              onTap: () => player.playTrack(track),
+                              child: Container(
+                                padding: const EdgeInsets.all(5),
+                                decoration: BoxDecoration(
+                                  color:
+                                      theme.accentColor.withValues(alpha: 0.15),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(
+                                  isPlayingCurrent
+                                      ? Icons.pause_rounded
+                                      : Icons.play_arrow_rounded,
+                                  size: 16,
+                                  color: theme.accentColor,
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             );
@@ -1531,71 +1605,88 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
     );
   }
 
-  Widget _buildPlaylistsResultsView(
-      ThemeProvider theme, AudioPlayerService player) {
+  List<Widget> _buildPlaylistsResultsSlivers(ThemeProvider theme) {
     if (_isLoadingPlaylists) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 40),
-          child: CircularProgressIndicator(
-              valueColor: AlwaysStoppedAnimation(theme.accentColor)),
+      return [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(32, 40, 32, 128),
+          sliver: SliverToBoxAdapter(
+            child: Center(
+              child: CircularProgressIndicator(
+                  valueColor: AlwaysStoppedAnimation(theme.accentColor)),
+            ),
+          ),
         ),
-      );
+      ];
     }
 
     if (_playlistResults.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 40),
-          child: Column(
+      return [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(32, 40, 32, 128),
+          sliver: SliverToBoxAdapter(
+            child: Center(
+              child: Column(
+                children: [
+                  Icon(Icons.queue_music_rounded,
+                      size: 48, color: theme.textMuted),
+                  const SizedBox(height: 12),
+                  Text('未找到相关公开歌单',
+                      style: TextStyle(color: theme.textMuted, fontSize: 13)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ];
+    }
+
+    return [
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(32, 0, 32, 16),
+        sliver: SliverToBoxAdapter(
+          child: Row(
             children: [
-              Icon(Icons.queue_music_rounded, size: 48, color: theme.textMuted),
-              const SizedBox(height: 12),
-              Text('未找到相关公开歌单',
-                  style: TextStyle(color: theme.textMuted, fontSize: 13)),
+              Text(
+                '相关歌单',
+                style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: theme.textPrimary),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: theme.accentColor.withValues(alpha: 0.15),
+                  borderRadius: MellowRadii.borderPill,
+                ),
+                child: Text(
+                  '${_playlistResults.length} 个公开歌单',
+                  style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: theme.accentColor),
+                ),
+              ),
             ],
           ),
         ),
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Text(
-              '相关歌单',
-              style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: theme.textPrimary),
-            ),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: theme.accentColor.withValues(alpha: 0.15),
-                borderRadius: MellowRadii.borderPill,
-              ),
-              child: Text(
-                '${_playlistResults.length} 个公开歌单',
-                style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: theme.accentColor),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 16,
-          runSpacing: 16,
-          children: _playlistResults.map((pl) {
-            return SizedBox(
-              width: 190,
-              child: SoftCard(
+      ),
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+        sliver: SliverGrid(
+          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+            maxCrossAxisExtent: 215,
+            mainAxisExtent: 248,
+            crossAxisSpacing: 16,
+            mainAxisSpacing: 16,
+          ),
+          delegate: SliverChildBuilderDelegate(
+            (context, index) {
+              final pl = _playlistResults[index];
+              return SoftCard(
                 padding: const EdgeInsets.all(12),
                 borderRadius: MellowRadii.borderR16,
                 onTap: () {
@@ -1607,13 +1698,15 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(10),
-                      child: MellowImage(
-                        url: pl.coverUrl,
-                        width: 166,
-                        height: 166,
-                        fit: BoxFit.cover,
+                    Expanded(
+                      child: ClipRRect(
+                        borderRadius: BorderRadius.circular(10),
+                        child: MellowImage(
+                          url: pl.coverUrl,
+                          width: double.infinity,
+                          height: double.infinity,
+                          fit: BoxFit.cover,
+                        ),
                       ),
                     ),
                     const SizedBox(height: 10),
@@ -1636,93 +1729,112 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                     ),
                   ],
                 ),
-              ),
-            );
-          }).toList(),
+              );
+            },
+            childCount: _playlistResults.length,
+          ),
         ),
-      ],
-    );
+      ),
+    ];
   }
 
-  Widget _buildArtistsResultsView(
-      ThemeProvider theme, AudioPlayerService player) {
+  List<Widget> _buildArtistsResultsSlivers(ThemeProvider theme) {
     if (_isLoadingArtists) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 40),
-          child: CircularProgressIndicator(
-              valueColor: AlwaysStoppedAnimation(theme.accentColor)),
+      return [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(32, 40, 32, 128),
+          sliver: SliverToBoxAdapter(
+            child: Center(
+              child: CircularProgressIndicator(
+                  valueColor: AlwaysStoppedAnimation(theme.accentColor)),
+            ),
+          ),
         ),
-      );
+      ];
     }
 
     if (_artistResults.isEmpty) {
-      return Center(
-        child: Padding(
-          padding: const EdgeInsets.symmetric(vertical: 40),
-          child: Column(
+      return [
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(32, 40, 32, 128),
+          sliver: SliverToBoxAdapter(
+            child: Center(
+              child: Column(
+                children: [
+                  Icon(Icons.person_off_rounded,
+                      size: 48, color: theme.textMuted),
+                  const SizedBox(height: 12),
+                  Text('未找到相关歌手档案',
+                      style: TextStyle(color: theme.textMuted, fontSize: 13)),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ];
+    }
+
+    return [
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(32, 0, 32, 16),
+        sliver: SliverToBoxAdapter(
+          child: Row(
             children: [
-              Icon(Icons.person_off_rounded, size: 48, color: theme.textMuted),
-              const SizedBox(height: 12),
-              Text('未找到相关歌手档案',
-                  style: TextStyle(color: theme.textMuted, fontSize: 13)),
+              Text(
+                '相关歌手',
+                style: TextStyle(
+                    fontSize: 18,
+                    fontWeight: FontWeight.bold,
+                    color: theme.textPrimary),
+              ),
+              const SizedBox(width: 8),
+              Container(
+                padding:
+                    const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: theme.accentColor.withValues(alpha: 0.15),
+                  borderRadius: MellowRadii.borderPill,
+                ),
+                child: Text(
+                  '${_artistResults.length} 位歌手',
+                  style: TextStyle(
+                      fontSize: 11,
+                      fontWeight: FontWeight.bold,
+                      color: theme.accentColor),
+                ),
+              ),
             ],
           ),
         ),
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Row(
-          children: [
-            Text(
-              '相关歌手',
-              style: TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                  color: theme.textPrimary),
-            ),
-            const SizedBox(width: 8),
-            Container(
-              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-              decoration: BoxDecoration(
-                color: theme.accentColor.withValues(alpha: 0.15),
-                borderRadius: MellowRadii.borderPill,
-              ),
-              child: Text(
-                '${_artistResults.length} 位歌手',
-                style: TextStyle(
-                    fontSize: 11,
-                    fontWeight: FontWeight.bold,
-                    color: theme.accentColor),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 16),
-        Wrap(
-          spacing: 16,
-          runSpacing: 16,
-          children: _artistResults.map((a) {
-            return SizedBox(
-              width: 175,
-              child: SoftCard(
+      ),
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+        sliver: SliverGrid(
+          gridDelegate: const SliverGridDelegateWithMaxCrossAxisExtent(
+            maxCrossAxisExtent: 195,
+            mainAxisExtent: 232,
+            crossAxisSpacing: 16,
+            mainAxisSpacing: 16,
+          ),
+          delegate: SliverChildBuilderDelegate(
+            (context, index) {
+              final a = _artistResults[index];
+              return SoftCard(
                 padding: const EdgeInsets.all(16),
                 borderRadius: MellowRadii.borderR16,
                 onTap: () => widget.onNavigate('artist_detail', a.name),
                 child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
                     ClipOval(
                       child: MellowImage(
                         url: a.avatarUrl,
-                        width: 90,
-                        height: 90,
+                        width: 88,
+                        height: 88,
                         fit: BoxFit.cover,
                       ),
                     ),
-                    const SizedBox(height: 12),
+                    const SizedBox(height: 10),
                     Text(
                       a.name,
                       maxLines: 1,
@@ -1751,11 +1863,12 @@ class _DesktopSearchViewState extends State<DesktopSearchView> {
                     ),
                   ],
                 ),
-              ),
-            );
-          }).toList(),
+              );
+            },
+            childCount: _artistResults.length,
+          ),
         ),
-      ],
-    );
+      ),
+    ];
   }
 }

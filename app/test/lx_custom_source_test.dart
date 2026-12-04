@@ -280,7 +280,8 @@ proc.exec('calc.exe');
       // 验证标题与组件渲染
       expect(find.text('音源引擎与外部脚本管理'), findsOneWidget);
       expect(find.text('全局首选音质偏好'), findsOneWidget);
-      expect(find.text('脚本静态安全校验已启用'), findsOneWidget);
+      expect(find.text('JS 沙箱与安全代理已启用'), findsOneWidget);
+      expect(find.text('真实可用主源:'), findsOneWidget);
       expect(find.text('导入自定义脚本'), findsOneWidget);
 
       // 验证官方六维音源卡片与方案 A 默认落雪聚合音源卡片渲染
@@ -290,8 +291,8 @@ proc.exec('calc.exe');
       expect(find.text('QQ音乐'), findsOneWidget);
       expect(find.text('网易云音乐'), findsOneWidget);
       expect(find.text('默认落雪聚合音源'), findsNWidgets(2)); // 当前主音源指示器与扩展音源卡片
-      // 诚实化标注：落雪社区 API 协议驱动 · 原生沙箱安全调度
-      expect(find.text('落雪社区 API 协议驱动 · 原生沙箱安全调度'), findsOneWidget);
+      // 诚实化标注：落雪原生 JS 沙箱引擎 (隔离执行 · SSRF 代理)
+      expect(find.text(LxCustomScriptDriver.executionModeLabel), findsOneWidget);
 
       // 点击切换全局音质偏好至 320K
       final chip320 = find.text('320K · 高品质');

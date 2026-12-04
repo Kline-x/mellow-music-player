@@ -107,7 +107,14 @@ void main() {
   group('用户视角 E2E 验收 - 14 项体验缺陷全面回归', () {
     test('ISSUE-13: 内置曲库彻底清除失效外链、合法 ID 隔离且注入直链后正常切歌播放', () async {
       final allTracks = getAllKnownTracks();
-      expect(allTracks.length >= 33, isTrue);
+      expect(allTracks.length, greaterThanOrEqualTo(20));
+      for (final station in presetRadioStations) {
+        expect(
+          allTracks.any((t) => t.id == station.track.id),
+          isFalse,
+          reason: 'getAllKnownTracks() 必须剥离独立电台助眠白噪音池 (${station.id})',
+        );
+      }
       for (final track in allTracks) {
         expect(
           track.audioUrl,
@@ -123,7 +130,7 @@ void main() {
       expect(track1!.id, 'netease_160488');
       expect(track1.title, '云水禅心');
 
-      final trackNew = findKnownTrackById('chart-new-1');
+      final trackNew = findKnownTrackById('netease_2063864551');
       expect(trackNew, isNotNull);
       expect(trackNew!.artist, '郑润泽');
       expect(trackNew.id, isNot(equals(track1.id)));
@@ -134,7 +141,7 @@ void main() {
       addTearDown(player.dispose);
 
       final playable1 = track1.copyWith(audioUrl: 'https://music.126.net/mock/160488.mp3');
-      final playable2 = trackNew.copyWith(audioUrl: 'https://music.126.net/mock/chart-new-1.mp3');
+      final playable2 = trackNew.copyWith(audioUrl: 'https://music.126.net/mock/2063864551.mp3');
       player.playPlaylist([playable1, playable2]);
       await Future<void>.delayed(const Duration(milliseconds: 50));
       expect(player.isPlaying, isTrue);
@@ -148,18 +155,20 @@ void main() {
 
     test('ISSUE-11: 收藏曲目跨曲库实体持久化，清空当前播放队列后收藏完好无损', () async {
       final player = AudioPlayerService();
+      addTearDown(player.dispose);
 
-      // 收藏一首榜单新歌
-      player.toggleFavorite('chart-new-1');
-      expect(player.isFavorite('chart-new-1'), isTrue);
+      // 收藏一首真实榜单新歌
+      const targetId = 'netease_2063864551';
+      player.toggleFavorite(targetId);
+      expect(player.isFavorite(targetId), isTrue);
 
       // 清空当前播放队列
       player.clearQueue();
       expect(player.playlist.isEmpty, isTrue);
 
       // 验证收藏曲目跨列表跨队列依然完好无损！
-      expect(player.isFavorite('chart-new-1'), isTrue);
-      expect(player.favoriteTracks.any((t) => t.id == 'chart-new-1'), isTrue);
+      expect(player.isFavorite(targetId), isTrue);
+      expect(player.favoriteTracks.any((t) => t.id == targetId), isTrue);
     });
 
     test('ISSUE-10: 外部导入歌单本地持久化测试', () async {

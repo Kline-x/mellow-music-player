@@ -1,11 +1,16 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
 import 'package:mellow_music/core/audio/equalizer_manager.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
 import 'package:mellow_music/core/sources/online_music_service.dart';
+import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/navigation/desktop_scaffold.dart';
 import 'package:mellow_music/views/mobile/mobile_pages.dart';
 
@@ -14,6 +19,9 @@ void main() {
     late ThemeProvider themeProvider;
     late AudioPlayerService audioPlayerService;
     late EqualizerManager equalizerManager;
+    late NeteaseMusicService prevNetease;
+    late ItunesMusicService prevItunes;
+    late bool prevKuwo;
 
     setUpAll(() {
       OnlineMusicService.mockTopPlaylistsFetcher = ({cat = '全部', offset = 0, limit = 30}) async {
@@ -61,10 +69,61 @@ void main() {
       OnlineMusicService.mockTopPlaylistsFetcher = null;
     });
 
-    setUp(() {
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      await StorageService.instance.init();
+
+      prevNetease = OnlineMusicService.neteaseService;
+      prevItunes = OnlineMusicService.itunesService;
+      prevKuwo = OnlineMusicService.enableKuwoSearch;
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.clearUrlCache();
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((request) async {
+          if (request.url.path.contains('/lyric')) {
+            return http.Response.bytes(
+              utf8.encode(jsonEncode({'lrc': {'lyric': ''}})),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': 200,
+                'data': [
+                  {
+                    'id': 1430224862,
+                    'url': 'https://music.126.net/mock/radio.mp3',
+                    'br': 320000,
+                    'code': 200,
+                    'type': 'mp3',
+                  }
+                ],
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => http.Response(jsonEncode({'results': []}), 200)),
+      );
+
       themeProvider = ThemeProvider();
       audioPlayerService = AudioPlayerService();
       equalizerManager = EqualizerManager();
+    });
+
+    tearDown(() {
+      audioPlayerService.pause();
+      audioPlayerService.dispose();
+      equalizerManager.dispose();
+      OnlineMusicService.neteaseService = prevNetease;
+      OnlineMusicService.itunesService = prevItunes;
+      OnlineMusicService.enableKuwoSearch = prevKuwo;
+      OnlineMusicService.clearUrlCache();
     });
 
     Widget buildDesktopApp() {
@@ -141,21 +200,21 @@ void main() {
       await tester.tap(podcastNav);
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 1. 验证 4 大电台节目存在
-      expect(find.text('深夜治愈故事馆'), findsOneWidget);
-      expect(find.text('助眠白噪音与雨声'), findsOneWidget);
-      expect(find.text('音乐背后的人文故事'), findsOneWidget);
-      expect(find.text('科技前沿早知道'), findsOneWidget);
+      // 1. 验证真实网易云电台前 4 档节目存在
+      expect(find.text('静谧夜读 · 深夜伴奏钢琴'), findsOneWidget);
+      expect(find.text('助眠白噪音与纯净雨声'), findsOneWidget);
+      expect(find.text('夜色钢琴 · 时光随想'), findsOneWidget);
+      expect(find.text('深度专注 · 微电流合成器'), findsOneWidget);
 
-      // 2. 点击“助眠白噪音与雨声”，验证播放的是专属自然白噪音节目
-      await tester.tap(find.text('助眠白噪音与雨声'));
+      // 2. 点击“助眠白噪音与纯净雨声”，验证播放的是真实绑定网易云白噪音曲目
+      await tester.tap(find.text('助眠白噪音与纯净雨声'));
       await tester.pump(const Duration(milliseconds: 100));
 
       expect(audioPlayerService.isPlaying, isTrue);
-      expect(audioPlayerService.currentTrack?.title, equals('松针夜雨 · 深林空溪'));
-      expect(audioPlayerService.currentTrack?.artist, equals('自然声学实验室'));
-      // 验证歌词为声学环境说明，而非流行歌曲歌词
-      expect(audioPlayerService.currentTrack?.lyrics.any((l) => l.text.contains('粉红噪声')), isTrue);
+      expect(audioPlayerService.currentTrack?.title, equals('雨声（白噪音助眠）'));
+      expect(audioPlayerService.currentTrack?.artist, equals('迷幻森林'));
+      // 已彻底清除预设假歌词，等待在线通道真实解析而非预置伪造说明
+      expect(audioPlayerService.currentTrack?.lyrics.isEmpty, isTrue);
 
       audioPlayerService.pause();
       await tester.pump(const Duration(milliseconds: 100));
@@ -198,16 +257,16 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 验证移动端显示真实电台节目与听众数
-      expect(find.text('深夜治愈故事馆'), findsOneWidget);
+      // 验证移动端显示真实网易云电台节目与听众数
+      expect(find.text('静谧夜读 · 深夜伴奏钢琴'), findsOneWidget);
       expect(find.text('24.8万在听'), findsOneWidget);
 
-      // 点击播放深夜治愈故事馆
-      await tester.tap(find.text('深夜治愈故事馆'));
+      // 点击播放静谧夜读 · 深夜伴奏钢琴
+      await tester.tap(find.text('静谧夜读 · 深夜伴奏钢琴'));
       await tester.pump(const Duration(milliseconds: 100));
 
       expect(audioPlayerService.isPlaying, isTrue);
-      expect(audioPlayerService.currentTrack?.title, equals('伴月入眠 · 晚安夜读'));
+      expect(audioPlayerService.currentTrack?.title, equals('轻音乐钢琴｜夜灯'));
 
       audioPlayerService.pause();
       await tester.pump(const Duration(milliseconds: 100));

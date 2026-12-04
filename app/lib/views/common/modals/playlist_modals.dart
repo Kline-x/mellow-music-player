@@ -315,7 +315,7 @@ class _CreatePlaylistModalState extends State<CreatePlaylistModal> {
       SnackBar(
         content: Text('已创建自建歌单「$title」${widget.initialTrack != null ? '，并收录单曲' : ''}！'),
         behavior: SnackBarBehavior.floating,
-        margin: const EdgeInsets.fromLTRB(16, 0, 16, 85),
+        margin: mellowDialogSafeMargin(context),
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
       ),
     );

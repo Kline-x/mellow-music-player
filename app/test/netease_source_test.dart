@@ -114,7 +114,22 @@ void main() {
       expect(result.reason, contains('无版权'));
     });
 
-    test('(c) 320k/192k 失败后按序降级到 128k，回传实际码率', () async {
+    test('(b2) 遇 -110 无版权拦截码时立即在首个高音质档位短路，不无效重试后续码率', () async {
+      final requested = <int>[];
+      final client = MockClient((request) async {
+        requested.add(int.parse(request.url.queryParameters['br']!));
+        return _json(_enhanceBody(url: null, code: -110, fee: 1));
+      });
+      final service = NeteaseMusicService(client: client);
+
+      final result = await service.resolveStreamUrl('1330348068');
+
+      expect(requested, [320000]);
+      expect(result.isPlayable, isFalse);
+      expect(result.reason, contains('无版权'));
+    });
+
+    test('(c) 320k/192k 普通缺失失败后按序降级到 128k，回传实际码率', () async {
       final requested = <int>[];
       final client = MockClient((request) async {
         final br = int.parse(request.url.queryParameters['br']!);
@@ -122,7 +137,7 @@ void main() {
         if (br == 128000) {
           return _json(_enhanceBody(url: 'http://m701.music.126.net/128.mp3', br: 128000));
         }
-        return _json(_enhanceBody(url: null, code: -110, fee: 1));
+        return _json(_enhanceBody(url: null, code: 200, fee: 0));
       });
       final service = NeteaseMusicService(client: client);
 

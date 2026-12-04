@@ -96,14 +96,20 @@ class _WebDavConfigModalState extends State<WebDavConfigModal> {
     });
 
     final service = WebDavSyncService(config: config);
-    final ok = await service.testConnection();
-    if (!mounted) return;
+    try {
+      final ok = await service.testConnection();
+      if (!mounted) return;
 
-    setState(() {
-      _isTesting = false;
-      _testSuccess = ok;
-      _testMessage = ok ? 'WebDAV 服务器连接成功，授权有效！' : (service.errorMessage ?? '连接失败，请检查地址或密码');
-    });
+      setState(() {
+        _isTesting = false;
+        _testSuccess = ok;
+        _testMessage = ok
+            ? 'WebDAV 服务器连接成功，授权有效！'
+            : (service.errorMessage ?? '连接失败，请检查地址或密码');
+      });
+    } finally {
+      service.dispose();
+    }
   }
 
   Future<void> _saveConfig() async {
@@ -394,8 +400,8 @@ class _ExportSnapshotModalState extends State<ExportSnapshotModal> {
             spacing: 8,
             runSpacing: 6,
             children: [
-              _buildSummaryBadge('收藏 ${_snapshot.favorites.length} 首', theme),
-              _buildSummaryBadge('歌单 ${_snapshot.playlists.length} 个', theme),
+              _buildSummaryBadge('收藏 ${_snapshot.activeFavoritesCount} 首', theme),
+              _buildSummaryBadge('歌单 ${_snapshot.activePlaylistsCount} 个', theme),
               _buildSummaryBadge('足迹 ${_snapshot.history.length} 条', theme),
               _buildSummaryBadge('EQ ${_snapshot.equalizer.presetName}', theme),
             ],
@@ -510,7 +516,9 @@ class _ImportSnapshotModalState extends State<ImportSnapshotModal> {
         Navigator.of(context).pop();
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('成功合并导入 ${snapshot.favorites.length} 首收藏、${snapshot.playlists.length} 个歌单！'),
+            content: Text('成功合并导入 ${snapshot.activeFavoritesCount} 首收藏、${snapshot.activePlaylistsCount} 个歌单！'),
+            behavior: SnackBarBehavior.floating,
+            margin: mellowDialogSafeMargin(context),
           ),
         );
       }
@@ -693,18 +701,28 @@ class _LanPairingModalState extends State<LanPairingModal> {
 
   Future<void> _pushToDevice(LanDevice device) async {
     setState(() => _pushingDeviceId = device.id);
+    final messenger = ScaffoldMessenger.of(context);
+    final safeMargin = mellowDialogSafeMargin(context);
     try {
       final player = context.read<AudioPlayerService>();
       final eq = EqualizerManager.instance;
       final snap = SyncSnapshot.createFromAppState(player: player, eqManager: eq);
-      final ok = await _lanService.pushToDevice(device, snap, authKey: device.authKey);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
+      final manualKey = _targetKeyCtrl.text.trim();
+      final res = await pushSnapshotToLanDeviceWithPairing(
+        context,
+        lanService: _lanService,
+        device: device,
+        snapshot: snap,
+        manualKey: manualKey.isNotEmpty ? manualKey : null,
+      );
+      if (!mounted || res.cancelled) return;
+      messenger.hideCurrentSnackBar();
+      messenger.showSnackBar(
         SnackBar(
-          content: Text(ok
-              ? '成功向「${device.name}」(${device.ip}) 投送当前曲库快照！'
-              : '投送失败，请确认对端设备处于前台并保持在同一局域网'),
-          backgroundColor: ok ? Colors.teal.shade700 : Colors.redAccent,
+          content: Text(res.message),
+          backgroundColor: res.success ? Colors.teal.shade700 : Colors.redAccent,
+          behavior: SnackBarBehavior.floating,
+          margin: safeMargin,
         ),
       );
     } finally {
@@ -741,22 +759,34 @@ class _LanPairingModalState extends State<LanPairingModal> {
       authKey: key.isNotEmpty ? key : null,
     );
 
+    bool isAuthRejected = false;
+    if (!ok) {
+      final online = await _lanService.client.pingDevice(ip, port: port);
+      if (online != null) {
+        isAuthRejected = true;
+      }
+    }
+
     if (!mounted) return;
     setState(() {
       _isPushing = false;
       _pushSuccess = ok;
       _statusMessage = ok
           ? '成功将曲库快照推送到 $ip:$port！'
-          : '投送失败，请检查对端 IP 是否正确且已打开 Mellow Music 同步服务';
+          : (isAuthRejected
+              ? '配对密钥校验失败 (HTTP 401)，请核对目标设备的 8 位配对码'
+              : '投送失败，请检查对端 IP 是否正确且已打开 Mellow Music 同步服务');
     });
 
     if (ok) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text('已成功向 $ip:$port 投送 ${snapshot.favorites.length} 首红心、${snapshot.playlists.length} 个歌单！'),
+          content: Text(
+            '已成功向 $ip:$port 投送 ${snapshot.activeFavoritesCount} 首红心、${snapshot.activePlaylistsCount} 个歌单！',
+          ),
           backgroundColor: Colors.teal.shade700,
           behavior: SnackBarBehavior.floating,
-          margin: const EdgeInsets.fromLTRB(16, 0, 16, 85),
+          margin: mellowDialogSafeMargin(context),
           shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
         ),
       );
@@ -1130,6 +1160,271 @@ class _LanPairingModalState extends State<LanPairingModal> {
                 icon: Icons.send_rounded,
                 isActive: true,
                 onTap: _isPushing ? null : _handlePush,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// 局域网设备投送配对协同结果
+class LanPairedPushOutcome {
+  final bool success;
+  final bool cancelled;
+  final bool isAuthError;
+  final String message;
+
+  const LanPairedPushOutcome({
+    required this.success,
+    this.cancelled = false,
+    this.isAuthError = false,
+    required this.message,
+  });
+}
+
+/// 统一局域网设备投送协调器：
+/// 1. 优先读取持久化 `StorageService.instance.getPairedDeviceKeys()` 或设备自带 `authKey`；
+/// 2. 未配对时自动弹出 8 位配对码输入弹窗校验 `/sync/pair` 并保存密钥后再投送；
+/// 3. 对密钥失效或校验失败精准识别并提示 HTTP `401` 错误。
+Future<LanPairedPushOutcome> pushSnapshotToLanDeviceWithPairing(
+  BuildContext context, {
+  required LanSyncService lanService,
+  required LanDevice device,
+  required SyncSnapshot snapshot,
+  String? manualKey,
+}) async {
+  Map<String, String> persistedKeys = const {};
+  try {
+    persistedKeys = StorageService.instance.getPairedDeviceKeys();
+  } catch (_) {}
+
+  String? effectiveKey = (manualKey != null && manualKey.trim().isNotEmpty)
+      ? manualKey.trim()
+      : ((device.authKey != null && device.authKey!.trim().isNotEmpty)
+          ? device.authKey!.trim()
+          : persistedKeys[device.id]);
+
+  if (effectiveKey == null || effectiveKey.isEmpty) {
+    final pairedKey = await showDialog<String>(
+      context: context,
+      builder: (_) => LanPairCodePromptModal(
+        device: device,
+        lanService: lanService,
+      ),
+    );
+    if (pairedKey == null || pairedKey.trim().isEmpty) {
+      return const LanPairedPushOutcome(
+        success: false,
+        cancelled: true,
+        message: '已取消配对投送',
+      );
+    }
+    effectiveKey = pairedKey.trim();
+  }
+
+  final ok = await lanService.pushToDevice(
+    device,
+    snapshot,
+    authKey: effectiveKey,
+  );
+  if (ok) {
+    return LanPairedPushOutcome(
+      success: true,
+      message:
+          '成功向「${device.name}」(${device.ip}) 投送 ${snapshot.activeFavoritesCount} 首红心、${snapshot.activePlaylistsCount} 个歌单！',
+    );
+  }
+
+  // 若推送失败，通过握手探针区分设备离线 vs HTTP 401 密钥错误
+  final online = await lanService.client.pingDevice(device.ip, port: device.port);
+  if (online != null) {
+    try {
+      await StorageService.instance.removePairedDeviceKey(device.id);
+    } catch (_) {}
+    return const LanPairedPushOutcome(
+      success: false,
+      isAuthError: true,
+      message: '投送被拒 (HTTP 401)：配对密钥错误或已失效，请重新输入 8 位配对码',
+    );
+  }
+
+  return const LanPairedPushOutcome(
+    success: false,
+    message: '投送失败，请确认对端设备处于前台并保持在同一局域网',
+  );
+}
+
+/// 8 位局域网设备配对码输入与 `/sync/pair` 校验弹窗
+class LanPairCodePromptModal extends StatefulWidget {
+  final LanDevice device;
+  final LanSyncService lanService;
+
+  const LanPairCodePromptModal({
+    super.key,
+    required this.device,
+    required this.lanService,
+  });
+
+  @override
+  State<LanPairCodePromptModal> createState() => _LanPairCodePromptModalState();
+}
+
+class _LanPairCodePromptModalState extends State<LanPairCodePromptModal> {
+  final TextEditingController _codeCtrl = TextEditingController();
+  final FocusNode _focusNode = FocusNode();
+  bool _isVerifying = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _codeCtrl.dispose();
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  Future<void> _verifyAndSubmit() async {
+    final code = _codeCtrl.text.trim();
+    if (code.length < 4) {
+      setState(() => _errorText = '请输入目标设备上显示的 8 位配对密钥');
+      return;
+    }
+
+    setState(() {
+      _isVerifying = true;
+      _errorText = null;
+    });
+
+    try {
+      final paired = await widget.lanService.pairWithDevice(widget.device, code);
+      if (!mounted) return;
+      if (paired) {
+        Navigator.of(context).pop(code);
+        return;
+      }
+      final online = await widget.lanService.client
+          .pingDevice(widget.device.ip, port: widget.device.port);
+      if (!mounted) return;
+      setState(() {
+        _isVerifying = false;
+        _errorText = online != null
+            ? '配对校验失败 (HTTP 401)：8 位配对密钥错误，请核对后重输'
+            : '无法连接目标设备，请检查局域网连接与设备同步服务状态';
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _isVerifying = false;
+        _errorText = '配对请求异常: $e';
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+
+    return MellowResponsiveDialogShell(
+      maxWidth: 420,
+      scrollable: false,
+      contentPadding: const EdgeInsets.all(22),
+      child: MellowStickyDialogLayout(
+        spacing: 14,
+        compactSpacing: 10,
+        header: MellowDialogHeader(
+          icon: Icons.vpn_key_rounded,
+          iconColor: Colors.indigoAccent,
+          title: '输入设备配对密钥',
+          subtitle: '目标节点：${widget.device.name} (${widget.device.ip}:${widget.device.port})',
+          theme: theme,
+          onClose: () => Navigator.of(context).pop(),
+        ),
+        body: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              '该设备尚未在本机完成安全配对。请输入目标设备同步中心显示的 8 位配对码，校验通过后将持久保存密钥：',
+              style: TextStyle(fontSize: 12.5, color: theme.textSecondary, height: 1.45),
+            ),
+            const SizedBox(height: 12),
+            RecessedWell(
+              height: 44,
+              padding: const EdgeInsets.symmetric(horizontal: 14),
+              borderRadius: MellowRadii.borderR12,
+              child: TextField(
+                controller: _codeCtrl,
+                focusNode: _focusNode,
+                autofocus: true,
+                textCapitalization: TextCapitalization.characters,
+                scrollPadding: const EdgeInsets.only(bottom: 100),
+                style: TextStyle(
+                  color: theme.textPrimary,
+                  fontSize: 15,
+                  fontWeight: FontWeight.bold,
+                  fontFamily: 'monospace',
+                  letterSpacing: 1.5,
+                ),
+                decoration: InputDecoration(
+                  border: InputBorder.none,
+                  isDense: true,
+                  hintText: '输入 8 位配对码 (如 AB12CD34)',
+                  hintStyle: TextStyle(
+                    fontSize: 12.5,
+                    color: theme.textMuted,
+                    fontWeight: FontWeight.normal,
+                    letterSpacing: 0,
+                  ),
+                ),
+                onSubmitted: (_) => _verifyAndSubmit(),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: const Color(0xFFEF4444).withValues(alpha: 0.12),
+                  borderRadius: MellowRadii.borderR8,
+                ),
+                child: Row(
+                  children: [
+                    const Icon(Icons.error_outline_rounded, size: 16, color: Color(0xFFEF4444)),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        _errorText!,
+                        style: const TextStyle(
+                          fontSize: 12,
+                          color: Color(0xFFEF4444),
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ],
+        ),
+        footer: Align(
+          alignment: Alignment.centerRight,
+          child: Wrap(
+            spacing: 10,
+            runSpacing: 8,
+            alignment: WrapAlignment.end,
+            children: [
+              SoftButton(
+                label: '取消',
+                onTap: _isVerifying ? null : () => Navigator.of(context).pop(),
+              ),
+              SoftButton(
+                label: _isVerifying ? '校验中...' : '配对并投送',
+                icon: Icons.verified_user_rounded,
+                isActive: true,
+                isPill: true,
+                onTap: _isVerifying ? null : _verifyAndSubmit,
               ),
             ],
           ),

@@ -1,6 +1,10 @@
+import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:mellow_music/design_system/tokens.dart';
 import 'package:mellow_music/design_system/theme_provider.dart';
@@ -10,6 +14,8 @@ import 'package:mellow_music/core/audio/equalizer_manager.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
 import 'package:mellow_music/core/sources/lx_script_sandbox.dart';
 import 'package:mellow_music/core/sources/lx_source_model.dart';
+import 'package:mellow_music/core/sources/online_music_service.dart';
+import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/core/sync/sync_data_model.dart';
 import 'package:mellow_music/core/sync/lan_sync_service.dart';
 import 'package:mellow_music/navigation/desktop_scaffold.dart';
@@ -26,8 +32,52 @@ void main() {
     late EqualizerManager equalizerManager;
     late LxSourceEngine sourceEngine;
     late LanSyncService lanSyncService;
+    late NeteaseMusicService prevNetease;
+    late ItunesMusicService prevItunes;
+    late bool prevKuwo;
 
-    setUp(() {
+    setUp(() async {
+      SharedPreferences.setMockInitialValues({});
+      await StorageService.instance.init();
+
+      prevNetease = OnlineMusicService.neteaseService;
+      prevItunes = OnlineMusicService.itunesService;
+      prevKuwo = OnlineMusicService.enableKuwoSearch;
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.clearUrlCache();
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((request) async {
+          if (request.url.path.contains('/lyric')) {
+            return http.Response.bytes(
+              utf8.encode(jsonEncode({'lrc': {'lyric': '[00:00.00]离线测试歌词'}})),
+              200,
+              headers: {'content-type': 'application/json; charset=utf-8'},
+            );
+          }
+          return http.Response.bytes(
+            utf8.encode(
+              jsonEncode({
+                'code': 200,
+                'data': [
+                  {
+                    'id': 160488,
+                    'url': 'https://music.126.net/mock/160488.mp3',
+                    'br': 320000,
+                    'code': 200,
+                    'type': 'mp3',
+                  }
+                ],
+              }),
+            ),
+            200,
+            headers: {'content-type': 'application/json; charset=utf-8'},
+          );
+        }),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => http.Response(jsonEncode({'results': []}), 200)),
+      );
+
       themeProvider = ThemeProvider();
       audioService = AudioPlayerService();
       equalizerManager = EqualizerManager();
@@ -41,6 +91,10 @@ void main() {
       equalizerManager.dispose();
       sourceEngine.dispose();
       lanSyncService.dispose();
+      OnlineMusicService.neteaseService = prevNetease;
+      OnlineMusicService.itunesService = prevItunes;
+      OnlineMusicService.enableKuwoSearch = prevKuwo;
+      OnlineMusicService.clearUrlCache();
     });
 
     Widget buildTestClientApp({required Widget child}) {
@@ -146,6 +200,9 @@ void main() {
       // 5. 用户调节音量
       audioService.setVolume(0.9);
       expect(audioService.volume, equals(0.9));
+
+      // 泵完内部异步解析与歌词预载微任务，避免测试结束残留 Timer
+      await tester.pump(const Duration(milliseconds: 50));
     });
 
     testWidgets('E2E-04: 【声学算法层】10 频段 EQ 均衡器预设矩阵与 DSP 滤镜参数生成算法验证', (tester) async {
@@ -171,8 +228,16 @@ void main() {
     });
 
     testWidgets('E2E-05: 动效巨幕黑胶歌词与时间轴高刷跟随', (tester) async {
-      // 用户播放带歌词的曲目
-      final trackWithLyrics = mockPresetTracks.first;
+      // 预设曲库已清空模拟歌词，注入带 4 句带时间戳歌词的测试曲目验证时间轴同步
+      final trackWithLyrics = mockPresetTracks.first.copyWith(
+        audioUrl: 'https://music.126.net/mock/e2e_lyric.mp3',
+        lyrics: const [
+          LyricLine(time: Duration.zero, text: '前奏渐入微风起'),
+          LyricLine(time: Duration(seconds: 6), text: '琴弦轻拨流水长'),
+          LyricLine(time: Duration(seconds: 12), text: '夜色静谧星河明'),
+          LyricLine(time: Duration(seconds: 18), text: '余韵绵延绕梁久'),
+        ],
+      );
       audioService.playTrack(trackWithLyrics);
       audioService.seek(const Duration(seconds: 14));
 
@@ -181,6 +246,7 @@ void main() {
       expect(audioService.currentPosition.inSeconds, equals(14));
       expect(audioService.isPlaying, isTrue);
       audioService.pause();
+      await tester.pump(const Duration(milliseconds: 50));
     });
 
     testWidgets('E2E-06: 歌单心标收藏与响应式数据联动', (tester) async {
