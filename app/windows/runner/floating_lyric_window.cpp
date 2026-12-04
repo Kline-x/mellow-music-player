@@ -558,136 +558,8 @@ void FloatingLyricWindow::RenderAndRefresh() {
   const double scale = GetScaleFactor();
   const float s = static_cast<float>(scale);
 
-  // 创建 32-bit Premultiplied ARGB 离屏位图以确保 UpdateLayeredWindow 完美抗锯齿与透明
-  Gdiplus::Bitmap offscreen(width, height, PixelFormat32bppPARGB);
-  Gdiplus::Graphics g(&offscreen);
-  g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-  g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAlias);
-  g.Clear(Gdiplus::Color(0, 0, 0, 0));
-
-  const float margin = 6.0f * s;
-  const Gdiplus::RectF card_rect(
-      margin, margin, static_cast<float>(width) - margin * 2.0f,
-      static_cast<float>(height) - margin * 2.0f);
-  const float radius = 20.0f * s;
-
-  // 1. 绘制柔和黑曜石半透明胶囊背景
-  Gdiplus::GraphicsPath card_path;
-  AddRoundedRectPath(card_path, card_rect, radius);
-
-  if (!click_through_) {
-    const BYTE bg_alpha = is_hovered_ ? 218 : 178;
-    Gdiplus::LinearGradientBrush bg_brush(
-        Gdiplus::PointF(card_rect.X, card_rect.Y),
-        Gdiplus::PointF(card_rect.X, card_rect.Y + card_rect.Height),
-        Gdiplus::Color(bg_alpha, 20, 24, 34),
-        Gdiplus::Color(static_cast<BYTE>(bg_alpha - 24), 12, 16, 24));
-    g.FillPath(&bg_brush, &card_path);
-
-    const BYTE border_alpha = is_hovered_ ? 140 : 75;
-    Gdiplus::Pen border_pen(Gdiplus::Color(border_alpha, 148, 163, 184),
-                            1.2f * s);
-    g.DrawPath(&border_pen, &card_path);
-  } else {
-    // 穿透锁定态下极度轻盈透明，保证底层画面清晰
-    Gdiplus::SolidBrush subtle_bg(Gdiplus::Color(48, 10, 14, 22));
-    g.FillPath(&subtle_bg, &card_path);
-  }
-
-  // 2. 配置字体与排版格式
-  Gdiplus::FontFamily font_family(L"Microsoft YaHei UI");
-  const Gdiplus::FontFamily* active_family = &font_family;
-  Gdiplus::FontFamily fallback_family(L"Segoe UI");
-  if (!font_family.IsAvailable()) {
-    active_family = &fallback_family;
-  }
-
-  // 3. 未锁定且悬停时，在顶部绘制 6 键矢量微控手柄胶囊
-  const bool show_controls = !click_through_ && is_hovered_;
-  if (show_controls) {
-    Gdiplus::RectF bar_rect;
-    std::array<Gdiplus::RectF, kButtonCount> btn_rects;
-    ComputeControlBarLayout(width, scale, &bar_rect, &btn_rects);
-
-    Gdiplus::GraphicsPath bar_path;
-    AddRoundedRectPath(bar_path, bar_rect, bar_rect.Height * 0.5f);
-    Gdiplus::SolidBrush bar_bg(Gdiplus::Color(185, 15, 23, 42));
-    g.FillPath(&bar_bg, &bar_path);
-
-    Gdiplus::Pen bar_border(Gdiplus::Color(85, 255, 255, 255), 1.0f * s);
-    g.DrawPath(&bar_border, &bar_path);
-
-    for (int i = 0; i < kButtonCount; ++i) {
-      DrawControlButtonGlyph(
-          g, i, btn_rects[static_cast<size_t>(i)], s, is_playing_,
-          hovered_button_index_ == i, pressed_button_index_ == i,
-          active_family);
-    }
-  }
-
-  const float main_pt = static_cast<float>(font_size_) * s;
-  const float sub_pt = static_cast<float>(font_size_ * 0.68) * s;
-
-  Gdiplus::Font main_font(active_family, main_pt, Gdiplus::FontStyleBold,
-                          Gdiplus::UnitPixel);
-  Gdiplus::Font sub_font(active_family, sub_pt, Gdiplus::FontStyleRegular,
-                         Gdiplus::UnitPixel);
-
-  Gdiplus::StringFormat fmt;
-  fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
-  fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
-  fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
-  fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
-
-  const float pad_x = 22.0f * s;
-  const float main_top =
-      card_rect.Y + (show_controls ? 38.0f : 18.0f) * s;
-  const float main_height = main_pt * 1.45f;
-  const float sub_top = main_top + main_height + 2.0f * s;
-  const float sub_height =
-      (std::max)(18.0f * s, card_rect.Y + card_rect.Height - sub_top -
-                                8.0f * s);
-
-  const Gdiplus::RectF main_rect(card_rect.X + pad_x, main_top,
-                                 card_rect.Width - pad_x * 2.0f, main_height);
-  const Gdiplus::RectF sub_rect(card_rect.X + pad_x, sub_top,
-                                card_rect.Width - pad_x * 2.0f, sub_height);
-
-  // 4. 主歌词发光/阴影与高亮本体
-  const float shadow_offset = 1.6f * s;
-  Gdiplus::SolidBrush main_shadow_brush(Gdiplus::Color(190, 0, 0, 0));
-  Gdiplus::RectF main_shadow_rect = main_rect;
-  main_shadow_rect.Offset(0.0f, shadow_offset);
-  g.DrawString(current_line_.c_str(), -1, &main_font, main_shadow_rect, &fmt,
-               &main_shadow_brush);
-
-  Gdiplus::SolidBrush main_glow_brush(Gdiplus::Color(90, 56, 189, 248));
-  Gdiplus::RectF glow_rect = main_rect;
-  glow_rect.Offset(0.0f, -0.6f * s);
-  g.DrawString(current_line_.c_str(), -1, &main_font, glow_rect, &fmt,
-               &main_glow_brush);
-
-  Gdiplus::SolidBrush main_text_brush(Gdiplus::Color(255, 125, 211, 252));
-  g.DrawString(current_line_.c_str(), -1, &main_font, main_rect, &fmt,
-               &main_text_brush);
-
-  // 5. 次行歌词或曲目提示
-  const std::wstring& second_text =
-      !next_line_.empty() ? next_line_ : song_info_;
-  if (!second_text.empty()) {
-    Gdiplus::SolidBrush sub_shadow_brush(Gdiplus::Color(160, 0, 0, 0));
-    Gdiplus::RectF sub_shadow_rect = sub_rect;
-    sub_shadow_rect.Offset(0.0f, 1.0f * s);
-    g.DrawString(second_text.c_str(), -1, &sub_font, sub_shadow_rect, &fmt,
-                 &sub_shadow_brush);
-
-    Gdiplus::SolidBrush sub_text_brush(Gdiplus::Color(
-        static_cast<BYTE>(click_through_ ? 215 : 225), 226, 232, 240));
-    g.DrawString(second_text.c_str(), -1, &sub_font, sub_rect, &fmt,
-                 &sub_text_brush);
-  }
-
-  // 6. 推送分层透明位图至桌面
+  // 直接创建 32-bit 自顶向下 DIB 并绑定 PixelFormat32bppPARGB 原位绘制，
+  // 彻底跳过 Bitmap::GetHBITMAP 的二次预乘混合导致的文字发暗问题
   HDC screen_dc = GetDC(nullptr);
   if (!screen_dc) return;
   HDC mem_dc = CreateCompatibleDC(screen_dc);
@@ -696,25 +568,170 @@ void FloatingLyricWindow::RenderAndRefresh() {
     return;
   }
 
-  HBITMAP hbmp = nullptr;
-  if (offscreen.GetHBITMAP(Gdiplus::Color(0, 0, 0, 0), &hbmp) == Gdiplus::Ok &&
-      hbmp != nullptr) {
-    HGDIOBJ old_bmp = SelectObject(mem_dc, hbmp);
-    POINT pt_dst = {wnd_rect.left, wnd_rect.top};
-    SIZE wnd_size = {width, height};
-    POINT pt_src = {0, 0};
-    BLENDFUNCTION blend = {};
-    blend.BlendOp = AC_SRC_OVER;
-    blend.SourceConstantAlpha = 255;
-    blend.AlphaFormat = AC_SRC_ALPHA;
+  BITMAPINFO bmi = {};
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = width;
+  bmi.bmiHeader.biHeight = -height;  // 自顶向下与 GDI+ 坐标系一致
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
 
-    UpdateLayeredWindow(lyric_hwnd_, screen_dc, &pt_dst, &wnd_size, mem_dc,
-                        &pt_src, 0, &blend, ULW_ALPHA);
-
-    SelectObject(mem_dc, old_bmp);
-    DeleteObject(hbmp);
+  void* dib_bits = nullptr;
+  HBITMAP hbmp =
+      CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &dib_bits, nullptr, 0);
+  if (!hbmp || !dib_bits) {
+    if (hbmp) DeleteObject(hbmp);
+    DeleteDC(mem_dc);
+    ReleaseDC(nullptr, screen_dc);
+    return;
   }
 
+  {
+    Gdiplus::Bitmap offscreen(width, height, width * 4, PixelFormat32bppPARGB,
+                              static_cast<BYTE*>(dib_bits));
+    Gdiplus::Graphics g(&offscreen);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintAntiAliasGridFit);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
+
+    const float margin = 6.0f * s;
+    const Gdiplus::RectF card_rect(
+        margin, margin, static_cast<float>(width) - margin * 2.0f,
+        static_cast<float>(height) - margin * 2.0f);
+    const float radius = 20.0f * s;
+
+    // 1. 绘制柔和黑曜石半透明胶囊背景
+    Gdiplus::GraphicsPath card_path;
+    AddRoundedRectPath(card_path, card_rect, radius);
+
+    if (!click_through_) {
+      const BYTE bg_alpha = is_hovered_ ? 226 : 196;
+      Gdiplus::LinearGradientBrush bg_brush(
+          Gdiplus::PointF(card_rect.X, card_rect.Y),
+          Gdiplus::PointF(card_rect.X, card_rect.Y + card_rect.Height),
+          Gdiplus::Color(bg_alpha, 18, 23, 35),
+          Gdiplus::Color(static_cast<BYTE>(bg_alpha - 20), 11, 15, 24));
+      g.FillPath(&bg_brush, &card_path);
+
+      const BYTE border_alpha = is_hovered_ ? 155 : 102;
+      Gdiplus::Pen border_pen(Gdiplus::Color(border_alpha, 168, 185, 208),
+                              1.2f * s);
+      g.DrawPath(&border_pen, &card_path);
+    } else {
+      // 穿透锁定态下极度轻盈透明，保证底层画面清晰
+      Gdiplus::SolidBrush subtle_bg(Gdiplus::Color(56, 10, 14, 22));
+      g.FillPath(&subtle_bg, &card_path);
+    }
+
+    // 2. 配置字体与排版格式
+    Gdiplus::FontFamily font_family(L"Microsoft YaHei UI");
+    const Gdiplus::FontFamily* active_family = &font_family;
+    Gdiplus::FontFamily fallback_family(L"Segoe UI");
+    if (!font_family.IsAvailable()) {
+      active_family = &fallback_family;
+    }
+
+    // 3. 未锁定且悬停时，在顶部绘制 6 键矢量微控手柄胶囊
+    const bool show_controls = !click_through_ && is_hovered_;
+    if (show_controls) {
+      Gdiplus::RectF bar_rect;
+      std::array<Gdiplus::RectF, kButtonCount> btn_rects;
+      ComputeControlBarLayout(width, scale, &bar_rect, &btn_rects);
+
+      Gdiplus::GraphicsPath bar_path;
+      AddRoundedRectPath(bar_path, bar_rect, bar_rect.Height * 0.5f);
+      Gdiplus::SolidBrush bar_bg(Gdiplus::Color(195, 15, 23, 42));
+      g.FillPath(&bar_bg, &bar_path);
+
+      Gdiplus::Pen bar_border(Gdiplus::Color(95, 255, 255, 255), 1.0f * s);
+      g.DrawPath(&bar_border, &bar_path);
+
+      for (int i = 0; i < kButtonCount; ++i) {
+        DrawControlButtonGlyph(
+            g, i, btn_rects[static_cast<size_t>(i)], s, is_playing_,
+            hovered_button_index_ == i, pressed_button_index_ == i,
+            active_family);
+      }
+    }
+
+    const float main_pt = static_cast<float>(font_size_) * s;
+    const float sub_pt = static_cast<float>(font_size_ * 0.68) * s;
+
+    Gdiplus::Font main_font(active_family, main_pt, Gdiplus::FontStyleBold,
+                            Gdiplus::UnitPixel);
+    Gdiplus::Font sub_font(active_family, sub_pt, Gdiplus::FontStyleRegular,
+                           Gdiplus::UnitPixel);
+
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+    fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    fmt.SetFormatFlags(Gdiplus::StringFormatFlagsNoWrap);
+
+    const float pad_x = 22.0f * s;
+    const float main_top =
+        card_rect.Y + (show_controls ? 38.0f : 18.0f) * s;
+    const float main_height = main_pt * 1.45f;
+    const float sub_top = main_top + main_height + 2.0f * s;
+    const float sub_height =
+        (std::max)(18.0f * s, card_rect.Y + card_rect.Height - sub_top -
+                                  8.0f * s);
+
+    const Gdiplus::RectF main_rect(card_rect.X + pad_x, main_top,
+                                   card_rect.Width - pad_x * 2.0f, main_height);
+    const Gdiplus::RectF sub_rect(card_rect.X + pad_x, sub_top,
+                                  card_rect.Width - pad_x * 2.0f, sub_height);
+
+    // 4. 主歌词立体深影、清澈天蓝柔光与高亮度冰白蓝本体（深浅壁纸均通透醒目）
+    const float shadow_offset = 1.6f * s;
+    Gdiplus::SolidBrush main_shadow_brush(Gdiplus::Color(225, 0, 0, 0));
+    Gdiplus::RectF main_shadow_rect = main_rect;
+    main_shadow_rect.Offset(0.0f, shadow_offset);
+    g.DrawString(current_line_.c_str(), -1, &main_font, main_shadow_rect, &fmt,
+                 &main_shadow_brush);
+
+    Gdiplus::SolidBrush main_glow_brush(Gdiplus::Color(150, 56, 189, 248));
+    Gdiplus::RectF glow_rect = main_rect;
+    glow_rect.Offset(0.0f, -0.5f * s);
+    g.DrawString(current_line_.c_str(), -1, &main_font, glow_rect, &fmt,
+                 &main_glow_brush);
+
+    Gdiplus::SolidBrush main_text_brush(Gdiplus::Color(255, 240, 249, 255));
+    g.DrawString(current_line_.c_str(), -1, &main_font, main_rect, &fmt,
+                 &main_text_brush);
+
+    // 5. 次行歌词或曲目提示（提亮雾白提升可读性）
+    const std::wstring& second_text =
+        !next_line_.empty() ? next_line_ : song_info_;
+    if (!second_text.empty()) {
+      Gdiplus::SolidBrush sub_shadow_brush(Gdiplus::Color(190, 0, 0, 0));
+      Gdiplus::RectF sub_shadow_rect = sub_rect;
+      sub_shadow_rect.Offset(0.0f, 1.1f * s);
+      g.DrawString(second_text.c_str(), -1, &sub_font, sub_shadow_rect, &fmt,
+                   &sub_shadow_brush);
+
+      Gdiplus::SolidBrush sub_text_brush(Gdiplus::Color(
+          static_cast<BYTE>(click_through_ ? 230 : 242), 236, 242, 249));
+      g.DrawString(second_text.c_str(), -1, &sub_font, sub_rect, &fmt,
+                   &sub_text_brush);
+    }
+  }
+
+  // 6. 零拷贝推送分层预乘 ARGB 位图至桌面
+  HGDIOBJ old_bmp = SelectObject(mem_dc, hbmp);
+  POINT pt_dst = {wnd_rect.left, wnd_rect.top};
+  SIZE wnd_size = {width, height};
+  POINT pt_src = {0, 0};
+  BLENDFUNCTION blend = {};
+  blend.BlendOp = AC_SRC_OVER;
+  blend.SourceConstantAlpha = 255;
+  blend.AlphaFormat = AC_SRC_ALPHA;
+
+  UpdateLayeredWindow(lyric_hwnd_, screen_dc, &pt_dst, &wnd_size, mem_dc,
+                      &pt_src, 0, &blend, ULW_ALPHA);
+
+  SelectObject(mem_dc, old_bmp);
+  DeleteObject(hbmp);
   DeleteDC(mem_dc);
   ReleaseDC(nullptr, screen_dc);
 }

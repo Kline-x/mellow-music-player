@@ -222,6 +222,27 @@ class _MellowMusicAppState extends State<MellowMusicApp> {
             systemNavigationBarIconBrightness: Brightness.dark,
           ),
         ),
+        switchTheme: SwitchThemeData(
+          thumbColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return Colors.white.withValues(alpha: 0.72);
+            }
+            return Colors.white;
+          }),
+          trackColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return theme.accentColor;
+            }
+            return const Color(0xFFD6DEE9);
+          }),
+          trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return Colors.transparent;
+            }
+            return const Color(0xFFC5D0DF);
+          }),
+          trackOutlineWidth: const WidgetStatePropertyAll(1.0),
+        ),
         fontFamily: platformFontFamily,
         fontFamilyFallback: _fontFamilyFallback,
         useMaterial3: true,
@@ -243,6 +264,27 @@ class _MellowMusicAppState extends State<MellowMusicApp> {
             systemNavigationBarColor: Colors.transparent,
             systemNavigationBarIconBrightness: Brightness.light,
           ),
+        ),
+        switchTheme: SwitchThemeData(
+          thumbColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.disabled)) {
+              return Colors.white.withValues(alpha: 0.55);
+            }
+            return Colors.white;
+          }),
+          trackColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return theme.accentColor;
+            }
+            return const Color(0xFF334155);
+          }),
+          trackOutlineColor: WidgetStateProperty.resolveWith((states) {
+            if (states.contains(WidgetState.selected)) {
+              return Colors.transparent;
+            }
+            return const Color(0xFF475569);
+          }),
+          trackOutlineWidth: const WidgetStatePropertyAll(1.0),
         ),
         fontFamily: platformFontFamily,
         fontFamilyFallback: _fontFamilyFallback,

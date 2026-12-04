@@ -127,8 +127,11 @@ class FlutterWindow : public Win32Window {
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> window_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       app_installer_channel_;
+  HWND guarded_flutter_view_hwnd_ = nullptr;
   void SetupWindowChannel();
   void SetupAppInstallerChannel();
+  void InstallFlutterViewA11yGuard(HWND view_hwnd);
+  void RemoveFlutterViewA11yGuard();
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

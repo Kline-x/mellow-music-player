@@ -166,7 +166,9 @@ class LxScriptRunner {
 
     final name = extract('name', '自定义第三方音源', maxLength: 60);
     final description = extract('description', '第三方导入的音乐解析脚本', maxLength: 200);
-    final version = extract('version', '1.0.0');
+    final version = LxSourceMetadata.normalizeVersion(
+      extract('version', '1.0.0'),
+    );
     final author = extract('author', 'Community');
     final homepage = extract('homepage', '');
     final id = extract('id', '');

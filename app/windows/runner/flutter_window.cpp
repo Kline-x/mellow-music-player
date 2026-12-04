@@ -190,6 +190,43 @@ bool IsValidHttpOrHttpsUrl(const std::string& url) {
   return true;
 }
 
+constexpr const wchar_t kFlutterViewOrigWndProcProp[] =
+    L"MellowFlutterViewOrigWndProc";
+
+// 检测 Windows 系统是否真正开启了屏幕阅读器（如讲述人 / NVDA）。
+// 仅在屏幕阅读器开启时放行 WM_GETOBJECT 给 flutter_windows.dll，
+// 防止 ChsIME / TextInputHost / TabTip 等常规进程发送 UIA 探测误激活
+// Flutter 3.47.x AccessibilityBridge::CreateRemoveReparentedNodesUpdate 空指针崩溃。
+bool IsWindowsScreenReaderActive() {
+  BOOL screen_reader = FALSE;
+  if (::SystemParametersInfoW(SPI_GETSCREENREADER, 0, &screen_reader, 0)) {
+    return screen_reader != FALSE;
+  }
+  return false;
+}
+
+LRESULT CALLBACK FlutterViewA11yGuardProc(HWND hwnd,
+                                          UINT message,
+                                          WPARAM wparam,
+                                          LPARAM lparam) {
+  auto orig_proc = reinterpret_cast<WNDPROC>(
+      ::GetPropW(hwnd, kFlutterViewOrigWndProcProp));
+  if (message == WM_GETOBJECT && !IsWindowsScreenReaderActive()) {
+    return ::DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+  if (message == WM_NCDESTROY) {
+    ::RemovePropW(hwnd, kFlutterViewOrigWndProcProp);
+    if (orig_proc) {
+      ::SetWindowLongPtrW(hwnd, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(orig_proc));
+    }
+  }
+  if (orig_proc) {
+    return ::CallWindowProcW(orig_proc, hwnd, message, wparam, lparam);
+  }
+  return ::DefWindowProcW(hwnd, message, wparam, lparam);
+}
+
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project)
@@ -220,7 +257,9 @@ bool FlutterWindow::OnCreate() {
   SetupLxJsSandboxChannel();
   SetupWindowChannel();
   SetupAppInstallerChannel();
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  HWND view_hwnd = flutter_controller_->view()->GetNativeWindow();
+  InstallFlutterViewA11yGuard(view_hwnd);
+  SetChildContent(view_hwnd);
 
   flutter_controller_->engine()->SetNextFrameCallback([this]() {
     HWND hwnd = this->GetHandle();
@@ -262,6 +301,7 @@ void FlutterWindow::OnDestroy() {
   smtc_channel_ = nullptr;
 
   if (flutter_controller_) {
+    RemoveFlutterViewA11yGuard();
     flutter_controller_ = nullptr;
   }
 
@@ -1561,10 +1601,48 @@ void FlutterWindow::SetupAppInstallerChannel() {
       });
 }
 
+void FlutterWindow::InstallFlutterViewA11yGuard(HWND view_hwnd) {
+  RemoveFlutterViewA11yGuard();
+  if (view_hwnd == nullptr || !::IsWindow(view_hwnd)) {
+    return;
+  }
+  LONG_PTR current = ::GetWindowLongPtrW(view_hwnd, GWLP_WNDPROC);
+  if (current == 0 ||
+      current == reinterpret_cast<LONG_PTR>(&FlutterViewA11yGuardProc)) {
+    return;
+  }
+  if (::SetPropW(view_hwnd, kFlutterViewOrigWndProcProp,
+                 reinterpret_cast<HANDLE>(current))) {
+    ::SetWindowLongPtrW(
+        view_hwnd, GWLP_WNDPROC,
+        reinterpret_cast<LONG_PTR>(&FlutterViewA11yGuardProc));
+    guarded_flutter_view_hwnd_ = view_hwnd;
+  }
+}
+
+void FlutterWindow::RemoveFlutterViewA11yGuard() {
+  if (guarded_flutter_view_hwnd_ != nullptr &&
+      ::IsWindow(guarded_flutter_view_hwnd_)) {
+    auto orig_proc = reinterpret_cast<WNDPROC>(
+        ::GetPropW(guarded_flutter_view_hwnd_, kFlutterViewOrigWndProcProp));
+    ::RemovePropW(guarded_flutter_view_hwnd_, kFlutterViewOrigWndProcProp);
+    if (orig_proc != nullptr) {
+      ::SetWindowLongPtrW(guarded_flutter_view_hwnd_, GWLP_WNDPROC,
+                          reinterpret_cast<LONG_PTR>(orig_proc));
+    }
+  }
+  guarded_flutter_view_hwnd_ = nullptr;
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // 未开启屏幕阅读器时拦截顶层窗口 WM_GETOBJECT，避免误激活有空指针缺陷的引擎无障碍树
+  if (message == WM_GETOBJECT && !IsWindowsScreenReaderActive()) {
+    return ::DefWindowProcW(hwnd, message, wparam, lparam);
+  }
+
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

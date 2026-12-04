@@ -612,7 +612,7 @@ class _MobileSourceManagerSheet extends StatelessWidget {
                                   Text(
                                     src.description.isNotEmpty
                                         ? src.description
-                                        : 'v${src.version} · ${src.author}',
+                                        : '${src.displayVersion} · ${src.author}',
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(

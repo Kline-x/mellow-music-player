@@ -447,7 +447,7 @@ class DesktopSourceManagerView extends StatelessWidget {
                           borderRadius: MellowRadii.borderPill,
                         ),
                         child: Text(
-                          'v${meta.version}',
+                          meta.displayVersion,
                           style: TextStyle(fontSize: 11, color: theme.textMuted, fontWeight: FontWeight.w600),
                         ),
                       ),

@@ -151,7 +151,7 @@ send(EVENT_NAMES.inited, {
         widget.onImportSuccess?.call();
         showMellowToast(
           context,
-          '成功导入并挂载音源: ${meta.name} (v${meta.version})',
+          '成功导入并挂载音源: ${meta.name} (${meta.displayVersion})',
           icon: Icons.check_circle_rounded,
         );
         navigator.pop();
@@ -184,7 +184,7 @@ send(EVENT_NAMES.inited, {
         widget.onImportSuccess?.call();
         showMellowToast(
           context,
-          '已成功导入并加载自定义音源: ${meta.name} (v${meta.version})',
+          '已成功导入并加载自定义音源: ${meta.name} (${meta.displayVersion})',
           icon: Icons.check_circle_rounded,
         );
         navigator.pop();
@@ -411,7 +411,7 @@ send(EVENT_NAMES.inited, {
                       mainAxisSize: MainAxisSize.min,
                       children: [
                         Text(
-                          '${_parsedMeta!.name} · v${_parsedMeta!.version} · ${_parsedMeta!.author}',
+                          '${_parsedMeta!.name} · ${_parsedMeta!.displayVersion} · ${_parsedMeta!.author}',
                           style: TextStyle(
                             fontSize: 12,
                             fontWeight: FontWeight.bold,
@@ -520,7 +520,7 @@ class _ViewScriptSourceModalState extends State<ViewScriptSourceModal> {
           MellowDialogHeader(
             icon: Icons.code_rounded,
             title: metadata.name,
-            subtitle: '版本: v${metadata.version} · 作者: ${metadata.author}',
+            subtitle: '版本: ${metadata.displayVersion} · 作者: ${metadata.author}',
             theme: theme,
             onClose: () => Navigator.of(context).pop(),
           ),

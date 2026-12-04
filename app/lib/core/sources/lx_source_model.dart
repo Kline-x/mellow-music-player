@@ -137,6 +137,15 @@ class LxSourceMetadata {
     this.headers,
   });
 
+  /// 归一化版本号：去除前后空白及前导 v/V（防止展示层拼出 vv3.2.22）
+  static String normalizeVersion(String raw, {String fallback = '1.0.0'}) {
+    final cleaned = raw.trim().replaceFirst(RegExp(r'^[vV]+\s*'), '').trim();
+    return cleaned.isNotEmpty ? cleaned : fallback;
+  }
+
+  /// 统一用于界面展示的版本号（始终仅带单个 v 前缀）
+  String get displayVersion => 'v${normalizeVersion(version)}';
+
   /// 从 JS 注释头自动解析元数据 (如 @name, @description, @version, @author, @homepage)
   factory LxSourceMetadata.fromScriptHeader(String script, {String? defaultId}) {
     String extract(String tag, String fallback) {
@@ -154,7 +163,7 @@ class LxSourceMetadata {
 
     final name = extract('name', '自定义第三方音源');
     final desc = extract('description', '第三方导入的音乐解析脚本');
-    final ver = extract('version', '1.0.0');
+    final ver = normalizeVersion(extract('version', '1.0.0'));
     final author = extract('author', 'Community');
     final homepage = extract('homepage', '');
     final id = defaultId ?? extract('id', 'custom_${name.hashCode.abs().toRadixString(16)}');
@@ -231,7 +240,7 @@ class LxSourceMetadata {
       id: json['id'] as String? ?? 'unknown',
       name: json['name'] as String? ?? '未命名音源',
       description: json['description'] as String? ?? '',
-      version: json['version'] as String? ?? '1.0.0',
+      version: normalizeVersion(json['version'] as String? ?? '1.0.0'),
       author: json['author'] as String? ?? 'Unknown',
       homepage: json['homepage'] as String?,
       supportedQualities: (json['supportedQualities'] as List<dynamic>?)
