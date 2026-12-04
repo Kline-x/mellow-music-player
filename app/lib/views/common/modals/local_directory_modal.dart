@@ -7,7 +7,10 @@ import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
+import 'local_scan_wizard_modal.dart';
 import 'modal_shell.dart';
+
+export 'local_scan_wizard_modal.dart';
 
 /// 本地音频目录手动输入与扫描弹窗（独立 StatefulWidget，确保 Controller/FocusNode 安全销毁）
 class LocalScanDirectoryModal extends StatefulWidget {
@@ -33,7 +36,11 @@ class _LocalScanDirectoryModalState extends State<LocalScanDirectoryModal> {
   @override
   void initState() {
     super.initState();
-    final home = kIsWeb ? '' : (Platform.environment['HOME'] ?? '');
+    final home = kIsWeb
+        ? ''
+        : (Platform.environment['HOME'] ??
+            Platform.environment['USERPROFILE'] ??
+            '');
     final isWin = !kIsWeb && Platform.isWindows;
     _defaultMusicDir = isWin
         ? 'C:\\Users\\Public\\Music'
@@ -58,6 +65,19 @@ class _LocalScanDirectoryModalState extends State<LocalScanDirectoryModal> {
     if (picked != null && picked.trim().isNotEmpty) {
       _textController.text = picked.trim();
       setState(() => _errorMsg = null);
+    }
+  }
+
+  Future<void> _openScanWizard() async {
+    if (_isScanning) return;
+    final navigator = Navigator.of(context);
+    final count = await LocalScanWizardModal.show(
+      context,
+      onPickNativeDirectory: widget.onPickNativeDirectory,
+    );
+    if (!mounted) return;
+    if (count != null) {
+      navigator.pop(count);
     }
   }
 
@@ -103,7 +123,7 @@ class _LocalScanDirectoryModalState extends State<LocalScanDirectoryModal> {
     final isWin = !kIsWeb && Platform.isWindows;
 
     return MellowResponsiveDialogShell(
-      maxWidth: 460,
+      maxWidth: 480,
       scrollable: false,
       contentPadding: const EdgeInsets.all(24),
       child: MellowStickyDialogLayout(
@@ -112,7 +132,7 @@ class _LocalScanDirectoryModalState extends State<LocalScanDirectoryModal> {
         header: MellowDialogHeader(
           icon: Icons.folder_open_rounded,
           title: '扫描本地音频目录',
-          subtitle: '支持扫描 FLAC、WAV、MP3、OGG、M4A、AAC 等常见音频与同名 .lrc 歌词',
+          subtitle: '支持 FLAC、WAV、MP3、OGG、M4A、AAC、APE、OPUS 等 16 种音频与同名 .lrc 歌词',
           theme: theme,
           onClose: () => Navigator.of(context).pop(),
         ),
@@ -177,6 +197,11 @@ class _LocalScanDirectoryModalState extends State<LocalScanDirectoryModal> {
                     label: const Text('系统目录选择器', style: TextStyle(fontSize: 11.5)),
                     onPressed: _isScanning ? null : _pickFromSystem,
                   ),
+                ActionChip(
+                  avatar: Icon(Icons.radar_rounded, size: 15, color: theme.accentColor),
+                  label: const Text('深度扫描筛选向导', style: TextStyle(fontSize: 11.5)),
+                  onPressed: _isScanning ? null : _openScanWizard,
+                ),
               ],
             ),
             if (_errorMsg != null) ...[

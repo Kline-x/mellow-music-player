@@ -5,9 +5,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../../core/audio/audio_player_service.dart';
+import '../../../core/audio/local_music_service.dart';
 import '../../../core/audio/track_model.dart';
 import '../../../core/sources/online_music_service.dart';
 import '../../../design_system/mellow_image.dart';
+import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
@@ -1286,7 +1288,7 @@ class _DesktopHistoryViewState extends State<DesktopHistoryView> {
 /// 9. 本地与下载专区 (LocalMusicView)
 /// - 使用 `CustomScrollView` + `SliverFixedExtentList` 彻底消除 `shrinkWrap` 嵌套卡顿
 /// - 优先调用原生 `MethodChannel('com.kline.mellow_music/window').invokeMethod('pickMusicDirectory')`
-///   唤醒 macOS `NSOpenPanel` + Security-Scoped Bookmark，失败或取消/其它平台回退手输目录弹窗
+///   唤醒 macOS `NSOpenPanel` + Security-Scoped Bookmark，失败或取消/其它平台回退向导/手输弹窗
 class DesktopLocalMusicView extends StatefulWidget {
   final Function(String viewId, [String? extra]) onNavigate;
   const DesktopLocalMusicView({super.key, required this.onNavigate});
@@ -1299,9 +1301,12 @@ class _DesktopLocalMusicViewState extends State<DesktopLocalMusicView> {
   static const MethodChannel _windowChannel = MethodChannel('com.kline.mellow_music/window');
   static const double _localRowExtent = 74.0;
 
+  String? _selectedExtension; // null 表示全部格式
+  bool _isBatchMode = false;
+  final Set<String> _selectedTrackIds = {};
+
   Future<String?> _invokePickMusicDirectory() async {
-    if (kIsWeb) return null;
-    if (!(Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
+    if (kIsWeb || !(Platform.isMacOS || Platform.isWindows || Platform.isLinux)) {
       return null;
     }
     try {
@@ -1317,6 +1322,13 @@ class _DesktopLocalMusicViewState extends State<DesktopLocalMusicView> {
       return null;
     }
     return null;
+  }
+
+  Future<void> _openScanWizard(BuildContext context) async {
+    await LocalScanWizardModal.show(
+      context,
+      onPickNativeDirectory: _invokePickMusicDirectory,
+    );
   }
 
   Future<void> _handleAddScanDirectory(BuildContext context) async {
@@ -1352,185 +1364,427 @@ class _DesktopLocalMusicViewState extends State<DesktopLocalMusicView> {
     );
   }
 
+  void _toggleTrackSelection(String trackId) {
+    setState(() {
+      if (_selectedTrackIds.contains(trackId)) {
+        _selectedTrackIds.remove(trackId);
+      } else {
+        _selectedTrackIds.add(trackId);
+      }
+    });
+  }
+
+  Future<void> _handleBatchRemove(
+    BuildContext context,
+    List<Track> visibleTracks,
+  ) async {
+    final visibleIds = {for (final t in visibleTracks) t.id};
+    final targetIds = _selectedTrackIds.intersection(visibleIds);
+    if (targetIds.isEmpty) return;
+
+    final confirmed = await MellowConfirmModal.show(
+      context,
+      title: '批量移除本地曲目',
+      message: '确认从本地曲库移除已勾选的 ${targetIds.length} 首曲目吗？（不会删除硬盘上的原始音频文件）',
+      confirmLabel: '确认移除',
+      cancelLabel: '取消',
+      isDanger: true,
+    );
+    if (!confirmed || !mounted) return;
+
+    final removed =
+        await LocalMusicService.instance.removeLocalTracksByIds(targetIds);
+    if (!context.mounted) return;
+    setState(() {
+      _selectedTrackIds.removeAll(targetIds);
+      if (_selectedTrackIds.isEmpty) {
+        _isBatchMode = false;
+      }
+    });
+    showMellowToast(
+      context,
+      '已从曲库移除 $removed 首曲目',
+      icon: Icons.delete_sweep_rounded,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
     final player = context.read<AudioPlayerService>();
     final isDark = theme.isDarkMode;
 
-    return Selector<AudioPlayerService, ({List<String> trackIds, int dirCount})>(
-      selector: (_, p) => (
-        trackIds: p.localTracks.map((t) => t.id).toList(growable: false),
-        dirCount: p.localDirectories.length,
-      ),
-      shouldRebuild: (prev, next) =>
-          prev.dirCount != next.dirCount || !listEquals(prev.trackIds, next.trackIds),
-      builder: (context, _, __) {
-        final localTracks = player.localTracks;
+    return ListenableBuilder(
+      listenable: LocalMusicService.instance,
+      builder: (context, _) {
+        return Selector<AudioPlayerService, ({List<String> trackIds, int dirCount})>(
+          selector: (_, p) => (
+            trackIds: p.localTracks.map((t) => t.id).toList(growable: false),
+            dirCount: p.localDirectories.length,
+          ),
+          shouldRebuild: (prev, next) =>
+              prev.dirCount != next.dirCount || !listEquals(prev.trackIds, next.trackIds),
+          builder: (context, _, __) {
+            final localTracks = player.localTracks;
 
-        return CustomScrollView(
-          physics: const BouncingScrollPhysics(),
-          slivers: [
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(32, 24, 32, 0),
-              sliver: SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    // 1. 顶部标题栏
-                    Wrap(
-                      alignment: WrapAlignment.spaceBetween,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      spacing: 16,
-                      runSpacing: 12,
+            final extCounts = <String, int>{};
+            for (final t in localTracks) {
+              final ext = LocalMusicService.extractTrackExtension(t);
+              extCounts[ext] = (extCounts[ext] ?? 0) + 1;
+            }
+            final sortedExts = extCounts.keys.toList()..sort();
+            final activeExtension =
+                (_selectedExtension != null && extCounts.containsKey(_selectedExtension))
+                    ? _selectedExtension
+                    : null;
+            final filteredTracks = activeExtension == null
+                ? localTracks
+                : localTracks
+                    .where((t) =>
+                        LocalMusicService.extractTrackExtension(t) == activeExtension)
+                    .toList(growable: false);
+
+            final visibleIds = {for (final t in filteredTracks) t.id};
+            final selectedVisibleCount =
+                _selectedTrackIds.intersection(visibleIds).length;
+
+            return CustomScrollView(
+              physics: const BouncingScrollPhysics(),
+              slivers: [
+                SliverPadding(
+                  padding: const EdgeInsets.fromLTRB(32, 24, 32, 0),
+                  sliver: SliverToBoxAdapter(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Text('本地与离线下载', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: theme.textPrimary)),
-                            const SizedBox(height: 4),
-                            Text('支持 FLAC / WAV / MP3 / OGG 无损音频直接声卡解码回放', style: TextStyle(color: theme.textMuted, fontSize: 13)),
-                          ],
-                        ),
+                        // 1. 顶部标题栏
                         Wrap(
-                          spacing: 10,
-                          runSpacing: 8,
+                          alignment: WrapAlignment.spaceBetween,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          spacing: 16,
+                          runSpacing: 12,
                           children: [
-                            if (localTracks.isNotEmpty) ...[
-                              SoftButton(
-                                label: '播放全部',
-                                icon: Icons.play_arrow_rounded,
-                                isPill: true,
-                                onTap: () => player.playLocalMusic(),
-                              ),
-                              SoftButton(
-                                label: '清空曲库',
-                                icon: Icons.delete_sweep_rounded,
-                                isPill: true,
-                                onTap: () => player.clearLocalTracks(),
-                              ),
-                            ],
-                            SoftButton(
-                              label: '扫描目录',
-                              icon: Icons.create_new_folder_rounded,
-                              isPill: true,
-                              onTap: () => _handleAddScanDirectory(context),
-                            ),
-                          ],
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 20),
-
-                    // 2. 本地曲库统计看板
-                    SoftCard(
-                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
-                      borderRadius: MellowRadii.borderR20,
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 52,
-                            height: 52,
-                            decoration: BoxDecoration(
-                              color: theme.accentColor.withValues(alpha: 0.15),
-                              shape: BoxShape.circle,
-                            ),
-                            child: Icon(Icons.audio_file_rounded, size: 28, color: theme.accentColor),
-                          ),
-                          const SizedBox(width: 18),
-                          Expanded(
-                            child: Column(
+                            Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
-                                Text('本地音乐库统计', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: theme.textPrimary)),
+                                Text('本地与离线下载', style: TextStyle(fontSize: 22, fontWeight: FontWeight.bold, color: theme.textPrimary)),
                                 const SizedBox(height: 4),
-                                Text(
-                                  '已收录 ${localTracks.length} 首离线曲目 · ${player.localDirectories.length} 个扫描目录',
-                                  style: TextStyle(color: theme.textMuted, fontSize: 12.5),
+                                Text('支持 FLAC / WAV / MP3 / APE / ALAC / DSD 等 16 种音频直接声卡解码回放', style: TextStyle(color: theme.textMuted, fontSize: 13)),
+                              ],
+                            ),
+                            Wrap(
+                              spacing: 10,
+                              runSpacing: 8,
+                              children: [
+                                SoftButton(
+                                  label: '深度扫描向导',
+                                  icon: Icons.radar_rounded,
+                                  isActive: true,
+                                  isPill: true,
+                                  onTap: () => _openScanWizard(context),
+                                ),
+                                SoftButton(
+                                  label: '快速添加目录',
+                                  icon: Icons.create_new_folder_rounded,
+                                  isPill: true,
+                                  onTap: () => _handleAddScanDirectory(context),
+                                ),
+                                if (filteredTracks.isNotEmpty)
+                                  SoftButton(
+                                    label: '播放全部',
+                                    icon: Icons.play_arrow_rounded,
+                                    isPill: true,
+                                    onTap: () => player.playPlaylist(filteredTracks, startIndex: 0),
+                                  ),
+                                if (localTracks.isNotEmpty) ...[
+                                  SoftButton(
+                                    label: _isBatchMode ? '取消批量' : '批量管理',
+                                    icon: _isBatchMode ? Icons.close_rounded : Icons.checklist_rounded,
+                                    isPill: true,
+                                    isActive: _isBatchMode,
+                                    onTap: () {
+                                      setState(() {
+                                        _isBatchMode = !_isBatchMode;
+                                        if (!_isBatchMode) {
+                                          _selectedTrackIds.clear();
+                                        }
+                                      });
+                                    },
+                                  ),
+                                  SoftButton(
+                                    label: '清空曲库',
+                                    icon: Icons.delete_sweep_rounded,
+                                    isPill: true,
+                                    onTap: () {
+                                      setState(() {
+                                        _isBatchMode = false;
+                                        _selectedTrackIds.clear();
+                                        _selectedExtension = null;
+                                      });
+                                      player.clearLocalTracks();
+                                    },
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 20),
+
+                        // 2. 本地曲库统计看板
+                        SoftCard(
+                          padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 18),
+                          borderRadius: MellowRadii.borderR20,
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 52,
+                                height: 52,
+                                decoration: BoxDecoration(
+                                  color: theme.accentColor.withValues(alpha: 0.15),
+                                  shape: BoxShape.circle,
+                                ),
+                                child: Icon(Icons.audio_file_rounded, size: 28, color: theme.accentColor),
+                              ),
+                              const SizedBox(width: 18),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text('本地音乐库统计', style: TextStyle(fontSize: 15, fontWeight: FontWeight.bold, color: theme.textPrimary)),
+                                    const SizedBox(height: 4),
+                                    Text(
+                                      '已收录 ${localTracks.length} 首离线曲目 · ${player.localDirectories.length} 个扫描目录',
+                                      style: TextStyle(color: theme.textMuted, fontSize: 12.5),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Wrap(
+                                spacing: 8,
+                                runSpacing: 6,
+                                children: [
+                                  _buildFormatBadge('FLAC', Colors.purpleAccent, isDark),
+                                  _buildFormatBadge('WAV', Colors.tealAccent, isDark),
+                                  _buildFormatBadge('MP3', Colors.blueAccent, isDark),
+                                  _buildFormatBadge('Hi-Res', theme.accentColor, isDark),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                        if (localTracks.isNotEmpty) ...[
+                          const SizedBox(height: 16),
+                          // 3. 按格式筛选胶囊条
+                          Wrap(
+                            spacing: 8,
+                            runSpacing: 8,
+                            children: [
+                              _buildFilterFormatChip(
+                                label: '全部 (${localTracks.length})',
+                                isSelected: activeExtension == null,
+                                theme: theme,
+                                onTap: () => setState(() => _selectedExtension = null),
+                              ),
+                              ...sortedExts.map(
+                                (ext) => _buildFilterFormatChip(
+                                  label: '${ext.replaceFirst('.', '').toUpperCase()} (${extCounts[ext]})',
+                                  isSelected: activeExtension == ext,
+                                  theme: theme,
+                                  onTap: () => setState(() {
+                                    _selectedExtension = activeExtension == ext ? null : ext;
+                                  }),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                        if (_isBatchMode && localTracks.isNotEmpty) ...[
+                          const SizedBox(height: 12),
+                          RecessedWell(
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            borderRadius: MellowRadii.borderR12,
+                            child: Wrap(
+                              alignment: WrapAlignment.spaceBetween,
+                              crossAxisAlignment: WrapCrossAlignment.center,
+                              spacing: 12,
+                              runSpacing: 8,
+                              children: [
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 6,
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  children: [
+                                    SoftButton(
+                                      label: '全选当前',
+                                      isPill: true,
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                      onTap: () {
+                                        setState(() {
+                                          _selectedTrackIds.addAll(visibleIds);
+                                        });
+                                      },
+                                    ),
+                                    SoftButton(
+                                      label: '反选',
+                                      isPill: true,
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                      onTap: () {
+                                        setState(() {
+                                          for (final id in visibleIds) {
+                                            if (_selectedTrackIds.contains(id)) {
+                                              _selectedTrackIds.remove(id);
+                                            } else {
+                                              _selectedTrackIds.add(id);
+                                            }
+                                          }
+                                        });
+                                      },
+                                    ),
+                                    Text(
+                                      '已勾选 $selectedVisibleCount / ${filteredTracks.length} 首',
+                                      style: TextStyle(fontSize: 12.5, color: theme.textSecondary, fontWeight: FontWeight.w600),
+                                    ),
+                                  ],
+                                ),
+                                SoftButton(
+                                  label: '移除已选 ($selectedVisibleCount)',
+                                  icon: Icons.delete_outline_rounded,
+                                  iconSize: 16,
+                                  isPill: true,
+                                  isActive: selectedVisibleCount > 0,
+                                  activeColor: const Color(0xFFEF4444),
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                  onTap: selectedVisibleCount > 0
+                                      ? () => _handleBatchRemove(context, filteredTracks)
+                                      : null,
                                 ),
                               ],
                             ),
                           ),
-                          const SizedBox(width: 12),
-                          Wrap(
-                            spacing: 8,
-                            runSpacing: 6,
-                            children: [
-                              _buildFormatBadge('FLAC', Colors.purpleAccent, isDark),
-                              _buildFormatBadge('WAV', Colors.tealAccent, isDark),
-                              _buildFormatBadge('MP3', Colors.blueAccent, isDark),
-                              _buildFormatBadge('Hi-Res', theme.accentColor, isDark),
-                            ],
-                          ),
                         ],
-                      ),
-                    ),
-                    const SizedBox(height: 24),
-                  ],
-                ),
-              ),
-            ),
-
-            if (localTracks.isEmpty)
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
-                sliver: SliverToBoxAdapter(
-                  child: RecessedWell(
-                    padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 48),
-                    borderRadius: MellowRadii.borderR24,
-                    child: Column(
-                      children: [
-                        Icon(Icons.folder_open_rounded, size: 54, color: theme.textMuted.withValues(alpha: 0.5)),
-                        const SizedBox(height: 16),
-                        Text('本地曲库暂无内容', style: TextStyle(fontWeight: FontWeight.bold, color: theme.textPrimary, fontSize: 17)),
-                        const SizedBox(height: 6),
-                        Text(
-                          '点击下方按钮选择或输入要扫描的本地音频文件夹，即可秒级载入您的本地无损曲库',
-                          textAlign: TextAlign.center,
-                          style: TextStyle(color: theme.textMuted, fontSize: 13),
-                        ),
                         const SizedBox(height: 20),
-                        SoftButton(
-                          label: '立即添加并扫描目录',
-                          icon: Icons.add_circle_outline_rounded,
-                          isPill: true,
-                          onTap: () => _handleAddScanDirectory(context),
-                        ),
                       ],
                     ),
                   ),
                 ),
-              )
-            else ...[
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(32, 0, 32, 12),
-                sliver: SliverToBoxAdapter(
-                  child: Text('曲目清单 (${localTracks.length})', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: theme.textPrimary)),
-                ),
-              ),
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
-                sliver: SliverFixedExtentList(
-                  itemExtent: _localRowExtent,
-                  delegate: SliverChildBuilderDelegate(
-                    (context, index) {
-                      final track = localTracks[index];
-                      return RepaintBoundary(
-                        child: _LocalTrackRow(
-                          index: index,
-                          track: track,
-                          theme: theme,
+
+                if (localTracks.isEmpty)
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+                    sliver: SliverToBoxAdapter(
+                      child: RecessedWell(
+                        padding: const EdgeInsets.symmetric(horizontal: 32, vertical: 48),
+                        borderRadius: MellowRadii.borderR24,
+                        child: Column(
+                          children: [
+                            Icon(Icons.folder_open_rounded, size: 54, color: theme.textMuted.withValues(alpha: 0.5)),
+                            const SizedBox(height: 16),
+                            Text('本地曲库暂无内容', style: TextStyle(fontWeight: FontWeight.bold, color: theme.textPrimary, fontSize: 17)),
+                            const SizedBox(height: 6),
+                            Text(
+                              '点击打开深度扫描向导自定义扫描目录与格式筛选，或快速选择本地音频文件夹载入曲库',
+                              textAlign: TextAlign.center,
+                              style: TextStyle(color: theme.textMuted, fontSize: 13),
+                            ),
+                            const SizedBox(height: 20),
+                            Wrap(
+                              spacing: 12,
+                              runSpacing: 10,
+                              alignment: WrapAlignment.center,
+                              children: [
+                                SoftButton(
+                                  label: '打开深度扫描向导',
+                                  icon: Icons.radar_rounded,
+                                  isActive: true,
+                                  isPill: true,
+                                  onTap: () => _openScanWizard(context),
+                                ),
+                                SoftButton(
+                                  label: '立即添加并扫描目录',
+                                  icon: Icons.add_circle_outline_rounded,
+                                  isPill: true,
+                                  onTap: () => _handleAddScanDirectory(context),
+                                ),
+                              ],
+                            ),
+                          ],
                         ),
-                      );
-                    },
-                    childCount: localTracks.length,
+                      ),
+                    ),
+                  )
+                else ...[
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(32, 0, 32, 12),
+                    sliver: SliverToBoxAdapter(
+                      child: Text(
+                        activeExtension == null
+                            ? '曲目清单 (${filteredTracks.length})'
+                            : '${activeExtension.replaceFirst('.', '').toUpperCase()} 曲目 (${filteredTracks.length})',
+                        style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: theme.textPrimary),
+                      ),
+                    ),
                   ),
-                ),
-              ),
-            ],
-          ],
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(32, 0, 32, 128),
+                    sliver: SliverFixedExtentList(
+                      itemExtent: _localRowExtent,
+                      delegate: SliverChildBuilderDelegate(
+                        (context, index) {
+                          final track = filteredTracks[index];
+                          return RepaintBoundary(
+                            child: _LocalTrackRow(
+                              index: index,
+                              track: track,
+                              theme: theme,
+                              isBatchMode: _isBatchMode,
+                              isSelected: _selectedTrackIds.contains(track.id),
+                              onToggleSelect: () => _toggleTrackSelection(track.id),
+                            ),
+                          );
+                        },
+                        childCount: filteredTracks.length,
+                      ),
+                    ),
+                  ),
+                ],
+              ],
+            );
+          },
         );
       },
+    );
+  }
+
+  Widget _buildFilterFormatChip({
+    required String label,
+    required bool isSelected,
+    required ThemeProvider theme,
+    required VoidCallback onTap,
+  }) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+        decoration: BoxDecoration(
+          color: isSelected ? theme.accentColor : theme.canvasColor,
+          borderRadius: MellowRadii.borderPill,
+          border: Border.all(
+            color: isSelected
+                ? theme.accentColor
+                : theme.borderColor.withValues(alpha: 0.65),
+          ),
+        ),
+        child: Text(
+          label,
+          style: TextStyle(
+            fontSize: 12,
+            fontWeight: isSelected ? FontWeight.bold : FontWeight.w500,
+            color: isSelected ? Colors.white : theme.textSecondary,
+          ),
+        ),
+      ),
     );
   }
 
@@ -1554,11 +1808,17 @@ class _LocalTrackRow extends StatelessWidget {
   final int index;
   final Track track;
   final ThemeProvider theme;
+  final bool isBatchMode;
+  final bool isSelected;
+  final VoidCallback? onToggleSelect;
 
   const _LocalTrackRow({
     required this.index,
     required this.track,
     required this.theme,
+    this.isBatchMode = false,
+    this.isSelected = false,
+    this.onToggleSelect,
   });
 
   @override
@@ -1581,18 +1841,29 @@ class _LocalTrackRow extends StatelessWidget {
           child: SoftCard(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             borderRadius: MellowRadii.borderR12,
-            onTap: () => player.playTrack(track),
+            onTap: isBatchMode ? onToggleSelect : () => player.playTrack(track),
             child: Row(
               children: [
-                SizedBox(
-                  width: 32,
-                  child: isPlaying
-                      ? Icon(Icons.volume_up_rounded, color: theme.accentColor, size: 18)
-                      : Text(
-                          '${index + 1}'.padLeft(2, '0'),
-                          style: TextStyle(fontSize: 13, color: isCurrent ? theme.accentColor : theme.textMuted),
-                        ),
-                ),
+                if (isBatchMode)
+                  SizedBox(
+                    width: 32,
+                    child: Checkbox(
+                      value: isSelected,
+                      activeColor: theme.accentColor,
+                      onChanged: (_) => onToggleSelect?.call(),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    ),
+                  )
+                else
+                  SizedBox(
+                    width: 32,
+                    child: isPlaying
+                        ? Icon(Icons.volume_up_rounded, color: theme.accentColor, size: 18)
+                        : Text(
+                            '${index + 1}'.padLeft(2, '0'),
+                            style: TextStyle(fontSize: 13, color: isCurrent ? theme.accentColor : theme.textMuted),
+                          ),
+                  ),
                 const SizedBox(width: 8),
                 track.coverUrl.trim().isNotEmpty
                     ? MellowImage(
