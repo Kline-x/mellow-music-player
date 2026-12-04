@@ -7,6 +7,7 @@ import '../../../core/audio/track_model.dart';
 import '../../../core/sources/lx_script_runner.dart';
 import '../../../core/sources/lx_script_sandbox.dart';
 import '../../../core/sources/lx_source_model.dart';
+import '../../../core/sources/online_music_service.dart';
 import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
@@ -650,6 +651,14 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
   final ScrollController _scrollController = ScrollController();
   bool _isSwitching = false;
   String? _switchingTarget;
+  AudioQuality? _switchingQuality;
+
+  static const List<(AudioQuality quality, String label)> _qualityOptions = [
+    (AudioQuality.k128k, '128K 标准'),
+    (AudioQuality.k320k, '320K 高品'),
+    (AudioQuality.flac, 'SQ 无损 FLAC'),
+    (AudioQuality.flac24bit, 'Hi-Res 24Bit'),
+  ];
 
   @override
   void dispose() {
@@ -657,14 +666,421 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
     super.dispose();
   }
 
+  Future<void> _handleSelectQuality({
+    required BuildContext context,
+    required AudioPlayerService player,
+    required LxSourceEngine engine,
+    required Track activeTrack,
+    required bool isPlayingCurrentTrack,
+    required AudioQuality quality,
+    required String label,
+  }) async {
+    if (_isSwitching) return;
+    engine.setPreferredQuality(quality);
+    OnlineMusicService.clearUrlCache();
+
+    final isLocalTrack =
+        activeTrack.localPath != null && activeTrack.localPath!.isNotEmpty;
+    if (isLocalTrack) {
+      showMellowToast(
+        context,
+        '目标音质已设为【$label】（本地音频保持原音质直出）',
+        icon: Icons.high_quality_rounded,
+      );
+      return;
+    }
+
+    if (!isPlayingCurrentTrack) {
+      showMellowToast(
+        context,
+        '目标音质已设为【$label】，点播在线曲目时将优先解析该档位',
+        icon: Icons.high_quality_rounded,
+      );
+      return;
+    }
+
+    // 针对正在播放的曲目，触发按新首选音质重新解析播放（保留当前进度）
+    final rawSrc = activeTrack.source.trim();
+    final bool canReResolveDirect = rawSrc.isNotEmpty &&
+        !rawSrc.contains('preset') &&
+        !rawSrc.contains('mellow') &&
+        !rawSrc.contains('itunes') &&
+        !rawSrc.contains('local');
+    final targetSource = canReResolveDirect ? rawSrc : 'kuwo-sq';
+
+    setState(() {
+      _isSwitching = true;
+      _switchingQuality = quality;
+    });
+    bool ok = false;
+    try {
+      ok = await player.switchSource(activeTrack, targetSource);
+    } catch (e) {
+      debugPrint('切换目标音质重解析异常: $e');
+    }
+    if (!mounted) return;
+    setState(() {
+      _isSwitching = false;
+      _switchingQuality = null;
+    });
+    if (!context.mounted) return;
+    showMellowToast(
+      context,
+      ok
+          ? '已切至目标音质【$label】 · 当前输出：${player.actualQualityLabel}'
+          : '目标音质已保存为【$label】，当前音源暂未返回更高音质流',
+      icon: Icons.high_quality_rounded,
+    );
+  }
+
+  Widget _buildQualitySelectorBar({
+    required BuildContext context,
+    required ThemeProvider theme,
+    required AudioPlayerService player,
+    required LxSourceEngine engine,
+    required Track activeTrack,
+    required bool isPlayingCurrentTrack,
+    required String actualQualityLabel,
+  }) {
+    return ListenableBuilder(
+      listenable: engine,
+      builder: (context, _) {
+        final preferred = engine.preferredQuality;
+        return RecessedWell(
+          padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
+          borderRadius: MellowRadii.borderR16,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.high_quality_rounded,
+                      size: 16, color: theme.accentColor),
+                  const SizedBox(width: 6),
+                  Text(
+                    '目标音质档位',
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.bold,
+                      color: theme.textPrimary,
+                    ),
+                  ),
+                  const Spacer(),
+                  if (isPlayingCurrentTrack)
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                          horizontal: 7, vertical: 2),
+                      decoration: BoxDecoration(
+                        color: theme.accentColor.withValues(alpha: 0.12),
+                        borderRadius: MellowRadii.borderPill,
+                      ),
+                      child: Text(
+                        '当前: $actualQualityLabel',
+                        style: TextStyle(
+                          fontSize: 10,
+                          fontWeight: FontWeight.w600,
+                          color: theme.accentColor,
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 6,
+                runSpacing: 6,
+                children: [
+                  for (final (q, label) in _qualityOptions)
+                    () {
+                      final isSelected = preferred == q;
+                      final isLoadingThis =
+                          _isSwitching && _switchingQuality == q;
+                      return GestureDetector(
+                        onTap: _isSwitching
+                            ? null
+                            : () => _handleSelectQuality(
+                                  context: context,
+                                  player: player,
+                                  engine: engine,
+                                  activeTrack: activeTrack,
+                                  isPlayingCurrentTrack: isPlayingCurrentTrack,
+                                  quality: q,
+                                  label: label,
+                                ),
+                        child: MouseRegion(
+                          cursor: _isSwitching
+                              ? SystemMouseCursors.basic
+                              : SystemMouseCursors.click,
+                          child: AnimatedContainer(
+                            duration: MellowDurations.fast,
+                            padding: const EdgeInsets.symmetric(
+                                horizontal: 10, vertical: 6),
+                            decoration: BoxDecoration(
+                              color: isSelected
+                                  ? theme.accentColor
+                                  : theme.cardColor,
+                              borderRadius: MellowRadii.borderPill,
+                              border: Border.all(
+                                color: isSelected
+                                    ? theme.accentColor
+                                    : theme.borderColor.withValues(alpha: 0.7),
+                                width: 1,
+                              ),
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (isLoadingThis) ...[
+                                  const SizedBox(
+                                    width: 11,
+                                    height: 11,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 1.8,
+                                      valueColor: AlwaysStoppedAnimation<Color>(
+                                          Colors.white),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 4),
+                                ] else if (isSelected) ...[
+                                  const Icon(Icons.check_rounded,
+                                      size: 12, color: Colors.white),
+                                  const SizedBox(width: 3),
+                                ],
+                                Text(
+                                  label,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    fontWeight: isSelected
+                                        ? FontWeight.bold
+                                        : FontWeight.w500,
+                                    color: isSelected
+                                        ? Colors.white
+                                        : theme.textSecondary,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                      );
+                    }(),
+                ],
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildSourceItemCard({
+    required BuildContext context,
+    required ThemeProvider theme,
+    required AudioPlayerService player,
+    required Track activeTrack,
+    required String currentSource,
+    required Map<String, dynamic> sourceMap,
+  }) {
+    final id = sourceMap['id'] as String;
+    final name = sourceMap['name'] as String;
+    final badge = sourceMap['badge'] as String;
+    final desc = sourceMap['desc'] as String;
+    final icon = sourceMap['icon'] as IconData;
+    final color = sourceMap['color'] as Color;
+    final isAvailable = sourceMap['available'] as bool? ?? true;
+    final bool isCurrent;
+    if (id.startsWith('lx-') || id.startsWith('lx_')) {
+      final rawId = id.startsWith('lx-') ? id.substring(3) : id;
+      final currLower = currentSource.toLowerCase();
+      isCurrent =
+          currLower == rawId.toLowerCase() || currLower == id.toLowerCase();
+    } else {
+      final matchKey = id
+          .replaceAll('-sq', '')
+          .replaceAll('-online', '')
+          .replaceAll('-preview', '')
+          .replaceAll('-preset', '')
+          .toLowerCase();
+      isCurrent = currentSource.toLowerCase().contains(matchKey);
+    }
+    final isTarget = _switchingTarget == id;
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 10),
+      child: Opacity(
+        opacity: isAvailable ? 1.0 : 0.58,
+        child: SoftCard(
+          padding: const EdgeInsets.all(14),
+          borderRadius: MellowRadii.borderR16,
+          onTap: (!isAvailable || _isSwitching || isCurrent)
+              ? null
+              : () async {
+                  final navigator = Navigator.of(context);
+                  setState(() {
+                    _isSwitching = true;
+                    _switchingTarget = id;
+                  });
+                  bool ok = false;
+                  try {
+                    ok = await player.switchSource(activeTrack, id);
+                  } catch (e) {
+                    debugPrint('切换音源异常: $e');
+                  }
+                  if (!mounted || !context.mounted) return;
+                  showMellowToast(
+                    context,
+                    ok
+                        ? '已成功切换至【${AudioPlayerService.formatSourceDisplayName(id)}】'
+                        : '切换失败，该源未匹配到「${activeTrack.title}」有效音频',
+                    isError: !ok,
+                  );
+                  navigator.pop();
+                },
+          child: Row(
+            children: [
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.12),
+                  borderRadius: BorderRadius.circular(10),
+                ),
+                child: Icon(icon, color: color, size: 22),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 4,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Text(
+                          name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w600,
+                            color: isAvailable
+                                ? theme.textPrimary
+                                : theme.textMuted,
+                          ),
+                        ),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                              horizontal: 6, vertical: 1.5),
+                          decoration: BoxDecoration(
+                            color: color.withValues(alpha: 0.15),
+                            borderRadius: BorderRadius.circular(4),
+                          ),
+                          child: Text(
+                            badge,
+                            style: TextStyle(
+                              fontSize: 9.5,
+                              fontWeight: FontWeight.bold,
+                              color: color,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      desc,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(fontSize: 11, color: theme.textMuted),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              if (!isAvailable)
+                Icon(Icons.lock_outline_rounded,
+                    size: 17, color: theme.textMuted)
+              else if (isTarget && _isSwitching)
+                SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                      strokeWidth: 2, color: theme.accentColor),
+                )
+              else if (isCurrent)
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: theme.accentColor.withValues(alpha: 0.15),
+                    borderRadius: MellowRadii.borderPill,
+                  ),
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.check_rounded,
+                          size: 12, color: theme.accentColor),
+                      const SizedBox(width: 3),
+                      Text(
+                        '生效中',
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.bold,
+                          color: theme.accentColor,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else
+                Icon(Icons.chevron_right_rounded,
+                    size: 18, color: theme.textMuted),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
     final player = context.read<AudioPlayerService>();
-    final currentSource = widget.track.source;
     final screenH = MediaQuery.sizeOf(context).height;
     final engine = LxSourceEngine.instance;
     final hasRealCustom = engine.hasExternalCustomSource;
+
+    return Selector<
+        AudioPlayerService,
+        ({
+          Track? track,
+          String? trackId,
+          int lyricsLength,
+          bool isLoadingLyrics,
+          String? source,
+          bool isPreview,
+          String qualityLabel,
+        })>(
+      selector: (_, p) {
+        final t = p.currentTrack;
+        return (
+          track: t,
+          trackId: t?.id,
+          lyricsLength: t?.lyrics.length ?? 0,
+          isLoadingLyrics: p.isLoadingLyrics,
+          source: t?.source,
+          isPreview: t?.isPreview ?? false,
+          qualityLabel: p.actualQualityLabel,
+        );
+      },
+      builder: (context, snap, _) {
+        final isPlayingCurrentTrack =
+            snap.track != null && snap.track!.id == widget.track.id;
+        final activeTrack =
+            isPlayingCurrentTrack ? snap.track! : widget.track;
+        final currentSource = activeTrack.source;
 
     bool isDriverAvailable(String id) {
       final d = engine.getDriver(id);
@@ -688,7 +1104,7 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
     final huibqReady = isDriverAvailable('lx_huibq');
     final ikunReady = isDriverAvailable('lx_ikun');
 
-    final sources = <Map<String, dynamic>>[
+    final allSources = <Map<String, dynamic>>[
       // 1. 用户已导入且真实激活的落雪 JS 沙箱 / 声明式外部脚本源置顶展示
       for (final cs in customScripts)
         () {
@@ -800,205 +1216,126 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
         'color': ikunReady ? const Color(0xFF06B6D4) : theme.textMuted,
         'available': ikunReady,
       },
-    ];
+        ];
 
-    return MellowResponsiveDialogShell(
-      maxWidth: 520,
-      maxHeight: math.min(620, screenH * 0.8),
-      scrollable: false,
-      contentPadding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          MellowDialogHeader(
-            icon: Icons.swap_calls_rounded,
-            title: '主动切换播放音源',
-            subtitle: '正在播放：「${widget.track.title}」 - ${widget.track.artist}',
-            theme: theme,
-            onClose: () => Navigator.of(context).pop(),
-          ),
-          const SizedBox(height: 14),
+        final primarySources = allSources
+            .where((s) => s['available'] as bool? ?? true)
+            .toList();
+        final templateSources = allSources
+            .where((s) => !(s['available'] as bool? ?? true))
+            .toList();
 
-          Text(
-            '选择可用音源或导入真实落雪 JS 脚本（未配置端点的占位模板已诚实置灰）：',
-            style: TextStyle(fontSize: 12.5, color: theme.textMuted),
-          ),
-          const SizedBox(height: 12),
+        return MellowResponsiveDialogShell(
+          maxWidth: 520,
+          maxHeight: math.min(660, screenH * 0.84),
+          scrollable: false,
+          contentPadding: const EdgeInsets.fromLTRB(20, 20, 20, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              MellowDialogHeader(
+                icon: Icons.swap_calls_rounded,
+                title: '主动切换播放音源',
+                subtitle:
+                    '正在播放：「${activeTrack.title}」 - ${activeTrack.artist}',
+                theme: theme,
+                onClose: () => Navigator.of(context).pop(),
+              ),
+              const SizedBox(height: 12),
 
-          Flexible(
-            child: ListView.builder(
-              controller: _scrollController,
-              itemCount: sources.length,
-              itemBuilder: (itemCtx, idx) {
-                final s = sources[idx];
-                final id = s['id'] as String;
-                final name = s['name'] as String;
-                final badge = s['badge'] as String;
-                final desc = s['desc'] as String;
-                final icon = s['icon'] as IconData;
-                final color = s['color'] as Color;
-                final isAvailable = s['available'] as bool? ?? true;
-                final bool isCurrent;
-                if (id.startsWith('lx-') || id.startsWith('lx_')) {
-                  final rawId = id.startsWith('lx-') ? id.substring(3) : id;
-                  final currLower = currentSource.toLowerCase();
-                  isCurrent = currLower == rawId.toLowerCase() ||
-                      currLower == id.toLowerCase();
-                } else {
-                  final matchKey = id
-                      .replaceAll('-sq', '')
-                      .replaceAll('-online', '')
-                      .replaceAll('-preview', '')
-                      .replaceAll('-preset', '')
-                      .toLowerCase();
-                  isCurrent = currentSource.toLowerCase().contains(matchKey);
-                }
-                final isTarget = _switchingTarget == id;
+              // 目标音质档位切换栏
+              _buildQualitySelectorBar(
+                context: context,
+                theme: theme,
+                player: player,
+                engine: engine,
+                activeTrack: activeTrack,
+                isPlayingCurrentTrack: isPlayingCurrentTrack,
+                actualQualityLabel: snap.qualityLabel,
+              ),
+              const SizedBox(height: 12),
 
-                return Padding(
-                  padding: const EdgeInsets.only(bottom: 10),
-                  child: Opacity(
-                    opacity: isAvailable ? 1.0 : 0.56,
-                    child: SoftCard(
-                      padding: const EdgeInsets.all(14),
-                      borderRadius: MellowRadii.borderR16,
-                      onTap: (!isAvailable || _isSwitching || isCurrent)
-                          ? null
-                          : () async {
-                              final navigator = Navigator.of(context);
-                              setState(() {
-                                _isSwitching = true;
-                                _switchingTarget = id;
-                              });
-                              bool ok = false;
-                              try {
-                                ok = await player.switchSource(widget.track, id);
-                              } catch (e) {
-                                debugPrint('切换音源异常: $e');
-                              }
-                              if (!mounted || !context.mounted) return;
-                              showMellowToast(
-                                context,
-                                ok
-                                    ? '已成功切换至【${AudioPlayerService.formatSourceDisplayName(id)}】'
-                                    : '切换失败，该源未匹配到「${widget.track.title}」有效音频',
-                                isError: !ok,
-                              );
-                              navigator.pop();
-                            },
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 40,
-                            height: 40,
-                            decoration: BoxDecoration(
-                              color: color.withValues(alpha: 0.12),
-                              borderRadius: BorderRadius.circular(10),
-                            ),
-                            child: Icon(icon, color: color, size: 22),
-                          ),
-                          const SizedBox(width: 12),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
+              Text(
+                '选择可用播放通道（未配置端点的模板源已收纳至底部折叠栏）：',
+                style: TextStyle(fontSize: 12, color: theme.textMuted),
+              ),
+              const SizedBox(height: 10),
+
+              Flexible(
+                child: ListView(
+                  controller: _scrollController,
+                  children: [
+                    for (final s in primarySources)
+                      _buildSourceItemCard(
+                        context: context,
+                        theme: theme,
+                        player: player,
+                        activeTrack: activeTrack,
+                        currentSource: currentSource,
+                        sourceMap: s,
+                      ),
+                    if (templateSources.isNotEmpty) ...[
+                      const SizedBox(height: 4),
+                      Theme(
+                        data: Theme.of(context)
+                            .copyWith(dividerColor: Colors.transparent),
+                        child: SoftCard(
+                          padding: EdgeInsets.zero,
+                          borderRadius: MellowRadii.borderR16,
+                          child: Material(
+                            type: MaterialType.transparency,
+                            borderRadius: MellowRadii.borderR16,
+                            clipBehavior: Clip.antiAlias,
+                            child: ExpansionTile(
+                              initiallyExpanded: false,
+                              tilePadding: const EdgeInsets.symmetric(
+                                  horizontal: 14, vertical: 2),
+                              childrenPadding:
+                                  const EdgeInsets.fromLTRB(10, 0, 10, 4),
+                              leading: Icon(
+                                Icons.extension_off_rounded,
+                                size: 20,
+                                color: theme.textMuted,
+                              ),
+                              title: Text(
+                                '高级脚本模板源',
+                                style: TextStyle(
+                                  fontSize: 13.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.textSecondary,
+                                ),
+                              ),
+                              subtitle: Text(
+                                '含 ${templateSources.length} 个未配置端点的占位模板 · 导入真实脚本可激活',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                    fontSize: 11, color: theme.textMuted),
+                              ),
                               children: [
-                                Wrap(
-                                  spacing: 6,
-                                  runSpacing: 4,
-                                  crossAxisAlignment: WrapCrossAlignment.center,
-                                  children: [
-                                    Text(
-                                      name,
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 13.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: isAvailable
-                                            ? theme.textPrimary
-                                            : theme.textMuted,
-                                      ),
-                                    ),
-                                    Container(
-                                      padding: const EdgeInsets.symmetric(
-                                          horizontal: 6, vertical: 1.5),
-                                      decoration: BoxDecoration(
-                                        color: color.withValues(alpha: 0.15),
-                                        borderRadius: BorderRadius.circular(4),
-                                      ),
-                                      child: Text(
-                                        badge,
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.bold,
-                                          color: color,
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ),
-                                const SizedBox(height: 3),
-                                Text(
-                                  desc,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                      fontSize: 11, color: theme.textMuted),
-                                ),
+                                for (final s in templateSources)
+                                  _buildSourceItemCard(
+                                    context: context,
+                                    theme: theme,
+                                    player: player,
+                                    activeTrack: activeTrack,
+                                    currentSource: currentSource,
+                                    sourceMap: s,
+                                  ),
                               ],
                             ),
                           ),
-                          const SizedBox(width: 8),
-                          if (!isAvailable)
-                            Icon(Icons.lock_outline_rounded,
-                                size: 17, color: theme.textMuted)
-                          else if (isTarget && _isSwitching)
-                            SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                  strokeWidth: 2, color: theme.accentColor),
-                            )
-                          else if (isCurrent)
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 8, vertical: 3),
-                              decoration: BoxDecoration(
-                                color:
-                                    theme.accentColor.withValues(alpha: 0.15),
-                                borderRadius: MellowRadii.borderPill,
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Icon(Icons.check_rounded,
-                                      size: 12, color: theme.accentColor),
-                                  const SizedBox(width: 3),
-                                  Text(
-                                    '生效中',
-                                    style: TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.bold,
-                                      color: theme.accentColor,
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            )
-                          else
-                            Icon(Icons.chevron_right_rounded,
-                                size: 18, color: theme.textMuted),
-                        ],
+                        ),
                       ),
-                    ),
-                  ),
-                );
-              },
-            ),
+                    ],
+                  ],
+                ),
+              ),
+            ],
           ),
-        ],
-      ),
+        );
+      },
     );
   }
 }

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'package:flutter/gestures.dart' show PointerDeviceKind;
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 import '../../../core/audio/equalizer_manager.dart';
@@ -163,39 +164,7 @@ class EqualizerModal extends StatelessWidget {
             const SizedBox(height: 16),
 
             // 预设选择胶囊 (SingleChildScrollView #1: 必须保留在索引 1，兼容既有滑屏测试)
-            ShaderMask(
-              shaderCallback: (Rect bounds) {
-                return LinearGradient(
-                  begin: Alignment.centerLeft,
-                  end: Alignment.centerRight,
-                  colors: [
-                    Colors.white,
-                    Colors.white,
-                    Colors.white.withValues(alpha: 0.05),
-                  ],
-                  stops: const [0.0, 0.88, 1.0],
-                ).createShader(bounds);
-              },
-              blendMode: BlendMode.dstIn,
-              child: SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                physics: const BouncingScrollPhysics(),
-                child: Row(
-                  children: EqualizerPreset.values.map((preset) {
-                    final isSelected = eq.currentPreset == preset;
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 8),
-                      child: SoftButton(
-                        label: preset.label,
-                        isActive: isSelected,
-                        isPill: true,
-                        onTap: () => eq.applyPreset(preset),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ),
-            ),
+            _EqualizerPresetBar(eq: eq, theme: theme),
             const SizedBox(height: 18),
 
             // 10 频段滑块流 (SingleChildScrollView #2：窄屏一屏完整排布，超极端极窄屏启用平滑滚动与渐隐指示)
@@ -536,6 +505,197 @@ class EqualizerModal extends StatelessWidget {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// 桌面端预设横向滚轮/拖拽滚动行为：同时响应触控、鼠标左键拖拽与触控板
+class _PresetHorizontalScrollBehavior extends MaterialScrollBehavior {
+  const _PresetHorizontalScrollBehavior();
+
+  @override
+  Set<PointerDeviceKind> get dragDevices => const {
+        PointerDeviceKind.touch,
+        PointerDeviceKind.mouse,
+        PointerDeviceKind.trackpad,
+        PointerDeviceKind.stylus,
+        PointerDeviceKind.unknown,
+      };
+}
+
+/// 声学预设横向选择条：支持鼠标拖拽、动态左右羽化与滚动引导按钮，避免边缘预设硬截断
+class _EqualizerPresetBar extends StatefulWidget {
+  final EqualizerManager eq;
+  final ThemeProvider theme;
+
+  const _EqualizerPresetBar({
+    required this.eq,
+    required this.theme,
+  });
+
+  @override
+  State<_EqualizerPresetBar> createState() => _EqualizerPresetBarState();
+}
+
+class _EqualizerPresetBarState extends State<_EqualizerPresetBar> {
+  final ScrollController _scrollController = ScrollController();
+  bool _canScrollLeft = false;
+  bool _canScrollRight = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _scrollController.addListener(_syncScrollHints);
+    WidgetsBinding.instance.addPostFrameCallback((_) => _syncScrollHints());
+  }
+
+  @override
+  void dispose() {
+    _scrollController.removeListener(_syncScrollHints);
+    _scrollController.dispose();
+    super.dispose();
+  }
+
+  void _syncScrollHints() {
+    if (!mounted || !_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final nextLeft = pos.pixels > 4.0;
+    final nextRight = pos.maxScrollExtent > 4.0 &&
+        pos.pixels < (pos.maxScrollExtent - 4.0);
+    if (nextLeft != _canScrollLeft || nextRight != _canScrollRight) {
+      setState(() {
+        _canScrollLeft = nextLeft;
+        _canScrollRight = nextRight;
+      });
+    }
+  }
+
+  void _scrollBy(double delta) {
+    if (!_scrollController.hasClients) return;
+    final pos = _scrollController.position;
+    final target =
+        (pos.pixels + delta).clamp(pos.minScrollExtent, pos.maxScrollExtent);
+    _scrollController.animateTo(
+      target,
+      duration: MellowDurations.normal,
+      curve: MellowDurations.smooth,
+    );
+  }
+
+  Widget _buildArrowButton({
+    required IconData icon,
+    required String tooltip,
+    required bool enabled,
+    required VoidCallback onTap,
+  }) {
+    final theme = widget.theme;
+    return Tooltip(
+      message: tooltip,
+      child: InkWell(
+        onTap: enabled ? onTap : null,
+        borderRadius: MellowRadii.borderPill,
+        child: AnimatedContainer(
+          duration: MellowDurations.fast,
+          width: 26,
+          height: 30,
+          decoration: BoxDecoration(
+            color: enabled
+                ? theme.cardColor
+                : theme.cardColor.withValues(alpha: 0.35),
+            borderRadius: MellowRadii.borderPill,
+            border: Border.all(
+              color: enabled
+                  ? theme.borderColor.withValues(alpha: 0.7)
+                  : theme.borderColor.withValues(alpha: 0.25),
+              width: 0.9,
+            ),
+          ),
+          child: Icon(
+            icon,
+            size: 16,
+            color: enabled
+                ? theme.accentColor
+                : theme.textMuted.withValues(alpha: 0.4),
+          ),
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final eq = widget.eq;
+    final leftColor =
+        _canScrollLeft ? Colors.white.withValues(alpha: 0.08) : Colors.white;
+    final rightColor =
+        _canScrollRight ? Colors.white.withValues(alpha: 0.08) : Colors.white;
+
+    return Row(
+      children: [
+        _buildArrowButton(
+          icon: Icons.chevron_left_rounded,
+          tooltip: '向左浏览预设',
+          enabled: _canScrollLeft,
+          onTap: () => _scrollBy(-180),
+        ),
+        const SizedBox(width: 6),
+        Expanded(
+          child: NotificationListener<ScrollMetricsNotification>(
+            onNotification: (_) {
+              WidgetsBinding.instance.addPostFrameCallback((_) => _syncScrollHints());
+              return false;
+            },
+            child: ShaderMask(
+              shaderCallback: (Rect bounds) {
+                return LinearGradient(
+                  begin: Alignment.centerLeft,
+                  end: Alignment.centerRight,
+                  colors: [
+                    leftColor,
+                    Colors.white,
+                    Colors.white,
+                    rightColor,
+                  ],
+                  stops: const [0.0, 0.05, 0.94, 1.0],
+                ).createShader(bounds);
+              },
+              blendMode: BlendMode.dstIn,
+              child: ScrollConfiguration(
+                behavior: const _PresetHorizontalScrollBehavior(),
+                child: SingleChildScrollView(
+                  controller: _scrollController,
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  padding: const EdgeInsets.symmetric(horizontal: 4),
+                  child: Row(
+                    children: EqualizerPreset.values.map((preset) {
+                      final isSelected = eq.currentPreset == preset;
+                      return Padding(
+                        padding: EdgeInsets.only(
+                          right: preset == EqualizerPreset.values.last ? 0 : 8,
+                        ),
+                        child: SoftButton(
+                          label: preset.label,
+                          isActive: isSelected,
+                          isPill: true,
+                          onTap: () => eq.applyPreset(preset),
+                        ),
+                      );
+                    }).toList(),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+        const SizedBox(width: 6),
+        _buildArrowButton(
+          icon: Icons.chevron_right_rounded,
+          tooltip: '向右浏览预设',
+          enabled: _canScrollRight,
+          onTap: () => _scrollBy(180),
+        ),
+      ],
     );
   }
 }
