@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:provider/provider.dart';
 import '../../core/services/version_check_service.dart';
 import '../../design_system/soft_button.dart';
@@ -29,7 +30,8 @@ class UpdateDialog extends StatefulWidget {
   State<UpdateDialog> createState() => _UpdateDialogState();
 }
 
-class _UpdateDialogState extends State<UpdateDialog> {
+class _UpdateDialogState extends State<UpdateDialog>
+    with WidgetsBindingObserver {
   final VersionCheckService _versionService = VersionCheckService();
   final ScrollController _notesScrollController = ScrollController();
 
@@ -38,14 +40,20 @@ class _UpdateDialogState extends State<UpdateDialog> {
   bool _isFinished = false;
   double _progress = 0.0;
   String _statusText = '准备就绪';
+  String? _errorDetail;
   bool _hasError = false;
   bool _movedToBackground = false;
+  bool _awaitingInstallPermissionResume = false;
+  bool _isResumingAfterPermission = false;
+  bool _isMacDmgOpened = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     final running = _versionService.activeDownload.value;
-    if (running != null && running.info.versionCode == widget.info.versionCode) {
+    if (running != null &&
+        running.info.versionCode == widget.info.versionCode) {
       _movedToBackground = true;
       _cancelToken = running.cancelToken;
       _isProcessing = true;
@@ -55,10 +63,49 @@ class _UpdateDialogState extends State<UpdateDialog> {
     }
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    if (state == AppLifecycleState.resumed &&
+        _awaitingInstallPermissionResume &&
+        !_isResumingAfterPermission &&
+        !_isProcessing &&
+        mounted) {
+      _awaitingInstallPermissionResume = false;
+      _isResumingAfterPermission = true;
+      _startUpdate(isAutoResume: true);
+    }
+  }
+
   String _formatProgressText(double progress, String? speedText) {
     final pct = (progress * 100).toStringAsFixed(1);
-    final speed = (speedText != null && speedText.isNotEmpty) ? ' · $speedText' : '';
+    final speed =
+        (speedText != null && speedText.isNotEmpty) ? ' · $speedText' : '';
     return '正在高速下载升级包... $pct%$speed';
+  }
+
+  String _formatErrorSummary(Object error) {
+    if (error is PlatformException) {
+      final msg = error.message?.trim();
+      if (msg != null && msg.isNotEmpty) return msg;
+      return '安装调度失败 (${error.code})';
+    }
+    if (error is DioException) {
+      final code = error.response?.statusCode;
+      if (code != null) {
+        return '下载请求异常 (HTTP $code)，可重试或使用浏览器下载';
+      }
+      final msg = error.message?.trim();
+      if (msg != null && msg.isNotEmpty) {
+        return '网络异常: $msg';
+      }
+      return '网络连接中断 (${error.type.name})，可重试或使用浏览器下载';
+    }
+    final cleaned = error
+        .toString()
+        .replaceFirst(RegExp(r'^(Exception|StateError|UnsupportedError):\s*'), '')
+        .trim();
+    return cleaned.isNotEmpty ? cleaned : '下载或安装失败，请使用浏览器下载';
   }
 
   void _onBackgroundProgress() {
@@ -66,9 +113,13 @@ class _UpdateDialogState extends State<UpdateDialog> {
     final running = _versionService.activeDownload.value;
     setState(() {
       if (running == null) {
+        _isProcessing = false;
         _progress = 1.0;
         _isFinished = true;
-        _statusText = '下载完成，已唤起安装程序';
+        _isMacDmgOpened = _versionService.isMacOsPlatform;
+        _statusText = _isMacDmgOpened
+            ? '下载完成，已打开安装包磁盘映像 (.dmg)'
+            : '下载完成，已唤起安装程序';
       } else {
         _progress = running.progress;
         _statusText = _formatProgressText(running.progress, running.speedText);
@@ -78,6 +129,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _versionService.activeDownload.removeListener(_onBackgroundProgress);
     _notesScrollController.dispose();
     if (_isProcessing && !_movedToBackground) {
@@ -98,14 +150,33 @@ class _UpdateDialogState extends State<UpdateDialog> {
     );
   }
 
-  Future<void> _startUpdate() async {
+  Future<void> _openInBrowser() async {
+    final ok = await _versionService.openReleaseInBrowser(info: widget.info);
+    if (!mounted) return;
+    if (!ok) {
+      setState(() {
+        _hasError = true;
+        _errorDetail = '未能自动拉起系统浏览器，请手动访问 GitHub Releases 页面下载';
+      });
+    }
+  }
+
+  Future<void> _quitOldMacApp() async {
+    await _versionService.requestAppExit();
+  }
+
+  Future<void> _startUpdate({bool isAutoResume = false}) async {
     _cancelToken = CancelToken();
     setState(() {
       _isProcessing = true;
       _hasError = false;
       _isFinished = false;
-      _progress = 0.0;
-      _statusText = '正在建立多节点高速连接...';
+      _isMacDmgOpened = false;
+      _errorDetail = null;
+      _progress = isAutoResume ? 0.98 : 0.0;
+      _statusText = isAutoResume
+          ? '检测到已返回应用，正在自动校验并继续安装...'
+          : '正在建立多节点高速连接...';
     });
 
     try {
@@ -117,8 +188,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
           setState(() {
             _progress = progress;
             if (progress >= 1.0) {
-              _statusText = '下载完成，已唤起系统安装器';
-              _isFinished = true;
+              _statusText = '校验通过，正在唤起系统安装器...';
             } else {
               _statusText = _formatProgressText(progress, speedText);
             }
@@ -126,20 +196,52 @@ class _UpdateDialogState extends State<UpdateDialog> {
         },
       );
 
-      if (mounted && _progress >= 1.0) {
+      if (mounted) {
+        final isMac = _versionService.isMacOsPlatform;
+        final isBrowser = _versionService.isIosPlatform ||
+            widget.info.currentPlatformInfo?.installMode == 'browser';
         setState(() {
+          _isProcessing = false;
+          _isResumingAfterPermission = false;
+          _awaitingInstallPermissionResume = false;
           _isFinished = true;
-          _statusText = '安装器已启动，请按指引完成升级';
+          _progress = 1.0;
+          _isMacDmgOpened = isMac;
+          if (isMac) {
+            _statusText = '已打开安装包磁盘映像 (.dmg)';
+          } else if (isBrowser) {
+            _statusText = '已为您在浏览器打开下载页面';
+          } else {
+            _statusText = '安装器已启动，请按指引完成升级';
+          }
         });
       }
     } catch (e) {
       if (_cancelToken?.isCancelled == true) return;
-      if (mounted) {
+      if (!mounted) return;
+      if (e is PlatformException && e.code == 'INSTALL_PERMISSION_REQUIRED') {
         setState(() {
+          _isProcessing = false;
+          _isResumingAfterPermission = false;
           _hasError = true;
-          _statusText = '下载遇到问题，请检查网络后重试';
+          _awaitingInstallPermissionResume = true;
+          _progress = 1.0;
+          _statusText = '需要开启“允许安装未知应用”权限';
+          _errorDetail = (e.message != null && e.message!.trim().isNotEmpty)
+              ? '${e.message!.trim()}（授权后切回润音将自动继续安装）'
+              : '请在系统设置开启允许安装未知来源应用，返回应用后将自动继续安装';
         });
+        return;
       }
+      final summary = _formatErrorSummary(e);
+      setState(() {
+        _isProcessing = false;
+        _isResumingAfterPermission = false;
+        _awaitingInstallPermissionResume = false;
+        _hasError = true;
+        _statusText = summary;
+        _errorDetail = summary;
+      });
     }
   }
 
@@ -164,20 +266,24 @@ class _UpdateDialogState extends State<UpdateDialog> {
           child: Dialog(
             backgroundColor: Colors.transparent,
             elevation: 0,
-            insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+            insetPadding:
+                const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
             child: ConstrainedBox(
-              constraints: BoxConstraints(maxWidth: 420, maxHeight: maxDialogH),
+              constraints: BoxConstraints(maxWidth: 440, maxHeight: maxDialogH),
               child: Container(
                 decoration: BoxDecoration(
                   color: MellowColors.card(isDark),
                   borderRadius: MellowRadii.borderR24,
                   border: Border.all(
-                    color: isDark ? Colors.white.withValues(alpha: 0.1) : Colors.black.withValues(alpha: 0.06),
+                    color: isDark
+                        ? Colors.white.withValues(alpha: 0.1)
+                        : Colors.black.withValues(alpha: 0.06),
                     width: 1,
                   ),
                   boxShadow: [
                     BoxShadow(
-                      color: Colors.black.withValues(alpha: isDark ? 0.45 : 0.12),
+                      color:
+                          Colors.black.withValues(alpha: isDark ? 0.45 : 0.12),
                       blurRadius: 36,
                       offset: const Offset(0, 16),
                     ),
@@ -199,7 +305,8 @@ class _UpdateDialogState extends State<UpdateDialog> {
                               color: theme.accentColor.withValues(alpha: 0.15),
                               borderRadius: MellowRadii.borderR12,
                             ),
-                            child: Icon(Icons.rocket_launch_rounded, color: theme.accentColor, size: 24),
+                            child: Icon(Icons.rocket_launch_rounded,
+                                color: theme.accentColor, size: 24),
                           ),
                           const SizedBox(width: 14),
                           Expanded(
@@ -220,9 +327,11 @@ class _UpdateDialogState extends State<UpdateDialog> {
                                       ),
                                     ),
                                     Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                                      padding: const EdgeInsets.symmetric(
+                                          horizontal: 8, vertical: 2),
                                       decoration: BoxDecoration(
-                                        color: theme.accentColor.withValues(alpha: 0.18),
+                                        color: theme.accentColor
+                                            .withValues(alpha: 0.18),
                                         borderRadius: BorderRadius.circular(10),
                                       ),
                                       child: Text(
@@ -260,7 +369,9 @@ class _UpdateDialogState extends State<UpdateDialog> {
                           color: MellowColors.recessed(isDark),
                           borderRadius: MellowRadii.borderR16,
                           border: Border.all(
-                            color: isDark ? Colors.white.withValues(alpha: 0.05) : Colors.black.withValues(alpha: 0.03),
+                            color: isDark
+                                ? Colors.white.withValues(alpha: 0.05)
+                                : Colors.black.withValues(alpha: 0.03),
                           ),
                         ),
                         child: SingleChildScrollView(
@@ -279,7 +390,7 @@ class _UpdateDialogState extends State<UpdateDialog> {
                       ),
                       const SizedBox(height: 18),
 
-                      // 下载进度与状态条
+                      // 下载进度、授权引导与真实错误摘要展示区
                       if (_isProcessing || _isFinished || _hasError) ...[
                         Column(
                           crossAxisAlignment: CrossAxisAlignment.start,
@@ -291,15 +402,22 @@ class _UpdateDialogState extends State<UpdateDialog> {
                                   child: Text(
                                     _statusText,
                                     style: TextStyle(
-                                      fontSize: 12,
-                                      color: _hasError ? Colors.redAccent : theme.accentColor,
-                                      fontWeight: FontWeight.w500,
+                                      fontSize: 12.5,
+                                      color: _awaitingInstallPermissionResume
+                                          ? Colors.orangeAccent
+                                          : (_hasError
+                                              ? Colors.redAccent
+                                              : theme.accentColor),
+                                      fontWeight: FontWeight.w600,
                                     ),
-                                    maxLines: 1,
+                                    maxLines: 3,
                                     overflow: TextOverflow.ellipsis,
                                   ),
                                 ),
-                                if (_isProcessing && !_isFinished && !_hasError)
+                                if (_isProcessing &&
+                                    !_isFinished &&
+                                    !_hasError) ...[
+                                  const SizedBox(width: 8),
                                   Text(
                                     '${(_progress * 100).toStringAsFixed(1)}%',
                                     style: TextStyle(
@@ -308,33 +426,104 @@ class _UpdateDialogState extends State<UpdateDialog> {
                                       color: theme.accentColor,
                                     ),
                                   ),
+                                ],
                               ],
                             ),
+                            if (_errorDetail != null &&
+                                _errorDetail != _statusText) ...[
+                              const SizedBox(height: 6),
+                              Text(
+                                _errorDetail!,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  height: 1.4,
+                                  color: MellowColors.textSecondary(isDark),
+                                ),
+                              ),
+                            ],
                             const SizedBox(height: 8),
                             ClipRRect(
                               borderRadius: BorderRadius.circular(6),
                               child: LinearProgressIndicator(
-                                value: _isProcessing && _progress > 0 ? _progress : (_isFinished ? 1.0 : null),
+                                value: _isFinished
+                                    ? 1.0
+                                    : (_hasError
+                                        ? _progress.clamp(0.0, 1.0)
+                                        : (_isProcessing && _progress > 0
+                                            ? _progress
+                                            : null)),
                                 minHeight: 6,
-                                backgroundColor: isDark ? Colors.white.withValues(alpha: 0.1) : Colors.black.withValues(alpha: 0.06),
+                                backgroundColor: isDark
+                                    ? Colors.white.withValues(alpha: 0.1)
+                                    : Colors.black.withValues(alpha: 0.06),
                                 valueColor: AlwaysStoppedAnimation<Color>(
-                                  _hasError ? Colors.redAccent : theme.accentColor,
+                                  _awaitingInstallPermissionResume
+                                      ? Colors.orangeAccent
+                                      : (_hasError
+                                          ? Colors.redAccent
+                                          : theme.accentColor),
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 20),
+                        const SizedBox(height: 16),
                       ],
 
-                      // 底部操作按钮流（Wrap 自适应换行防溢出）
+                      // macOS DMG 挂载后拖拽安装引导与一键退出旧版提示
+                      if (_isMacDmgOpened) ...[
+                        Container(
+                          width: double.infinity,
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: theme.accentColor.withValues(alpha: 0.1),
+                            borderRadius: MellowRadii.borderR12,
+                            border: Border.all(
+                              color: theme.accentColor.withValues(alpha: 0.28),
+                            ),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '请将“润音”拖入右侧 Applications 文件夹完成覆盖，随后退出当前旧版并重新启动。',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.45,
+                                  color: MellowColors.textPrimary(isDark),
+                                ),
+                              ),
+                              const SizedBox(height: 10),
+                              Align(
+                                alignment: Alignment.centerRight,
+                                child: SoftButton(
+                                  label: '退出当前旧版',
+                                  icon: Icons.power_settings_new_rounded,
+                                  isPill: true,
+                                  isActive: true,
+                                  onTap: _quitOldMacApp,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                        const SizedBox(height: 16),
+                      ],
+
+                      // 底部操作按钮流（常驻提供浏览器下载保底，Wrap 自适应换行防溢出）
                       Align(
                         alignment: Alignment.centerRight,
                         child: Wrap(
-                          spacing: 12,
+                          spacing: 10,
                           runSpacing: 8,
                           alignment: WrapAlignment.end,
                           children: [
+                            SoftButton(
+                              label: '浏览器下载',
+                              icon: Icons.open_in_browser_rounded,
+                              isPill: true,
+                              onTap: _openInBrowser,
+                            ),
                             if (_isProcessing && !_isFinished && !_hasError)
                               SoftButton(
                                 label: '后台下载',
@@ -350,10 +539,18 @@ class _UpdateDialogState extends State<UpdateDialog> {
                               ),
                             if (!_isFinished)
                               SoftButton(
-                                label: _hasError ? '重试更新' : (_isProcessing ? '高速下载中...' : '立即更新'),
-                                icon: _hasError ? Icons.refresh_rounded : Icons.cloud_download_rounded,
+                                label: _awaitingInstallPermissionResume
+                                    ? '已授权，立即续装'
+                                    : (_hasError
+                                        ? '重试更新'
+                                        : (_isProcessing ? '高速下载中...' : '立即更新')),
+                                icon: _hasError
+                                    ? Icons.refresh_rounded
+                                    : Icons.cloud_download_rounded,
                                 isPill: true,
-                                onTap: _isProcessing && !_hasError ? null : _startUpdate,
+                                onTap: _isProcessing && !_hasError
+                                    ? null
+                                    : () => _startUpdate(),
                               ),
                           ],
                         ),

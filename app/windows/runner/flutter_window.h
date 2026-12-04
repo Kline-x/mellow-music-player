@@ -22,6 +22,8 @@
 #include "mellow_win_js_sandbox.h"
 #include "win32_window.h"
 
+#define WM_MELLOW_BRING_TO_FRONT (WM_APP + 209)
+
 // A window that does nothing but host a Flutter view.
 class FlutterWindow : public Win32Window {
  public:
@@ -61,6 +63,14 @@ class FlutterWindow : public Win32Window {
   std::deque<SmtcUiEvent> smtc_event_queue_;
   std::string last_smtc_track_id_;
   std::string last_smtc_cover_url_;
+  std::string original_smtc_title_;
+  std::string original_smtc_artist_;
+  std::string original_smtc_album_;
+  std::string original_smtc_cover_url_;
+  std::string current_smtc_lyric_;
+  std::string last_applied_smtc_title_;
+  std::string last_applied_smtc_artist_;
+  bool lockscreen_lyric_enabled_ = true;
   int64_t last_smtc_position_ms_ = 0;
   int64_t last_smtc_duration_ms_ = 0;
 
@@ -71,6 +81,9 @@ class FlutterWindow : public Win32Window {
                                const std::string& artist,
                                const std::string& album,
                                const std::string& cover_url);
+  void ApplyLockscreenLyricState();
+  void HandleSmtcLyricUpdate(const flutter::EncodableMap* args,
+                             const std::string& direct_lyric = std::string());
   void UpdateWinRtSmtcPlaybackState(bool is_playing);
   void UpdateWinRtSmtcTimeline(int64_t position_ms, int64_t duration_ms);
   void ClearWinRtSmtc();

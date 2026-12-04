@@ -114,17 +114,25 @@ void main() {
       expect(installerCalls.any((c) => c.method == 'getAppVersion'), isTrue);
     });
 
-    test('清单与下载候选优先官方 GitHub 直连，反代仅后置兜底', () {
+    test('清单与下载候选优先官方 Release 最新清单与直连，存活反代后置兜底', () {
       final endpoints = VersionCheckService.manifestEndpoints;
-      expect(endpoints.first, startsWith('https://raw.githubusercontent.com/'));
-      expect(endpoints.last, contains('ghfast.top'));
+      expect(
+        endpoints.first,
+        'https://github.com/Kline-x/mellow-music-player/releases/latest/download/version_manifest.json',
+      );
+      expect(endpoints.any((u) => u.contains('gh-proxy.com')), isTrue);
+      expect(endpoints.any((u) => u.contains('gh-proxy.org')), isTrue);
+      expect(endpoints.any((u) => u.contains('hk.gh-proxy.org')), isTrue);
+      expect(endpoints.any((u) => u.contains('raw.githubusercontent.com')), isTrue);
 
       const originalUrl =
           'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk';
       final candidates =
           VersionCheckService.buildAcceleratedDownloadUrls(originalUrl);
       expect(candidates.first, originalUrl);
-      expect(candidates.any((u) => u.contains('ghproxy.net')), isTrue);
+      expect(candidates.any((u) => u.contains('gh-proxy.com')), isTrue);
+      expect(candidates.any((u) => u.contains('gh-proxy.org')), isTrue);
+      expect(candidates.any((u) => u.contains('hk.gh-proxy.org')), isTrue);
     });
 
     test('sanitizeVersionTag 严防命令注入与路径穿越字符', () {

@@ -3,6 +3,8 @@
 #include <dwmapi.h>
 #include <flutter_windows.h>
 
+#include <algorithm>
+
 #include "resource.h"
 
 namespace {
@@ -143,17 +145,56 @@ bool Win32Window::Create(const std::wstring& title,
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
+  RECT work_area = {0, 0, 1920, 1080};
+  if (!::SystemParametersInfoW(SPI_GETWORKAREA, 0, &work_area, 0)) {
+    work_area = {0, 0, 1920, 1080};
+  }
+
+  const bool use_centered_default =
+      (origin.x == 0 && origin.y == 0) || (origin.x == 10 && origin.y == 10);
+  const POINT target_point =
+      use_centered_default
+          ? POINT{(work_area.left + work_area.right) / 2,
+                  (work_area.top + work_area.bottom) / 2}
+          : POINT{static_cast<LONG>(origin.x), static_cast<LONG>(origin.y)};
   HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double scale_factor = dpi / 96.0;
+  double scale_factor = dpi > 0 ? (dpi / 96.0) : 1.0;
+
+  const int logical_w =
+      (use_centered_default && size.width == 1280 && size.height == 720)
+          ? 1320
+          : (size.width > 0 ? static_cast<int>(size.width) : 1320);
+  const int logical_h =
+      (use_centered_default && size.width == 1280 && size.height == 720)
+          ? 840
+          : (size.height > 0 ? static_cast<int>(size.height) : 840);
+
+  int scaled_w = Scale(logical_w, scale_factor);
+  int scaled_h = Scale(logical_h, scale_factor);
+
+  const int work_w = static_cast<int>(work_area.right - work_area.left);
+  const int work_h = static_cast<int>(work_area.bottom - work_area.top);
+  if (work_w > 0) {
+    scaled_w = (std::min)(scaled_w, work_w);
+  }
+  if (work_h > 0) {
+    scaled_h = (std::min)(scaled_h, work_h);
+  }
+
+  int window_x = 0;
+  int window_y = 0;
+  if (use_centered_default) {
+    window_x = static_cast<int>(work_area.left) + (work_w - scaled_w) / 2;
+    window_y = static_cast<int>(work_area.top) + (work_h - scaled_h) / 2;
+  } else {
+    window_x = Scale(static_cast<int>(origin.x), scale_factor);
+    window_y = Scale(static_cast<int>(origin.y), scale_factor);
+  }
 
   HWND window = CreateWindow(
-      window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
-      nullptr, nullptr, GetModuleHandle(nullptr), this);
+      window_class, title.c_str(), WS_OVERLAPPEDWINDOW, window_x, window_y,
+      scaled_w, scaled_h, nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {
     return false;
@@ -227,18 +268,27 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
     }
     case WM_SIZE: {
+      // 最小化及 0 尺寸阶段忽略向子窗口同步尺寸，根治 DXGI/ANGLE 零尺寸表面崩溃
+      if (wparam == SIZE_MINIMIZED) {
+        return 0;
+      }
       RECT rect = GetClientArea();
-      if (child_content_ != nullptr) {
-        // Size and position the child window.
-        MoveWindow(child_content_, rect.left, rect.top, rect.right - rect.left,
-                   rect.bottom - rect.top, TRUE);
+      const int width = static_cast<int>(rect.right - rect.left);
+      const int height = static_cast<int>(rect.bottom - rect.top);
+      if (width <= 0 || height <= 0) {
+        return 0;
+      }
+      if (child_content_ != nullptr && ::IsWindow(child_content_)) {
+        ::SetWindowPos(child_content_, nullptr, rect.left, rect.top, width,
+                       height, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
       }
       return 0;
     }
 
     case WM_ACTIVATE:
-      if (child_content_ != nullptr) {
-        SetFocus(child_content_);
+      if (LOWORD(wparam) != WA_INACTIVE && child_content_ != nullptr &&
+          ::IsWindow(child_content_)) {
+        ::SetFocus(child_content_);
       }
       return 0;
 
@@ -269,13 +319,19 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
 
 void Win32Window::SetChildContent(HWND content) {
   child_content_ = content;
+  if (content == nullptr || !::IsWindow(content)) {
+    return;
+  }
   SetParent(content, window_handle_);
   RECT frame = GetClientArea();
+  const int width = static_cast<int>(frame.right - frame.left);
+  const int height = static_cast<int>(frame.bottom - frame.top);
+  if (width > 0 && height > 0) {
+    ::SetWindowPos(content, nullptr, frame.left, frame.top, width, height,
+                   SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+  }
 
-  MoveWindow(content, frame.left, frame.top, frame.right - frame.left,
-             frame.bottom - frame.top, true);
-
-  SetFocus(child_content_);
+  ::SetFocus(child_content_);
 }
 
 RECT Win32Window::GetClientArea() {
