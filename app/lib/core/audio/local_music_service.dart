@@ -430,28 +430,36 @@ class LocalMusicService extends ChangeNotifier {
     '/storage/sdcard0',
   ];
 
-  /// 规范化路径（消除 `..` / 冗余斜杠，统一 Android 主存储别名 `/sdcard` 等为 `/storage/emulated/0`，Windows 下小写归一化）
+  /// 规范化路径（消除 `..` / 冗余斜杠，统一 Android 主存储别名 `/sdcard` 等为 `/storage/emulated/0`，并保留原路径大小写）
   static String normalizeTrackPath(String rawPath) {
-    var normalized = p.normalize(rawPath.trim());
-    for (final alias in _androidPrimaryStorageAliases) {
-      if (normalized == alias) {
-        normalized = '/storage/emulated/0';
-        break;
+    final trimmed = rawPath.trim();
+    if (trimmed.isEmpty) return trimmed;
+    if (trimmed.startsWith('/')) {
+      final posixNorm = p.posix.normalize(trimmed);
+      for (final alias in _androidPrimaryStorageAliases) {
+        if (posixNorm == alias) {
+          return '/storage/emulated/0';
+        }
+        if (posixNorm.startsWith('$alias/')) {
+          return '/storage/emulated/0${posixNorm.substring(alias.length)}';
+        }
       }
-      if (normalized.startsWith('$alias/')) {
-        normalized = '/storage/emulated/0${normalized.substring(alias.length)}';
-        break;
+      if (posixNorm == '/storage/emulated/0' ||
+          posixNorm.startsWith('/storage/emulated/0/')) {
+        return posixNorm;
       }
     }
-    if (!kIsWeb && Platform.isWindows) {
-      return normalized.toLowerCase();
-    }
-    return normalized;
+    return p.normalize(trimmed);
   }
 
   /// 基于规范化路径生成跨重启、跨进程 100% 稳定的 SHA1 ID
   static String buildStableTrackId(String rawPath) {
-    final canonical = normalizeTrackPath(rawPath);
+    var canonical = normalizeTrackPath(rawPath);
+    if (!kIsWeb &&
+        Platform.isWindows &&
+        !canonical.startsWith('/storage/emulated/0')) {
+      canonical = canonical.toLowerCase();
+    }
     final digest = sha1.convert(utf8.encode(canonical)).toString();
     return 'local_$digest';
   }
