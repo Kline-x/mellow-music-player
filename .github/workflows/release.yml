@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release Tag (e.g. v1.1.6)'
+        description: 'Release Tag (e.g. v1.1.7)'
         required: false
-        default: 'v1.1.6'
+        default: 'v1.1.7'
 
 permissions:
   contents: write
@@ -427,8 +427,8 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.1.6' }}
-          name: Mellow Music · 润音 ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.1.6' }}
+          tag_name: ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.1.7' }}
+          name: Mellow Music · 润音 ${{ github.ref_type == 'tag' && github.ref_name || inputs.tag_name || 'v1.1.7' }}
           draft: false
           prerelease: false
           generate_release_notes: true

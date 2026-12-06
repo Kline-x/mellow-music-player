@@ -789,7 +789,7 @@ void main() {
     });
   });
 
-  group('5. 真机缺陷批次 B 回归（冷启动禁23332、二级页避让灵动岛、软键盘弹窗不裁切、v1.1.6+8 对齐）', () {
+  group('5. 真机缺陷批次 B 回归（冷启动禁23332、二级页避让灵动岛、软键盘弹窗不裁切、v1.1.7+9 对齐）', () {
     testWidgets('① MobileScaffold 冷启动后 LanSyncService.instance.isServerRunning 为 false（未自动监听 23332）',
         (tester) async {
       tester.view.physicalSize = const Size(390, 844);
@@ -1141,10 +1141,10 @@ void main() {
       );
     });
 
-    test('④ VersionCheckService.instance 默认版本对齐 1.1.6+8 且 EqualizerManager 无误伤', () {
+    test('④ VersionCheckService.instance 默认版本对齐 1.1.7+9 且 EqualizerManager 无误伤', () {
       expect(identical(VersionCheckService.instance, VersionCheckService()), isTrue);
-      expect(VersionCheckService.instance.currentVersionName, '1.1.6');
-      expect(VersionCheckService.instance.currentVersionCode, 8);
+      expect(VersionCheckService.instance.currentVersionName, '1.1.7');
+      expect(VersionCheckService.instance.currentVersionCode, 9);
       expect(EqualizerManager.instance.activeDspEngineName, isNotEmpty);
     });
   });

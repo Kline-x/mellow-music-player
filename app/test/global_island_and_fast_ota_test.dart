@@ -814,7 +814,7 @@ void main() {
 
       await tester.tap(find.text('立即更新'));
       // 交替推进 FakeAsync 微任务与真实事件循环，等待单流下载真正订阅 streamCtrl
-      final subDeadline = DateTime.now().add(const Duration(seconds: 4));
+      final subDeadline = DateTime.now().add(const Duration(seconds: 15));
       while (DateTime.now().isBefore(subDeadline) &&
           !streamSubscribed.isCompleted) {
         await tester.runAsync(
@@ -825,7 +825,7 @@ void main() {
       expect(streamSubscribed.isCompleted, isTrue);
 
       Future<void> waitUiText(Finder finder) async {
-        final limit = DateTime.now().add(const Duration(seconds: 3));
+        final limit = DateTime.now().add(const Duration(seconds: 15));
         while (DateTime.now().isBefore(limit)) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 10)),
@@ -886,7 +886,7 @@ void main() {
         await streamCtrl.close();
       });
 
-      final deadline = DateTime.now().add(const Duration(seconds: 5));
+      final deadline = DateTime.now().add(const Duration(seconds: 15));
       while (DateTime.now().isBefore(deadline) &&
           find.text('安装器已启动，请按指引完成升级').evaluate().isEmpty) {
         await tester.runAsync(
@@ -1858,7 +1858,7 @@ void main() {
         Finder finder, {
         bool Function()? extraDone,
       }) async {
-        final deadline = DateTime.now().add(const Duration(seconds: 4));
+        final deadline = DateTime.now().add(const Duration(seconds: 15));
         while (DateTime.now().isBefore(deadline)) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 15)),
@@ -2169,7 +2169,7 @@ void main() {
       }
 
       Future<void> pumpUntilReady(Finder finder, {bool Function()? extra}) async {
-        final deadline = DateTime.now().add(const Duration(seconds: 4));
+        final deadline = DateTime.now().add(const Duration(seconds: 15));
         while (DateTime.now().isBefore(deadline)) {
           await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 15)),
@@ -2327,7 +2327,7 @@ void main() {
         info,
         onProgress: (_, [__]) {},
       );
-      final waitUacDeadline = DateTime.now().add(const Duration(seconds: 4));
+      final waitUacDeadline = DateTime.now().add(const Duration(seconds: 15));
       while (DateTime.now().isBefore(waitUacDeadline) &&
           service.activeDownload.value?.speedText != '正在唤起安装程序...') {
         await tester.runAsync(

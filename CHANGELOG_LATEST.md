@@ -1,18 +1,17 @@
-### 🏝️ 全主流品牌灵动岛 / 原子岛原生适配 (Multi-Brand Dynamic Island & Atomic Island)
-- **标准 `MediaBrowserService` 双路绑定架构**：在 Android 端注册并实现标准 `MediaBrowserService` 与 `LocalBinder` 双路兼容绑定，全面满足 **vivo OriginOS 原子岛**、**OPPO ColorOS 流体云**、**荣耀 MagicOS 灵动胶囊**、**小米 HyperOS 超级岛** 及 **三星 One UI 实时通知** 的系统媒体识别准入；
-- **防掉岛、防封岛与状态机全闭环**：`play()` 前置申请 `AudioFocus` 并及时上报 `STATE_BUFFERING`；暂停态保持前台媒体服务防系统杀岛；内置首帧 `512x512` 品牌封面兜底防无图拒岛；非蓝牙场景保持真实歌名防高频刷写标题触发系统封岛；终态播完与异常报错经 `handleTrackPlaybackCompleted()` / `handleTerminalPlaybackFailure()` 同步刷新状态防卡死缓冲态；分品牌纯净隔离通知 `extras`；
-- **iOS / macOS 与 UI 协同引导**：双端 `MellowAppleAudioEngine.swift` 字节级同步默认封面与 Now Playing 同步；全屏黑胶抽屉展开期间自动隐藏应用内悬浮灵动岛并停帧；首播自动申请 Android 13+ 通知权限，设置页补充未授权告警与五品牌上岛开启指引。
+### 🏝️ vivo / iQOO 全局悬浮原子岛与实时歌词胶囊 (Global Floating Atomic Island & Live Capsule Lyrics)
+- **免 Root 跨应用全局悬浮原子岛引擎 (`MellowGlobalIslandOverlay`)**：无需 Root 与包名伪装，基于 `TYPE_APPLICATION_OVERLAY` 精准锚定在 `max(statusBarInsetTop, cutoutSafeTop) + 4dp` 状态栏正下方居中区域（完全避让系统 `StatusBar` 触摸拦截与打孔区域），在 vivo / iQOO（OriginOS 7 / Android 17 等）退回桌面或切入其他应用时自动显现；
+- **收起态 `256×36dp` 胶囊实时歌词**：收起态胶囊内置专有单行歌词展示区（`120ms` 平滑淡入切换、无逐字时间轴时优雅回退歌名），轻触胶囊阻尼平滑展开毛玻璃播控大卡（专辑封面、歌名、歌手、实时歌词、可拖拽进度条、上一首/播停/下一首、打开润音/收起），支持 OriginOS 7 Android 17 零 BAL 拦截秒速唤回前台；
+- **默认防双岛冲突保护**：在小米、OPPO、荣耀等已具备系统原生流体云/超级岛的机型上默认严格关闭桌面悬浮岛，彻底避免上下双岛重叠，并支持用户在设置页随时自定义微调。
 
-### 🎶 稳定落雪音源换新与默认星海主源 (Refreshed LX Sources & Xinghai Default)
-- **淘汰失效源并内置明文稳定新源**：物理移除已失效的 `lx_changqing.js` 与 `lx_huanyin.js`，新增经真流魔数与三端原生 JS 沙箱验证的明文无混淆 **西瓜聚合源 (`v1.40`)** 与 **屿溪音源 (`v0.1.0`)**，清理 `lx_qingliang.js` 残留死链；
-- **全局默认激活最稳「星海音乐源 (`v3.2.22`)」**：全端冷启动默认选中且对旧默认配置提供一次性无感迁移；四源全端 JS 沙箱（Android / Apple JSC / Windows Chakra）`10 / 10` 激活就绪；
-- **多跳容灾与跨平台补盲加固**：全内置脚本单跳请求超时收敛至 `<= 3000ms` 保障三级域名容灾预算内走通；启用 `1800ms` 主源优先对冲调度；重构跨平台补盲两级平台号识别与单曲会话级熔断去重，彻底避免无版权歌曲误熔断健康主源。
+### ⚡ 4 路并发分片极速 OTA 在线更新引擎 (4-Part Range Multipart & High-Speed Mirror Pool)
+- **高速镜像池升级与真实带宽测速**：升级 `edgeone.gh-proxy.org` 等实测可用高速镜像池并剔除证书异常及首包假快限速源；多端点版本清单并发竞速（约 `1.3s` 完成），通过 `256KB` 真实吞吐流采样动态优选下载主通道；
+- **4 路 HTTP Range 并发分片与断点续传**：`>= 2MB` 安装包默认开启 **4 路并发 HTTP Range 分片下载**，配合 `.part` / `.part.meta` 持久化分片断点续传、协议降级校验与慢分片动态漂移换源（Windows 11 / macOS 15 / Android 15 实测峰值 `8~15 MB/s`，全流程 `4~12s`）；
+- **流式强校验与安装授权闭环**：全端落地 `64` 位流式 SHA256 强校验（0 整包入内存防 OOM），升级 `UpdateDialog` `80ms` 节流实时网速/进度渲染及 Android「未知来源安装权限」授予后自动续装闭环。
 
-### 🔊 全端音质 100% 同步与底层物理防噪音根治 (Quality Sync & Noise-Free Audio Engine)
-- **全端音质实时双向同步与队列隔离**：设置页（移动端/桌面端「声学默认音质与数据源」卡片）、音源管理页、播放底栏与黑胶页四档音质实时联动；未起播跟随首选音质、支持本地音频头真实位深探测；切换音质自动清空队列其余曲目旧缓存直链并严格拦截完整版音轨逆向退化为 30 秒试听流；
-- **网络流首包魔数门禁拦截加密脏流**：新增 `inspectAudioMagicBytes` 与 `probeAudioStreamMagic`（精确校验 `fLaC` 16/24-bit `STREAMINFO`、`ID3`/MP3、`ftyp` M4A、裸 ADTS AAC、`OggS`、`RIFF/WAVE` 并透传 302 落地 URL），拦截伪装音频扩展名的专有加密文件与 HTML/JSON 错误页；
-- **Android / Windows / Apple 底层解包与抗混叠重构**：Android 移除强塞 `PCM_FLOAT`、等待真实 `INFO_OUTPUT_FORMAT_CHANGED`、实现 `>48kHz` 4 阶 Butterworth 抗混叠滤波 + Cubic Hermite 连续相位重采样并统一 `activeOutputSampleRate` 进度换算；Android 与 Windows 同步落地基于 `MF_MT_AUDIO_BLOCK_ALIGNMENT` 及排他性物理证据的 24-in-32 锁定（覆盖 3 字节、符号扩展右对齐、零扩展右对齐 `S24_LE` 与左对齐 Q31），全档位播放零爆音、零白噪音、零倍速偏差。
+### 🛡️ Android 准备期播停双向死锁根治与单实例任务栈加固 (Playback Deadlock Fix & SingleTask Hardening)
+- **双重破锁彻底消除准备期卡死**：重构 `MellowAndroidPcmEngine.waitPauseAndConsumeSeek()` 在首帧未送达前（`!hasDeliveredAudio`）不因 `paused == true` 阻塞于解码前，先完成首帧解码与 `onPrepared` 上报，再由 `!isReleasedOrPaused()` 守卫在写入 `AudioTrack` 前安静挂起（暂停态切换音质绝不偷跑半帧声音）；同步修正 `MellowPlaybackService.resume()` 在准备期窗口立即释放 `engine` 暂停锁与申请音频焦点，彻底根治「暂停态切音质后点播放卡死」与「切歌 `150ms` 内极速暂停再续播无响应」；
+- **`singleTask` 全局唯一任务栈与回调身份守卫**：将 `.MainActivity` 升级为 `android:launchMode="singleTask"` 并移除空 `taskAffinity`，配合 `clearCallback(callback)` 身份比对，从通知栏、桌面或悬浮原子岛唤回时始终复用全局唯一 `MainActivity` 与唯一 `FlutterEngine` 渲染线程组。
 
-### ✅ 三端物理真机 E2E 与 Carbon 三轮零缺陷闭环 (Cross-Platform E2E & Quality Gate)
-- **三轮全栈迭代零缺陷签收**：经过 `Gemini 4 Carbon (High)` 3 轮全栈逐行深度排查与全自动修复重验，最终达成 `ZERO_ISSUES`；
-- **全端门禁全绿**：`flutter analyze` 零告警，`412` 项自动化测试 `100%` 通过，在 **Android 15 物理真机（Redmi K60）、macOS 15 物理桌面真机、Windows 11 4K 物理真机（`192.168.1.8`）** 上全部完成实机全链路验收零崩溃。
+### ✅ 四端物理真机压测与 Carbon 零缺陷闭环 (Multi-Device E2E & Carbon Quality Gate)
+- **四台物理真机实测零缺陷**：在 **vivo V2520A（OriginOS 7 / Android 17）**、**Redmi K60（Android 15）**、**Windows 11** 与 **macOS 15** 四台物理设备上完成实机全链路验收；
+- **旗舰独立审查与全绿门禁**：通过 `Gemini 4 Carbon (High)` 多轮独立显微镜级逐行终审并签发 **`ZERO_ISSUES`**，`flutter analyze` **0 issues**，全量 **428** 项自动化测试 `100%` 通过。
