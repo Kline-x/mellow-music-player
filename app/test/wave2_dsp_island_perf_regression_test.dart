@@ -542,8 +542,15 @@ void main() {
         // 2. 灵动岛应用内开关与系统超级岛检测入口
         expect(find.byKey(const Key('profile_dynamic_island_switch')), findsOneWidget);
         expect(find.byKey(const Key('profile_system_island_card')), findsOneWidget);
-        expect(find.text('系统媒体超级岛已就绪（锁屏/退后台可上岛）'), findsOneWidget);
-        expect(find.text('开启通知权限可额外启用状态栏歌词'), findsOneWidget);
+        expect(
+          find.text('未授予系统通知权限，原子岛/流体云/超级岛无法显示，请点击授权'),
+          findsOneWidget,
+        );
+        expect(
+          find.text('缺少通知权限将无法推送系统媒体通知，请点击下方「申请权限」或「前往设置」开启'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('已就绪'), findsNothing);
 
         // 拨动内置灵动岛开关校验持久化同步
         await tester.tap(find.byKey(const Key('profile_dynamic_island_switch')));
@@ -782,7 +789,7 @@ void main() {
     });
   });
 
-  group('5. 真机缺陷批次 B 回归（冷启动禁23332、二级页避让灵动岛、软键盘弹窗不裁切、v1.1.5+7 对齐）', () {
+  group('5. 真机缺陷批次 B 回归（冷启动禁23332、二级页避让灵动岛、软键盘弹窗不裁切、v1.1.6+8 对齐）', () {
     testWidgets('① MobileScaffold 冷启动后 LanSyncService.instance.isServerRunning 为 false（未自动监听 23332）',
         (tester) async {
       tester.view.physicalSize = const Size(390, 844);
@@ -1134,10 +1141,10 @@ void main() {
       );
     });
 
-    test('④ VersionCheckService.instance 默认版本对齐 1.1.5+7 且 EqualizerManager 无误伤', () {
+    test('④ VersionCheckService.instance 默认版本对齐 1.1.6+8 且 EqualizerManager 无误伤', () {
       expect(identical(VersionCheckService.instance, VersionCheckService()), isTrue);
-      expect(VersionCheckService.instance.currentVersionName, '1.1.5');
-      expect(VersionCheckService.instance.currentVersionCode, 7);
+      expect(VersionCheckService.instance.currentVersionName, '1.1.6');
+      expect(VersionCheckService.instance.currentVersionCode, 8);
       expect(EqualizerManager.instance.activeDspEngineName, isNotEmpty);
     });
   });

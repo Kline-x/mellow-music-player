@@ -243,8 +243,8 @@ class VersionCheckService {
       isIosOverride || (!_hasPlatformOverride && !kIsWeb && Platform.isIOS);
 
   /// 当前客户端基准版本号 (启动/检查时动态从原生通道同步，兜底对齐 pubspec.yaml)
-  int currentVersionCode = 7;
-  String currentVersionName = '1.1.5';
+  int currentVersionCode = 8;
+  String currentVersionName = '1.1.6';
 
   /// 全端动态从宿主平台同步最新当前版本号
   Future<void> syncCurrentVersionFromPlatform() async {
@@ -1023,25 +1023,25 @@ class VersionCheckService {
     platforms: {
       'android': PlatformUpdateInfo(
         downloadUrl:
-            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk',
+            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Android-arm64.apk',
         backupUrl:
-            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Android-arm64.apk',
+            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Android-arm64.apk',
         fileSize: 20938241,
         installMode: 'in_app_download',
       ),
       'windows': PlatformUpdateInfo(
         downloadUrl:
-            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
+            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Windows-x64-Setup.exe',
         backupUrl:
-            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
+            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Windows-x64-Setup.exe',
         fileSize: 42100000,
         installMode: 'in_app_download',
       ),
       'macos': PlatformUpdateInfo(
         downloadUrl:
-            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-macOS.dmg',
+            'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-macOS.dmg',
         backupUrl:
-            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-macOS.dmg',
+            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-macOS.dmg',
         fileSize: 38200000,
         installMode: 'in_app_download',
       ),

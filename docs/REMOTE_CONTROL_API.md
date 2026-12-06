@@ -71,7 +71,7 @@ Token 校验失败返回 `401 Unauthorized`：
   "app_name": "润音音乐播放器",
   "app_aliases": ["润音", "音乐", "播放器"],
   "app_description": "跨平台高保真音乐播放器，支持点歌播放、场景电台与个人歌单点播、播放进度与音量控制、实时歌词查询、均衡器音效调校与语音音量闪避（Ducking）。",
-  "version": "1.1.5",
+  "version": "1.1.6",
   "platform": "macos",
   "auth_required": false,
   "tools_endpoint": "/api/v1/tools",

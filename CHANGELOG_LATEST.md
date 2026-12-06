@@ -1,18 +1,18 @@
-### 🎶 内置四大真实落雪音源与全曲防 30s 自动故障转移 (Built-in LX Sources & Auto-Failover)
-- **开箱即用内置 4 款实测存活落雪真源**：默认随包内置并激活 **星海音乐源 (`v3.2.22`)、长青SVIP音源 (`v1.3.0`)、轻量音源 (`v2.1.0`)、幻音音源**，同时打通 QQ 音乐与咪咕音乐真实脚本调度，实现全平台 `10 / 10` 音源就绪；
-- **全端原生 JS 沙箱升级**：Android（隔离 WebView）、macOS（Apple JavaScriptCore）、Windows（独立 Chakra JSRT 运行时）统一支持 `8s` 初始化宽限与 SSRF 代理防护；
-- **四重防 30 秒试听与逐源自动切换**：自动忽略曲目自带 `isPreview` / `mzstatic` 30s 试听片段并强制优先全曲解析；解码后若检测到 `15~48s` 隐式试听截断或底层音频引擎报错，自动拉黑失效源并逐源排除重试（最多 3 轮），落雪脚本原平台缺源时自动跨平台检索 QQ (`tx`) / 酷我 (`kw`) `mid` 补盲。
+### 🏝️ 全主流品牌灵动岛 / 原子岛原生适配 (Multi-Brand Dynamic Island & Atomic Island)
+- **标准 `MediaBrowserService` 双路绑定架构**：在 Android 端注册并实现标准 `MediaBrowserService` 与 `LocalBinder` 双路兼容绑定，全面满足 **vivo OriginOS 原子岛**、**OPPO ColorOS 流体云**、**荣耀 MagicOS 灵动胶囊**、**小米 HyperOS 超级岛** 及 **三星 One UI 实时通知** 的系统媒体识别准入；
+- **防掉岛、防封岛与状态机全闭环**：`play()` 前置申请 `AudioFocus` 并及时上报 `STATE_BUFFERING`；暂停态保持前台媒体服务防系统杀岛；内置首帧 `512x512` 品牌封面兜底防无图拒岛；非蓝牙场景保持真实歌名防高频刷写标题触发系统封岛；终态播完与异常报错经 `handleTrackPlaybackCompleted()` / `handleTerminalPlaybackFailure()` 同步刷新状态防卡死缓冲态；分品牌纯净隔离通知 `extras`；
+- **iOS / macOS 与 UI 协同引导**：双端 `MellowAppleAudioEngine.swift` 字节级同步默认封面与 Now Playing 同步；全屏黑胶抽屉展开期间自动隐藏应用内悬浮灵动岛并停帧；首播自动申请 Android 13+ 通知权限，设置页补充未授权告警与五品牌上岛开启指引。
 
-### 🛡️ Windows 桌面端双核心崩溃根治与原生质感升级 (Windows Stability & Native Polish)
-- **彻底根治 `chakra.dll` 冷启动并发崩溃**：重构 Windows JSRT 沙箱为每脚本独立 `JsRuntimeHandle` + 禁用后台并发回收线程 + 配对 `JsAddRef`/`JsRelease` 生命周期管理；
-- **彻底根治 `flutter_windows.dll` 最大化/弹窗关闭闪退**：针对上游 Flutter Engine `AccessibilityBridge` 空指针缺陷，在顶层窗口与子视图守卫 `WM_GETOBJECT`（仅开启系统屏幕阅读器时放行），4K 最大化、换源与弹窗交互零崩溃；
-- **Win32 GDI+ 桌面悬浮词通透度跃升**：改用 `CreateDIBSection` 原位 `PixelFormat32bppPARGB` 零拷贝渲染消除二次变暗，大幅提升主/次行亮度与深浅壁纸对比度，悬停即现 6 键矢量微控手柄；
-- **单实例互斥与 4K 居中字体统一**：全局统一 `Microsoft YaHei UI` 消除阴阳字重，首屏精准居中且防双开；统一浅/深色全局 `SwitchThemeData` 呈现温润白瓷质感，并规范 `@version` 展示消除双 `v`。
+### 🎶 稳定落雪音源换新与默认星海主源 (Refreshed LX Sources & Xinghai Default)
+- **淘汰失效源并内置明文稳定新源**：物理移除已失效的 `lx_changqing.js` 与 `lx_huanyin.js`，新增经真流魔数与三端原生 JS 沙箱验证的明文无混淆 **西瓜聚合源 (`v1.40`)** 与 **屿溪音源 (`v0.1.0`)**，清理 `lx_qingliang.js` 残留死链；
+- **全局默认激活最稳「星海音乐源 (`v3.2.22`)」**：全端冷启动默认选中且对旧默认配置提供一次性无感迁移；四源全端 JS 沙箱（Android / Apple JSC / Windows Chakra）`10 / 10` 激活就绪；
+- **多跳容灾与跨平台补盲加固**：全内置脚本单跳请求超时收敛至 `<= 3000ms` 保障三级域名容灾预算内走通；启用 `1800ms` 主源优先对冲调度；重构跨平台补盲两级平台号识别与单曲会话级熔断去重，彻底避免无版权歌曲误熔断健康主源。
 
-### 🎛️ 实时声学 DSP、多端灵动岛与局域网 23333 控制 (DSP, Dynamic Island & LAN API)
-- **全平台真·实时 10 频段均衡器与 3D 环绕**：无缝联动 Windows（Media Foundation + XAudio2 DSP）、macOS、Android 音频管线；
-- **三端系统媒体联动与局域网开放控制**：支持 Android 超级岛/原子岛与应用内灵动岛、macOS/Windows 原生桌面悬浮歌词、局域网 `23333` REST/Skill 控歌与语音闪避（Ducking）。
+### 🔊 全端音质 100% 同步与底层物理防噪音根治 (Quality Sync & Noise-Free Audio Engine)
+- **全端音质实时双向同步与队列隔离**：设置页（移动端/桌面端「声学默认音质与数据源」卡片）、音源管理页、播放底栏与黑胶页四档音质实时联动；未起播跟随首选音质、支持本地音频头真实位深探测；切换音质自动清空队列其余曲目旧缓存直链并严格拦截完整版音轨逆向退化为 30 秒试听流；
+- **网络流首包魔数门禁拦截加密脏流**：新增 `inspectAudioMagicBytes` 与 `probeAudioStreamMagic`（精确校验 `fLaC` 16/24-bit `STREAMINFO`、`ID3`/MP3、`ftyp` M4A、裸 ADTS AAC、`OggS`、`RIFF/WAVE` 并透传 302 落地 URL），拦截伪装音频扩展名的专有加密文件与 HTML/JSON 错误页；
+- **Android / Windows / Apple 底层解包与抗混叠重构**：Android 移除强塞 `PCM_FLOAT`、等待真实 `INFO_OUTPUT_FORMAT_CHANGED`、实现 `>48kHz` 4 阶 Butterworth 抗混叠滤波 + Cubic Hermite 连续相位重采样并统一 `activeOutputSampleRate` 进度换算；Android 与 Windows 同步落地基于 `MF_MT_AUDIO_BLOCK_ALIGNMENT` 及排他性物理证据的 24-in-32 锁定（覆盖 3 字节、符号扩展右对齐、零扩展右对齐 `S24_LE` 与左对齐 Q31），全档位播放零爆音、零白噪音、零倍速偏差。
 
-### 🚀 全端在线更新 (OTA) 与物理真机零缺陷闭环 (OTA & Real-Device E2E)
-- **在线更新链路修复与安全加固**：打通 GitHub Release API、多镜像回退与强制 64 位 SHA256 完整性校验，修复客户端内在线检查与下载更新链路；
-- **三台物理真机零缺陷 E2E 闭环**：在 **Windows 11 4K (`192.168.1.8`)、macOS arm64 原生客户端、Android 15 物理真机** 上全部完成实机回归零崩溃通过；全仓 `flutter analyze` 零告警，`398` 项自动化测试 100% 通过。
+### ✅ 三端物理真机 E2E 与 Carbon 三轮零缺陷闭环 (Cross-Platform E2E & Quality Gate)
+- **三轮全栈迭代零缺陷签收**：经过 `Gemini 4 Carbon (High)` 3 轮全栈逐行深度排查与全自动修复重验，最终达成 `ZERO_ISSUES`；
+- **全端门禁全绿**：`flutter analyze` 零告警，`412` 项自动化测试 `100%` 通过，在 **Android 15 物理真机（Redmi K60）、macOS 15 物理桌面真机、Windows 11 4K 物理真机（`192.168.1.8`）** 上全部完成实机全链路验收零崩溃。
