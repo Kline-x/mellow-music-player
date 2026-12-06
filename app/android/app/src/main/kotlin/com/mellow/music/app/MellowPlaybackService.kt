@@ -4,7 +4,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
@@ -13,6 +12,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
@@ -21,6 +21,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.media.MediaMetadata
 import android.media.MediaPlayer
+import android.media.browse.MediaBrowser
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
@@ -33,6 +34,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.service.media.MediaBrowserService
 import android.util.LruCache
 import android.view.KeyEvent
 import androidx.core.app.ServiceCompat
@@ -43,6 +45,7 @@ import java.io.InputStream
 import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -61,7 +64,7 @@ import kotlin.math.min
  * 3. 若特殊音频流在主引擎打开或未产出有效音频前出错，自动无缝退回至零 AudioEffect 的纯净 MediaPlayer；
  * 4. 严格管理切歌初态 0L 进度与每 1200ms / 时长变更 MediaSession 同步，根治系统通知栏/超级岛进度满格问题。
  */
-class MellowPlaybackService : Service() {
+class MellowPlaybackService : MediaBrowserService() {
 
     interface ServiceCallback {
         fun onPositionChanged(positionMs: Long)
@@ -166,6 +169,8 @@ class MellowPlaybackService : Service() {
     private var currentAlbum: String = ""
     private var currentCoverUrl: String = ""
     private var currentCoverBitmap: Bitmap? = null
+    private var defaultCoverBitmap: Bitmap? = null
+    private var lastKnownBluetoothConnected: Boolean? = null
     private var currentDurationMs: Long = 0L
     private var currentPositionMs: Long = 0L
     private var currentIsPlaying: Boolean = false
@@ -206,20 +211,7 @@ class MellowPlaybackService : Service() {
         override fun onCompletion(sessionToken: Long) {
             mainHandler.post {
                 if (sessionToken != playSessionToken || usingFallbackPlayer || isPreparing) return@post
-                stopProgressUpdates()
-                releaseWakeLock()
-                currentIsPlaying = false
-                if (::floatingLyricOverlay.isInitialized) {
-                    floatingLyricOverlay.setPlaying(false)
-                }
-                if (currentDurationMs > 0L) {
-                    currentPositionMs = currentDurationMs
-                }
-                if (hasActiveNowPlaying) {
-                    updatePlaybackState()
-                }
-                callbackRef?.get()?.onPlayingChanged(false)
-                callbackRef?.get()?.onPlayerComplete()
+                handleTrackPlaybackCompleted()
             }
         }
 
@@ -227,7 +219,10 @@ class MellowPlaybackService : Service() {
             mainHandler.post {
                 if (sessionToken != playSessionToken || usingFallbackPlayer) return@post
                 val url = currentPlayUrl
-                if (url.isBlank()) return@post
+                if (url.isBlank()) {
+                    handleTerminalPlaybackFailure("EMPTY_URL", "音频播放地址为空")
+                    return@post
+                }
                 startFallbackMediaPlayer(url, sessionToken)
             }
         }
@@ -235,16 +230,7 @@ class MellowPlaybackService : Service() {
         override fun onError(sessionToken: Long, code: String, message: String) {
             mainHandler.post {
                 if (sessionToken != playSessionToken || usingFallbackPlayer) return@post
-                isPreparing = false
-                isPrepared = false
-                stopProgressUpdates()
-                releaseWakeLock()
-                currentIsPlaying = false
-                if (::floatingLyricOverlay.isInitialized) {
-                    floatingLyricOverlay.setPlaying(false)
-                }
-                callbackRef?.get()?.onPlayingChanged(false)
-                callbackRef?.get()?.onPlaybackError(code, message)
+                handleTerminalPlaybackFailure(code, message)
             }
         }
     }
@@ -466,7 +452,28 @@ class MellowPlaybackService : Service() {
         }
     }
 
-    override fun onBind(intent: Intent?): IBinder = binder
+    override fun onBind(intent: Intent?): IBinder? {
+        return if (MediaBrowserService.SERVICE_INTERFACE == intent?.action) {
+            super.onBind(intent)
+        } else {
+            binder
+        }
+    }
+
+    override fun onGetRoot(
+        clientPackageName: String,
+        clientUid: Int,
+        rootHints: Bundle?
+    ): BrowserRoot {
+        return BrowserRoot("mellow_root", null)
+    }
+
+    override fun onLoadChildren(
+        parentId: String,
+        result: Result<MutableList<MediaBrowser.MediaItem>>
+    ) {
+        result.sendResult(mutableListOf())
+    }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         val startedForForeground = intent?.getBooleanExtra(EXTRA_STARTED_FOREGROUND, false) == true ||
@@ -542,6 +549,14 @@ class MellowPlaybackService : Service() {
             floatingLyricOverlay.destroy()
         }
         try {
+            if (isForegroundActive) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+                isForegroundActive = false
+            }
+            notificationManager.cancel(NOTIFICATION_ID)
+        } catch (_: Throwable) {}
+        defaultCoverBitmap = null
+        try {
             mediaSession.isActive = false
             mediaSession.release()
         } catch (_: Throwable) {}
@@ -610,10 +625,50 @@ class MellowPlaybackService : Service() {
         }
     }
 
+    private fun handleTrackPlaybackCompleted() {
+        isPreparing = false
+        wantToPlay = false
+        stopProgressUpdates()
+        releaseWakeLock()
+        currentIsPlaying = false
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.setPlaying(false)
+        }
+        if (currentDurationMs > 0L) {
+            currentPositionMs = currentDurationMs
+        }
+        if (hasActiveNowPlaying) {
+            syncMediaSessionAndNotification()
+        } else {
+            updatePlaybackState()
+        }
+        callbackRef?.get()?.onPlayingChanged(false)
+        callbackRef?.get()?.onPlayerComplete()
+    }
+
+    private fun handleTerminalPlaybackFailure(code: String, message: String) {
+        isPreparing = false
+        isPrepared = false
+        wantToPlay = false
+        stopProgressUpdates()
+        releaseWakeLock()
+        currentIsPlaying = false
+        if (::floatingLyricOverlay.isInitialized) {
+            floatingLyricOverlay.setPlaying(false)
+        }
+        if (hasActiveNowPlaying) {
+            syncMediaSessionAndNotification()
+        } else {
+            updatePlaybackState()
+        }
+        callbackRef?.get()?.onPlayingChanged(false)
+        callbackRef?.get()?.onPlaybackError(code, message)
+    }
+
     fun play(url: String, headers: Map<String, String>? = null) {
         val trimmed = url.trim()
         if (trimmed.isEmpty()) {
-            callbackRef?.get()?.onPlaybackError("EMPTY_URL", "音频播放地址为空")
+            handleTerminalPlaybackFailure("EMPTY_URL", "音频播放地址为空")
             return
         }
 
@@ -639,7 +694,8 @@ class MellowPlaybackService : Service() {
         stopProgressUpdates()
         releaseActivePlayers()
 
-        // 起播连网前即提前申请 WakeLock 与 WifiLock，防熄屏首帧加载断流
+        // 起播连网前即提前申请音频焦点、WakeLock 与 WifiLock，防熄屏首帧加载断流与失焦
+        requestAudioFocus()
         acquireWakeLock()
 
         // 为本次播放引擎创建独立隔离的 MellowBiquadDsp 实例，杜绝切歌跨采样率/状态竞态
@@ -781,11 +837,7 @@ class MellowPlaybackService : Service() {
                             player.setVolume(activeVol, activeVol)
                             player.start()
                         } catch (e: Throwable) {
-                            isPrepared = false
-                            releaseWakeLock()
-                            currentIsPlaying = false
-                            callbackRef?.get()?.onPlayingChanged(false)
-                            callbackRef?.get()?.onPlaybackError(
+                            handleTerminalPlaybackFailure(
                                 "START_ERROR",
                                 e.message ?: "回退播放器起播失败"
                             )
@@ -810,34 +862,12 @@ class MellowPlaybackService : Service() {
                     if (token != playSessionToken || !usingFallbackPlayer || isPreparing) {
                         return@setOnCompletionListener
                     }
-                    stopProgressUpdates()
-                    releaseWakeLock()
-                    currentIsPlaying = false
-                    if (::floatingLyricOverlay.isInitialized) {
-                        floatingLyricOverlay.setPlaying(false)
-                    }
-                    if (currentDurationMs > 0L) {
-                        currentPositionMs = currentDurationMs
-                    }
-                    if (hasActiveNowPlaying) {
-                        updatePlaybackState()
-                    }
-                    callbackRef?.get()?.onPlayingChanged(false)
-                    callbackRef?.get()?.onPlayerComplete()
+                    handleTrackPlaybackCompleted()
                 }
 
                 setOnErrorListener { _, what, extra ->
                     if (token != playSessionToken || !usingFallbackPlayer) return@setOnErrorListener true
-                    isPreparing = false
-                    isPrepared = false
-                    stopProgressUpdates()
-                    releaseWakeLock()
-                    currentIsPlaying = false
-                    if (::floatingLyricOverlay.isInitialized) {
-                        floatingLyricOverlay.setPlaying(false)
-                    }
-                    callbackRef?.get()?.onPlayingChanged(false)
-                    callbackRef?.get()?.onPlaybackError(
+                    handleTerminalPlaybackFailure(
                         "MEDIA_ERROR_${what}_$extra",
                         "原生音频解码或网络加载失败 ($what/$extra)"
                     )
@@ -849,13 +879,7 @@ class MellowPlaybackService : Service() {
             configureMediaDataSource(mp, url, currentPlayHeaders)
             mp.prepareAsync()
         } catch (e: Throwable) {
-            isPreparing = false
-            isPrepared = false
-            stopProgressUpdates()
-            releaseWakeLock()
-            currentIsPlaying = false
-            callbackRef?.get()?.onPlayingChanged(false)
-            callbackRef?.get()?.onPlaybackError("PREPARE_ERROR", e.message ?: "无法加载音频源")
+            handleTerminalPlaybackFailure("PREPARE_ERROR", e.message ?: "无法加载音频源")
         }
     }
 
@@ -962,7 +986,18 @@ class MellowPlaybackService : Service() {
                     startProgressUpdates()
                     syncMediaSessionAndNotification()
                 } catch (e: Throwable) {
+                    wantToPlay = false
                     releaseWakeLock()
+                    currentIsPlaying = false
+                    if (::floatingLyricOverlay.isInitialized) {
+                        floatingLyricOverlay.setPlaying(false)
+                    }
+                    if (hasActiveNowPlaying) {
+                        syncMediaSessionAndNotification()
+                    } else {
+                        updatePlaybackState()
+                    }
+                    callbackRef?.get()?.onPlayingChanged(false)
                     callbackRef?.get()?.onPlaybackError("RESUME_ERROR", e.message ?: "恢复播放失败")
                 }
             }
@@ -1204,8 +1239,14 @@ class MellowPlaybackService : Service() {
 
         if (!hasActiveNowPlaying || !contentChanged) return
 
+        val btConnected = isBluetoothAudioConnected()
+        val supportsTicker = isXiaomiFamily() || isMeizuFamily()
+        if (!btConnected && !supportsTicker) return
+
         try {
-            updateMetadata()
+            if (btConnected) {
+                updateMetadata()
+            }
             val notification = buildMediaNotification(lyricTicker = clean.ifBlank { null })
             notificationManager.notify(NOTIFICATION_ID, notification)
         } catch (_: Throwable) {}
@@ -1215,8 +1256,13 @@ class MellowPlaybackService : Service() {
         if (lockscreenLyricEnabled == enabled) return
         lockscreenLyricEnabled = enabled
         if (!hasActiveNowPlaying) return
+        val btConnected = isBluetoothAudioConnected()
+        val supportsTicker = isXiaomiFamily() || isMeizuFamily()
+        if (!btConnected && !supportsTicker) return
         try {
-            updateMetadata()
+            if (btConnected) {
+                updateMetadata()
+            }
             val notification = buildMediaNotification(lyricTicker = lastLyricLine.ifBlank { null })
             notificationManager.notify(NOTIFICATION_ID, notification)
         } catch (_: Throwable) {}
@@ -1434,6 +1480,9 @@ class MellowPlaybackService : Service() {
                 }
             })
         }
+        if (sessionToken == null) {
+            sessionToken = mediaSession.sessionToken
+        }
     }
 
     private fun syncMediaSessionAndNotification() {
@@ -1450,23 +1499,89 @@ class MellowPlaybackService : Service() {
             updatePlaybackState()
 
             val notification = buildMediaNotification(lyricTicker = lastLyricLine.ifBlank { null })
-            if (currentIsPlaying) {
+            if (currentIsPlaying || (isPreparing && wantToPlay)) {
                 if (!promoteToForeground(notification)) {
                     notificationManager.notify(NOTIFICATION_ID, notification)
                 }
             } else {
-                if (isForegroundActive) {
-                    ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
-                    isForegroundActive = false
-                }
+                // 暂停且 hasActiveNowPlaying == true 时保活前台服务（仅在 clearNowPlaying / ACTION_STOP / onDestroy 摘除）
                 notificationManager.notify(NOTIFICATION_ID, notification)
             }
         } catch (_: Throwable) {}
     }
 
+    private fun getDefaultCoverBitmap(): Bitmap? {
+        val cached = defaultCoverBitmap
+        if (cached != null && !cached.isRecycled) {
+            return cached
+        }
+        return try {
+            val drawable = applicationInfo.loadIcon(packageManager) ?: return null
+            val bmp = Bitmap.createBitmap(
+                COVER_SIZE_PX,
+                COVER_SIZE_PX,
+                Bitmap.Config.ARGB_8888
+            )
+            val canvas = Canvas(bmp)
+            drawable.setBounds(0, 0, COVER_SIZE_PX, COVER_SIZE_PX)
+            drawable.draw(canvas)
+            defaultCoverBitmap = bmp
+            bmp
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun resolveEffectiveCoverBitmap(): Bitmap? {
+        val bmp = currentCoverBitmap
+        if (bmp != null && !bmp.isRecycled) {
+            return bmp
+        }
+        return getDefaultCoverBitmap()
+    }
+
+    private fun isXiaomiFamily(): Boolean {
+        val manufacturer = Build.MANUFACTURER?.lowercase(Locale.ROOT) ?: ""
+        val brand = Build.BRAND?.lowercase(Locale.ROOT) ?: ""
+        return listOf(manufacturer, brand).any {
+            it.contains("xiaomi") ||
+                it.contains("redmi") ||
+                it.contains("poco") ||
+                it.contains("blackshark")
+        }
+    }
+
+    private fun isMeizuFamily(): Boolean {
+        val manufacturer = Build.MANUFACTURER?.lowercase(Locale.ROOT) ?: ""
+        val brand = Build.BRAND?.lowercase(Locale.ROOT) ?: ""
+        return listOf(manufacturer, brand).any { it.contains("meizu") }
+    }
+
+    private fun isBluetoothAudioConnected(): Boolean {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            return try {
+                val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                devices.any { dev ->
+                    when (dev.type) {
+                        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> true
+                        else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                            (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
+                                dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
+                    }
+                }
+            } catch (_: Throwable) {
+                false
+            }
+        }
+        @Suppress("DEPRECATION")
+        return audioManager.isBluetoothA2dpOn || audioManager.isBluetoothScoOn
+    }
+
     private fun updateMetadata() {
         val durMs = currentDurationMs.coerceAtLeast(0L)
-        val showLyric = lockscreenLyricEnabled && lastLyricLine.isNotEmpty()
+        val showLyric =
+            lockscreenLyricEnabled && lastLyricLine.isNotEmpty() && isBluetoothAudioConnected()
         val metaTitle: String
         val metaArtist: String
         if (showLyric) {
@@ -1488,7 +1603,7 @@ class MellowPlaybackService : Service() {
             .putString(MediaMetadata.METADATA_KEY_ALBUM, currentAlbum)
             .putLong(MediaMetadata.METADATA_KEY_DURATION, durMs)
 
-        val bmp = currentCoverBitmap
+        val bmp = resolveEffectiveCoverBitmap()
         if (bmp != null && !bmp.isRecycled) {
             builder.putBitmap(MediaMetadata.METADATA_KEY_ALBUM_ART, bmp)
             builder.putBitmap(MediaMetadata.METADATA_KEY_DISPLAY_ICON, bmp)
@@ -1506,7 +1621,11 @@ class MellowPlaybackService : Service() {
             PlaybackState.ACTION_SEEK_TO or
             PlaybackState.ACTION_STOP
 
-        val state = if (currentIsPlaying) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED
+        val state = when {
+            currentIsPlaying -> PlaybackState.STATE_PLAYING
+            isPreparing && wantToPlay -> PlaybackState.STATE_BUFFERING
+            else -> PlaybackState.STATE_PAUSED
+        }
         val speed = if (currentIsPlaying && isPrepared) 1.0f else 0.0f
 
         var safePos = if (isPreparing && pendingSeekMs == null) {
@@ -1575,8 +1694,13 @@ class MellowPlaybackService : Service() {
             Notification.Builder(this)
         }
 
-        val showLyricInNotification = lockscreenLyricEnabled && effectiveTicker != null
-        val notifTitle = if (showLyricInNotification) effectiveTicker!! else currentTitle
+        val lyricForTitle = if (lockscreenLyricEnabled && isBluetoothAudioConnected()) {
+            effectiveTicker
+        } else {
+            null
+        }
+        val showLyricInNotification = lyricForTitle != null
+        val notifTitle = lyricForTitle ?: currentTitle
         val notifText = if (showLyricInNotification) {
             when {
                 currentTitle.isNotBlank() && currentArtist.isNotBlank() ->
@@ -1597,7 +1721,7 @@ class MellowPlaybackService : Service() {
             .setDeleteIntent(createActionPendingIntent(ACTION_STOP, 105))
             .setVisibility(Notification.VISIBILITY_PUBLIC)
             .setCategory(Notification.CATEGORY_TRANSPORT)
-            .setOngoing(currentIsPlaying)
+            .setOngoing(currentIsPlaying || (isPreparing && wantToPlay))
             .setOnlyAlertOnce(true)
             .setShowWhen(false)
             .setStyle(mediaStyle)
@@ -1618,37 +1742,45 @@ class MellowPlaybackService : Service() {
             builder.addAction(unlockAction)
         }
 
-        val cover = currentCoverBitmap
+        val cover = resolveEffectiveCoverBitmap()
         if (cover != null && !cover.isRecycled) {
             builder.setLargeIcon(cover)
         }
 
-        // 小米澎湃 HyperOS 超级岛 / 焦距通知媒体扩展 + 分享信息
-        val extras = Bundle().apply {
-            val mediaJson = JSONObject().apply {
-                put("title", currentTitle)
-                put("artist", currentArtist)
-                put("album", currentAlbum)
-                put("shareText", "正在用润音收听：$currentTitle - $currentArtist")
-                put("packageName", packageName)
-                put("isPlaying", currentIsPlaying)
-            }.toString()
-            putString("miui.focus.param.media", mediaJson)
-            putBoolean("miui.statusBar.lyric", effectiveTicker != null)
-        }
-        builder.addExtras(extras)
+        val isXiaomi = isXiaomiFamily()
+        val isMeizu = isMeizuFamily()
+        val statusBarTicker = if (lockscreenLyricEnabled) effectiveTicker else null
 
-        if (effectiveTicker != null) {
-            builder.setTicker(effectiveTicker)
+        if (isXiaomi) {
+            // 仅小米系写入小米澎湃 HyperOS 超级岛 / 焦距通知媒体扩展 + 分享信息
+            val extras = Bundle().apply {
+                val mediaJson = JSONObject().apply {
+                    put("title", currentTitle)
+                    put("artist", currentArtist)
+                    put("album", currentAlbum)
+                    put("shareText", "正在用润音收听：$currentTitle - $currentArtist")
+                    put("packageName", packageName)
+                    put("isPlaying", currentIsPlaying)
+                }.toString()
+                putString("miui.focus.param.media", mediaJson)
+                putBoolean("miui.statusBar.lyric", statusBarTicker != null)
+            }
+            builder.addExtras(extras)
+        }
+
+        if ((isXiaomi || isMeizu) && statusBarTicker != null) {
+            builder.setTicker(statusBarTicker)
         }
 
         val notification = builder.build()
-        if (effectiveTicker != null) {
-            notification.flags =
-                notification.flags or FLAG_ALWAYS_SHOW_TICKER or FLAG_ONLY_UPDATE_TICKER
-        } else {
-            notification.flags =
-                notification.flags and (FLAG_ALWAYS_SHOW_TICKER or FLAG_ONLY_UPDATE_TICKER).inv()
+        if (isXiaomi || isMeizu) {
+            if (statusBarTicker != null) {
+                notification.flags =
+                    notification.flags or FLAG_ALWAYS_SHOW_TICKER or FLAG_ONLY_UPDATE_TICKER
+            } else {
+                notification.flags =
+                    notification.flags and (FLAG_ALWAYS_SHOW_TICKER or FLAG_ONLY_UPDATE_TICKER).inv()
+            }
         }
         return notification
     }
@@ -1847,7 +1979,17 @@ class MellowPlaybackService : Service() {
     }
 
     private fun refreshOutputDeviceProfile() {
+        val btNow = isBluetoothAudioConnected()
+        val btChanged = (lastKnownBluetoothConnected != null && lastKnownBluetoothConnected != btNow)
+        lastKnownBluetoothConnected = btNow
         activeDsp?.setHeadphoneOutput(isHeadphoneOrBluetoothConnected())
+        if (btChanged && hasActiveNowPlaying) {
+            try {
+                updateMetadata()
+                val notification = buildMediaNotification(lyricTicker = lastLyricLine.ifBlank { null })
+                notificationManager.notify(NOTIFICATION_ID, notification)
+            } catch (_: Throwable) {}
+        }
     }
 
     private fun isHeadphoneOrBluetoothConnected(): Boolean {

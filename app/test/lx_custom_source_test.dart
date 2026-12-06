@@ -316,8 +316,8 @@ const API_URL = 'https://cdn.example.com/music/url';
     });
   });
 
-  group('5. 落雪官方内置默认直连源与可见列表过滤专项验证', () {
-    test('未导入任何脚本时冷启动默认激活落雪官方内置音源且保留底层兼容驱动', () async {
+  group('5. 落雪默认星海主源与官方内置兼容驱动及可见列表过滤专项验证', () {
+    test('未导入任何脚本时冷启动默认激活星海源且保留官方直连与底层兼容驱动', () async {
       SharedPreferences.setMockInitialValues({});
       await StorageService.instance.init();
       final engine = LxSourceEngine.instance;
@@ -331,9 +331,9 @@ const API_URL = 'https://cdn.example.com/music/url';
       expect(defaultDriver.metadata.version, equals('2.0.0'));
       expect(defaultDriver.metadata.author, equals('MellowLxCommunity'));
 
-      // 验证冷启动主音源默认设为真实可用的落雪官方内置音源并持久化
-      expect(engine.activeSourceId, equals('lx_official_builtin'));
-      expect(StorageService.instance.getActiveSourceId(), equals('lx_official_builtin'));
+      // 验证冷启动主音源默认切换为星海音乐源并持久化
+      expect(engine.activeSourceId, equals('lx_xinghai'));
+      expect(StorageService.instance.getActiveSourceId(), equals('lx_xinghai'));
 
       final officialDriver = engine.getDriver('lx_official_builtin');
       expect(officialDriver, isNotNull);

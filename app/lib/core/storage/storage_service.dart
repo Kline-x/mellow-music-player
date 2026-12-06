@@ -151,6 +151,7 @@ class StorageService {
   static const _keyPlayHistoryTimestamps = 'mellow_play_history_timestamps_v1';
   static const _keyDeviceId = 'mellow_device_id_v1';
   static const _keyPairedDeviceKeys = 'mellow_lan_paired_device_keys_v1';
+  static const String _promptedNotifPermKey = 'mellow_prompted_notif_perm_v1';
 
   // --- 本机稳定设备标识与局域网已配对设备密钥表 ---
 
@@ -528,6 +529,15 @@ class StorageService {
   /// 持久化锁屏/蓝牙车载实时歌词开关状态
   Future<bool> saveLockscreenLyricEnabled(bool value) async =>
       (await _prefs?.setBool(_keyLockscreenLyricEnabled, value)) ?? false;
+
+  /// 是否已自动触发过 Android 通知权限首次引导请求
+  bool hasPromptedNotificationPermission() =>
+      _prefs?.getBool(_promptedNotifPermKey) ?? false;
+
+  /// 标记已自动触发过 Android 通知权限首次引导请求
+  Future<void> markPromptedNotificationPermission() async {
+    await _prefs?.setBool(_promptedNotifPermKey, true);
+  }
 
   // --- 主题偏好 ---
 

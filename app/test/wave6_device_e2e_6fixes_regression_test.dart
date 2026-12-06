@@ -873,8 +873,8 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'],
   // =========================================================================
   // 修复 7 (Wave E D2-1 & D2-2 专项回归)：默认有效主源迁移、屏蔽单测假源与多端一致性
   // =========================================================================
-  group('Wave E D2-1 & D2-2：默认官方直连主源迁移、启停回退与移动端列表计数一致性', () {
-    test('升级覆盖旧持久化 lx_default_aggregate / mellow / 空壳源自动迁移至 lx_official_builtin',
+  group('Wave E D2-1 & D2-2：默认星海主源迁移、启停回退与移动端列表计数一致性', () {
+    test('升级覆盖旧持久化 lx_default_aggregate / mellow / 空壳源 / 旧内置源自动迁移至 lx_xinghai',
         () async {
       for (final legacyId in [
         'lx_default_aggregate',
@@ -882,6 +882,9 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'],
         'lx_sixyin',
         'lx_huibq',
         'lx_ikun',
+        'lx_official_builtin',
+        'lx_changqing',
+        'lx_huanyin',
       ]) {
         SharedPreferences.setMockInitialValues({});
         await StorageService.instance.init();
@@ -893,12 +896,12 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'],
 
         expect(
           freshEngine.activeSourceId,
-          equals('lx_official_builtin'),
-          reason: '历史持久化主源 $legacyId 必须自动迁移至 lx_official_builtin',
+          equals('lx_xinghai'),
+          reason: '历史持久化主源 $legacyId 必须自动迁移至 lx_xinghai',
         );
         expect(
           StorageService.instance.getActiveSourceId(),
-          equals('lx_official_builtin'),
+          equals('lx_xinghai'),
         );
       }
 
@@ -1047,9 +1050,11 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { actions: ['musicUrl'],
       );
       await tester.pump(const Duration(milliseconds: 250));
 
-      // 1. 「我的」页副标题显示的音源数量必须等于 visibleSources.length
+      // 1. 「我的」页副标题显示的音源数量必须等于 visibleSources.length，主源显示当前活跃源名
+      final activeName =
+          AudioPlayerService.formatSourceDisplayName(engine.activeSourceId);
       final expectedSubtitle =
-          '当前主源：落雪官方源 · 共 ${expectedVisible.length} 个音源';
+          '当前主源：$activeName · 共 ${expectedVisible.length} 个音源';
       await tester.scrollUntilVisible(
         find.byKey(const Key('profile_source_manager_tile')),
         220,

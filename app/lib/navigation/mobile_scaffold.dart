@@ -34,6 +34,7 @@ class _MobileScaffoldState extends State<MobileScaffold> {
   int _currentTab = 0;
   final List<MobileSubPageRoute> _subPageStack = [];
   StreamSubscription<SyncSnapshot>? _snapshotSub;
+  bool _isFullPlayerOpen = false;
 
   MobileSubPageRoute? get _topRoute =>
       _subPageStack.isEmpty ? null : _subPageStack.last;
@@ -120,15 +121,25 @@ class _MobileScaffoldState extends State<MobileScaffold> {
   }
 
   void _openFullPlayerSheet() {
+    if (_isFullPlayerOpen) return;
     MellowDynamicIslandController.collapse();
-    showModalBottomSheet(
+    setState(() {
+      _isFullPlayerOpen = true;
+    });
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       useSafeArea: false,
       backgroundColor: Colors.transparent,
       builder: (_) =>
           MobilePlayerBottomSheet(onClose: () => Navigator.of(context).pop()),
-    );
+    ).whenComplete(() {
+      if (mounted) {
+        setState(() {
+          _isFullPlayerOpen = false;
+        });
+      }
+    });
   }
 
   Future<void> _moveAndroidTaskToBack() async {
@@ -238,7 +249,7 @@ class _MobileScaffoldState extends State<MobileScaffold> {
               ),
               builder: (context, playerMeta, _) {
                 final bool hasFloatingDynamicIsland =
-                    islandEnabled && playerMeta.hasTrack;
+                    islandEnabled && playerMeta.hasTrack && !_isFullPlayerOpen;
                 final bool hasMiniPlayer =
                     playerMeta.hasTrack && !isPersonalFmActive;
                 final bool hasBottomNav = !hasSubPage;
@@ -518,10 +529,16 @@ class _MobileScaffoldState extends State<MobileScaffold> {
                             if (!hasSubPage)
                               _buildBottomTabBar(context, viewPaddingBottom),
 
-                            // 6. 最顶层独立悬浮「二段式声波灵动岛」覆盖层（绝不挤压下方内容，全壳内子页常驻）
+                            // 6. 最顶层独立悬浮「二段式声波灵动岛」覆盖层（绝不挤压下方内容，全壳内子页常驻；全屏播放页展开或滑动关闭期间隐藏停帧防穿帮）
                             Positioned.fill(
-                              child: MellowDynamicIslandOverlay(
-                                onOpenFullPlayer: _openFullPlayerSheet,
+                              child: Offstage(
+                                offstage: _isFullPlayerOpen,
+                                child: TickerMode(
+                                  enabled: !_isFullPlayerOpen,
+                                  child: MellowDynamicIslandOverlay(
+                                    onOpenFullPlayer: _openFullPlayerSheet,
+                                  ),
+                                ),
                               ),
                             ),
 

@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:math';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'track_model.dart';
 import 'player_backend.dart';
 import 'windows_smtc_service.dart';
@@ -92,6 +93,7 @@ class AudioPlayerService extends ChangeNotifier {
 
   /// 当前正在执行切歌/起播过渡的会话事务 ID（仅该会话尚未完成前的瞬时尾音 paused 事件可忽略）
   int? _transitioningSessionId;
+  int? _preservePausedSessionId;
   CancelToken? _activeResolveCancelToken;
   String? _currentLoadedTrackId;
   DateTime _lastPositionNotifyTime = DateTime.fromMillisecondsSinceEpoch(0);
@@ -101,6 +103,10 @@ class AudioPlayerService extends ChangeNotifier {
   bool _isLoadingLyrics = false;
   String? _loadingLyricsTrackId;
   int _lyricRequestGeneration = 0;
+  AudioQuality _observedPreferredQuality =
+      LxSourceEngine.instance.preferredQuality;
+  String _observedActiveSourceId = LxSourceEngine.instance.activeSourceId;
+  bool _notifPermPromptScheduled = false;
   bool _isDisposed = false;
   bool get isDisposed => _isDisposed;
 
@@ -168,28 +174,9 @@ class AudioPlayerService extends ChangeNotifier {
 
   AudioQuality? _actualQuality;
   AudioQuality? get actualQuality => _actualQuality;
-  String get actualQualityLabel {
-    if (currentTrack?.isPreview == true) {
-      return 'AAC · 试听';
-    }
-    if (_actualQuality != null) {
-      switch (_actualQuality!) {
-        case AudioQuality.flac24bit:
-          return 'Hi-Res · 24bit';
-        case AudioQuality.flac:
-          return 'SQ · FLAC';
-        case AudioQuality.k320k:
-          return 'HQ · 320K';
-        case AudioQuality.k128k:
-          return '标准 · 128K';
-      }
-    }
-    final url = currentTrack?.audioUrl ?? '';
-    if (url.isEmpty) return '标准 · 128K';
-    switch (OnlineMusicService.inferQualityFromUrl(
-      url,
-      fallback: AudioQuality.k128k,
-    )) {
+
+  static String _formatQualityLabel(AudioQuality quality) {
+    switch (quality) {
       case AudioQuality.flac24bit:
         return 'Hi-Res · 24bit';
       case AudioQuality.flac:
@@ -199,6 +186,26 @@ class AudioPlayerService extends ChangeNotifier {
       case AudioQuality.k128k:
         return '标准 · 128K';
     }
+  }
+
+  String get actualQualityLabel {
+    if (currentTrack?.isPreview == true) {
+      return 'AAC · 试听';
+    }
+    if (_actualQuality != null) {
+      return _formatQualityLabel(_actualQuality!);
+    }
+    final preferred = LxSourceEngine.instance.preferredQuality;
+    final url = currentTrack?.audioUrl ?? '';
+    if (url.isEmpty) {
+      return _formatQualityLabel(preferred);
+    }
+    return _formatQualityLabel(
+      OnlineMusicService.inferQualityFromUrl(
+        url,
+        fallback: preferred,
+      ),
+    );
   }
 
   void _setPlaybackNotice(String message, {int autoDismissSeconds = 4}) {
@@ -349,6 +356,9 @@ class AudioPlayerService extends ChangeNotifier {
 
   AudioPlayerService({AudioPlayerBackend? backend})
       : _backend = backend ?? AudioPlayerBackendFactory.create() {
+    _observedPreferredQuality = LxSourceEngine.instance.preferredQuality;
+    _observedActiveSourceId = LxSourceEngine.instance.activeSourceId;
+    LxSourceEngine.instance.addListener(_onLxSourceEngineChanged);
     _loadFromStorage();
     _initAudioListeners();
     _initEqualizerListener();
@@ -365,6 +375,50 @@ class AudioPlayerService extends ChangeNotifier {
       },
     );
     WindowsTrayService.instance.init();
+  }
+
+  void _clearQueuedOnlineAudioUrls({int? preserveIndex}) {
+    bool changed = false;
+    for (int i = 0; i < _playlist.length; i++) {
+      if (preserveIndex != null && i == preserveIndex) continue;
+      final item = _playlist[i];
+      final isLocal = item.localPath != null && item.localPath!.isNotEmpty;
+      if (!isLocal && (item.audioUrl?.isNotEmpty ?? false)) {
+        _playlist[i] = item.copyWith(audioUrl: '');
+        changed = true;
+      }
+    }
+    if (changed) {
+      _persistQueueSnapshot();
+    }
+  }
+
+  void _onLxSourceEngineChanged() {
+    if (_isDisposed) return;
+    final engine = LxSourceEngine.instance;
+    final nextQuality = engine.preferredQuality;
+    final nextSourceId = engine.activeSourceId;
+    final qualityChanged = nextQuality != _observedPreferredQuality;
+    final sourceChanged = nextSourceId != _observedActiveSourceId;
+    if (qualityChanged || sourceChanged) {
+      _observedPreferredQuality = nextQuality;
+      _observedActiveSourceId = nextSourceId;
+      _preResolvedTrackKey = null;
+      final preToken = _preResolveCancelToken;
+      _preResolveCancelToken = null;
+      if (preToken != null && !preToken.isCancelled) {
+        preToken.cancel('音源或首选音质已变更，取消预解析');
+      }
+      if (qualityChanged) {
+        final activeTrack = currentTrack;
+        final isActiveLoaded = activeTrack != null &&
+            (_isPlaying || _currentLoadedTrackId == activeTrack.id);
+        _clearQueuedOnlineAudioUrls(
+          preserveIndex: isActiveLoaded ? _currentIndex : null,
+        );
+      }
+      notifyListeners();
+    }
   }
 
   void _initEqualizerListener() {
@@ -594,8 +648,10 @@ class AudioPlayerService extends ChangeNotifier {
     });
 
     _playingSub = _backend.onPlayingChanged.listen((playing) {
-      // 仅当当前会话仍处于切歌/取流过渡态时，忽略旧音轨尾音释放引发的 playing=false
-      if (_transitioningSessionId == _playSessionId && !playing) {
+      // 仅当当前会话仍处于切歌/取流过渡态时，忽略旧音轨尾音释放引发的 playing=false；
+      // 暂停状态下热切换音质期间同时屏蔽瞬态 playing=true 防 UI/通知栏闪烁
+      if (_transitioningSessionId == _playSessionId &&
+          (!playing || _preservePausedSessionId == _playSessionId)) {
         return;
       }
       if (_isPlaying != playing) {
@@ -1214,10 +1270,33 @@ class AudioPlayerService extends ChangeNotifier {
     }
   }
 
+  void _maybeRequestAndroidNotificationPermissionOnce() {
+    if (_notifPermPromptScheduled ||
+        kIsWeb ||
+        isRunningInTest ||
+        !Platform.isAndroid) {
+      return;
+    }
+    try {
+      if (StorageService.instance.hasPromptedNotificationPermission()) {
+        _notifPermPromptScheduled = true;
+        return;
+      }
+      _notifPermPromptScheduled = true;
+      unawaited(StorageService.instance.markPromptedNotificationPermission());
+      unawaited(
+        const MethodChannel('com.kline.mellow_music/android_audio')
+            .invokeMethod<dynamic>('requestNotificationPermission')
+            .catchError((Object _) => null),
+      );
+    } catch (_) {}
+  }
+
   void play() {
     if (_playlist.isEmpty) return;
     final track = currentTrack;
     if (track == null) return;
+    _maybeRequestAndroidNotificationPermissionOnce();
 
     // 若当前音源已在声卡中装载就绪且处于暂停态，直接恢复播放，保持当前进度
     if (!_isPlaying && _currentLoadedTrackId == track.id) {
@@ -1335,7 +1414,9 @@ class AudioPlayerService extends ChangeNotifier {
     final nextIdx = _peekNextIndex();
     if (nextIdx == null || nextIdx == _currentIndex) return;
     final nextTrack = _playlist[nextIdx];
-    final key = '${currentTrack?.id ?? ''}->${nextTrack.id}:${nextTrack.source}';
+    final engine = LxSourceEngine.instance;
+    final key =
+        '${currentTrack?.id ?? ''}->${nextTrack.id}:${nextTrack.source}:${engine.activeSourceId}:${engine.preferredQuality.value}';
     if (_preResolvedTrackKey == key) return;
     _preResolvedTrackKey = key;
 
@@ -1448,10 +1529,365 @@ class AudioPlayerService extends ChangeNotifier {
     return true;
   }
 
+  static const int _localHeaderProbeBytes = 8192;
+
+  static AudioQuality _fallbackLocalQualityByExtension(String rawPath) {
+    final lower = rawPath.toLowerCase();
+    if (lower.endsWith('.flac') ||
+        lower.endsWith('.wav') ||
+        lower.endsWith('.aiff') ||
+        lower.endsWith('.aif') ||
+        lower.endsWith('.alac') ||
+        lower.endsWith('.ape') ||
+        lower.endsWith('.dsf') ||
+        lower.endsWith('.dff')) {
+      return AudioQuality.flac;
+    }
+    return AudioQuality.k320k;
+  }
+
+  /// 读取真实本地音频文件头少量字节探测实际声学规格（位深/采样率/比特率），失败时回退扩展名
+  static Future<AudioQuality> _detectLocalAudioQuality(String rawPath) async {
+    final fallback = _fallbackLocalQualityByExtension(rawPath);
+    if (kIsWeb ||
+        rawPath.startsWith('content://') ||
+        rawPath.startsWith('asset:') ||
+        rawPath.startsWith('http://') ||
+        rawPath.startsWith('https://')) {
+      return fallback;
+    }
+
+    RandomAccessFile? raf;
+    try {
+      final file = File(rawPath);
+      if (!file.existsSync()) return fallback;
+      final fileLen = await file.length();
+      if (fileLen < 12) return fallback;
+
+      raf = await file.open(mode: FileMode.read);
+      final headLen =
+          fileLen < _localHeaderProbeBytes ? fileLen : _localHeaderProbeBytes;
+      final bytes = await raf.read(headLen);
+      if (bytes.length < 12) return fallback;
+
+      // 若头部包含 ID3v2 标签，计算标签末端偏移直达音频帧/容器头
+      int audioOffset = 0;
+      List<int> probeBytes = bytes;
+      if (bytes[0] == 0x49 && bytes[1] == 0x44 && bytes[2] == 0x33) {
+        final tagSize = ((bytes[6] & 0x7F) << 21) |
+            ((bytes[7] & 0x7F) << 14) |
+            ((bytes[8] & 0x7F) << 7) |
+            (bytes[9] & 0x7F);
+        final footer = (bytes[5] & 0x10) != 0 ? 10 : 0;
+        final targetOffset = 10 + tagSize + footer;
+        if (targetOffset > 0 && targetOffset < fileLen) {
+          if (targetOffset + 16 <= bytes.length) {
+            audioOffset = targetOffset;
+          } else if (targetOffset <= 32 * 1024 * 1024) {
+            await raf.setPosition(targetOffset);
+            final remaining = fileLen - targetOffset;
+            final nextLen = remaining < _localHeaderProbeBytes
+                ? remaining
+                : _localHeaderProbeBytes;
+            final afterId3 = await raf.read(nextLen);
+            if (afterId3.length >= 4) {
+              probeBytes = afterId3;
+              audioOffset = 0;
+            }
+          }
+        }
+      }
+
+      return _detectAudioHeaderQuality(
+            probeBytes,
+            audioOffset,
+            rawPath: rawPath,
+          ) ??
+          fallback;
+    } catch (_) {
+      return fallback;
+    } finally {
+      try {
+        await raf?.close();
+      } catch (_) {}
+    }
+  }
+
+  static AudioQuality? _detectAudioHeaderQuality(
+    List<int> bytes,
+    int offset, {
+    required String rawPath,
+  }) {
+    if (offset < 0 || offset + 4 > bytes.length) return null;
+
+    if (bytes[offset] == 0x66 &&
+        bytes[offset + 1] == 0x4C &&
+        bytes[offset + 2] == 0x61 &&
+        bytes[offset + 3] == 0x43) {
+      return _detectFlacQuality(bytes, offset);
+    }
+
+    if (offset + 12 <= bytes.length &&
+        bytes[offset] == 0x52 &&
+        bytes[offset + 1] == 0x49 &&
+        bytes[offset + 2] == 0x46 &&
+        bytes[offset + 3] == 0x46 &&
+        bytes[offset + 8] == 0x57 &&
+        bytes[offset + 9] == 0x41 &&
+        bytes[offset + 10] == 0x56 &&
+        bytes[offset + 11] == 0x45) {
+      return _detectWavQuality(bytes, offset);
+    }
+
+    if (offset + 8 <= bytes.length &&
+        bytes[offset + 4] == 0x66 &&
+        bytes[offset + 5] == 0x74 &&
+        bytes[offset + 6] == 0x79 &&
+        bytes[offset + 7] == 0x70) {
+      return _detectM4aQuality(bytes, offset);
+    }
+
+    final lower = rawPath.toLowerCase();
+    final isLosslessExt = lower.endsWith('.flac') ||
+        lower.endsWith('.wav') ||
+        lower.endsWith('.aiff') ||
+        lower.endsWith('.aif') ||
+        lower.endsWith('.alac') ||
+        lower.endsWith('.ape') ||
+        lower.endsWith('.dsf') ||
+        lower.endsWith('.dff');
+    if (!isLosslessExt) {
+      return _detectMp3Quality(bytes, offset);
+    }
+    return null;
+  }
+
+  static AudioQuality _detectFlacQuality(List<int> bytes, int offset) {
+    if (offset + 22 <= bytes.length && (bytes[offset + 4] & 0x7F) == 0) {
+      final sampleRate = (bytes[offset + 18] << 12) |
+          (bytes[offset + 19] << 4) |
+          ((bytes[offset + 20] & 0xF0) >> 4);
+      final bitsPerSample = (((bytes[offset + 20] & 0x01) << 4) |
+              ((bytes[offset + 21] & 0xF0) >> 4)) +
+          1;
+      if (sampleRate > 0 && (bitsPerSample >= 24 || sampleRate > 48000)) {
+        return AudioQuality.flac24bit;
+      }
+    }
+    return AudioQuality.flac;
+  }
+
+  static AudioQuality? _detectWavQuality(List<int> bytes, int offset) {
+    int pos = offset + 12;
+    int chunks = 0;
+    while (pos + 8 <= bytes.length && chunks < 32) {
+      chunks++;
+      final chunkSize = bytes[pos + 4] |
+          (bytes[pos + 5] << 8) |
+          (bytes[pos + 6] << 16) |
+          (bytes[pos + 7] << 24);
+      final isFmt = bytes[pos] == 0x66 &&
+          bytes[pos + 1] == 0x6D &&
+          bytes[pos + 2] == 0x74 &&
+          bytes[pos + 3] == 0x20;
+      if (isFmt && pos + 24 <= bytes.length) {
+        final audioFormat = bytes[pos + 8] | (bytes[pos + 9] << 8);
+        final sampleRate = bytes[pos + 12] |
+            (bytes[pos + 13] << 8) |
+            (bytes[pos + 14] << 16) |
+            (bytes[pos + 15] << 24);
+        int effectiveBits = bytes[pos + 22] | (bytes[pos + 23] << 8);
+        if (audioFormat == 0xFFFE &&
+            chunkSize >= 40 &&
+            pos + 28 <= bytes.length) {
+          final validBits = bytes[pos + 26] | (bytes[pos + 27] << 8);
+          if (validBits > 0) {
+            effectiveBits = validBits;
+          }
+        }
+        return (effectiveBits >= 24 || sampleRate > 48000)
+            ? AudioQuality.flac24bit
+            : AudioQuality.flac;
+      }
+      final step = 8 + chunkSize + (chunkSize.isOdd ? 1 : 0);
+      if (chunkSize < 0 ||
+          chunkSize > bytes.length ||
+          step <= 8 ||
+          pos + step > bytes.length) {
+        break;
+      }
+      pos += step;
+    }
+    return AudioQuality.flac;
+  }
+
+  static AudioQuality? _detectM4aQuality(List<int> bytes, int offset) {
+    bool hasMp4a = false;
+    for (int i = offset; i + 4 <= bytes.length; i++) {
+      final b0 = bytes[i];
+      if (b0 == 0x61 &&
+          bytes[i + 1] == 0x6C &&
+          bytes[i + 2] == 0x61 &&
+          bytes[i + 3] == 0x63) {
+        return AudioQuality.flac;
+      }
+      if (b0 == 0x6D &&
+          bytes[i + 1] == 0x70 &&
+          bytes[i + 2] == 0x34 &&
+          bytes[i + 3] == 0x61) {
+        hasMp4a = true;
+      }
+    }
+    return hasMp4a ? AudioQuality.k320k : null;
+  }
+
+  static ({
+    int bitrateKbps,
+    int sampleRate,
+    int samplesPerFrame,
+    int frameLen,
+    int versionBits,
+    int channelMode,
+  })? _parseMpegFrameHeader(List<int> bytes, int pos) {
+    if (pos < 0 || pos + 4 > bytes.length) return null;
+    final b0 = bytes[pos];
+    final b1 = bytes[pos + 1];
+    if (b0 != 0xFF || (b1 & 0xE0) != 0xE0) return null;
+
+    final versionBits = (b1 >> 3) & 0x03;
+    final layerBits = (b1 >> 1) & 0x03;
+    if (versionBits == 1 || layerBits == 0) return null;
+
+    final b2 = bytes[pos + 2];
+    final bitrateIdx = (b2 >> 4) & 0x0F;
+    final sampleRateIdx = (b2 >> 2) & 0x03;
+    if (bitrateIdx == 0 || bitrateIdx == 15 || sampleRateIdx == 3) return null;
+
+    final padding = (b2 >> 1) & 0x01;
+    final channelMode = (bytes[pos + 3] >> 6) & 0x03;
+
+    const mpeg1Rates = <int>[44100, 48000, 32000];
+    const mpeg2Rates = <int>[22050, 24000, 16000];
+    const mpeg25Rates = <int>[11025, 12000, 8000];
+    final sampleRate = versionBits == 3
+        ? mpeg1Rates[sampleRateIdx]
+        : (versionBits == 2
+            ? mpeg2Rates[sampleRateIdx]
+            : mpeg25Rates[sampleRateIdx]);
+
+    const mpeg1L1 = <int>[
+      0, 32, 64, 96, 128, 160, 192, 224, 256, 288, 320, 352, 384, 416, 448, 0,
+    ];
+    const mpeg1L2 = <int>[
+      0, 32, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 0,
+    ];
+    const mpeg1L3 = <int>[
+      0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
+    ];
+    const mpeg2L1 = <int>[
+      0, 32, 48, 56, 64, 80, 96, 112, 128, 144, 160, 176, 192, 224, 256, 0,
+    ];
+    const mpeg2L23 = <int>[
+      0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0,
+    ];
+
+    final int bitrateKbps;
+    if (versionBits == 3) {
+      bitrateKbps = layerBits == 3
+          ? mpeg1L1[bitrateIdx]
+          : (layerBits == 2 ? mpeg1L2[bitrateIdx] : mpeg1L3[bitrateIdx]);
+    } else {
+      bitrateKbps =
+          layerBits == 3 ? mpeg2L1[bitrateIdx] : mpeg2L23[bitrateIdx];
+    }
+    if (bitrateKbps <= 0) return null;
+
+    final int samplesPerFrame =
+        layerBits == 3 ? 384 : ((layerBits == 2 || versionBits == 3) ? 1152 : 576);
+    final int frameLen = layerBits == 3
+        ? ((12 * bitrateKbps * 1000 ~/ sampleRate) + padding) * 4
+        : ((samplesPerFrame ~/ 8) * bitrateKbps * 1000 ~/ sampleRate) + padding;
+    if (frameLen < 4) return null;
+
+    return (
+      bitrateKbps: bitrateKbps,
+      sampleRate: sampleRate,
+      samplesPerFrame: samplesPerFrame,
+      frameLen: frameLen,
+      versionBits: versionBits,
+      channelMode: channelMode,
+    );
+  }
+
+  static AudioQuality? _detectMp3Quality(List<int> bytes, int startOffset) {
+    for (int i = startOffset; i + 4 <= bytes.length; i++) {
+      final frame = _parseMpegFrameHeader(bytes, i);
+      if (frame == null) continue;
+
+      final nextPos = i + frame.frameLen;
+      final hasNextSlot = nextPos + 4 <= bytes.length;
+      final nextFrame = hasNextSlot ? _parseMpegFrameHeader(bytes, nextPos) : null;
+      if (hasNextSlot && nextFrame == null) {
+        continue;
+      }
+
+      // 检查 VBR Xing / Info 帧头，防止首帧低码率占位帧误报 VBR 真实码率
+      final sideInfoSize = frame.versionBits == 3
+          ? (frame.channelMode == 3 ? 17 : 32)
+          : (frame.channelMode == 3 ? 9 : 17);
+      final xingPos = i + 4 + sideInfoSize;
+      if (xingPos + 8 <= bytes.length) {
+        final isXing = bytes[xingPos] == 0x58 &&
+            bytes[xingPos + 1] == 0x69 &&
+            bytes[xingPos + 2] == 0x6E &&
+            bytes[xingPos + 3] == 0x67;
+        final isInfo = bytes[xingPos] == 0x49 &&
+            bytes[xingPos + 1] == 0x6E &&
+            bytes[xingPos + 2] == 0x66 &&
+            bytes[xingPos + 3] == 0x6F;
+        if (isXing || isInfo) {
+          final flags = (bytes[xingPos + 4] << 24) |
+              (bytes[xingPos + 5] << 16) |
+              (bytes[xingPos + 6] << 8) |
+              bytes[xingPos + 7];
+          if ((flags & 0x03) == 0x03 && xingPos + 16 <= bytes.length) {
+            final frames = (bytes[xingPos + 8] << 24) |
+                (bytes[xingPos + 9] << 16) |
+                (bytes[xingPos + 10] << 8) |
+                bytes[xingPos + 11];
+            final totalBytes = (bytes[xingPos + 12] << 24) |
+                (bytes[xingPos + 13] << 16) |
+                (bytes[xingPos + 14] << 8) |
+                bytes[xingPos + 15];
+            if (frames > 0 && totalBytes > 0) {
+              final vbrKbps = ((totalBytes * 8.0 * frame.sampleRate) /
+                      (frames * frame.samplesPerFrame * 1000.0))
+                  .round();
+              if (vbrKbps > 0) {
+                return vbrKbps < 192
+                    ? AudioQuality.k128k
+                    : AudioQuality.k320k;
+              }
+            }
+          }
+          if (nextFrame != null) {
+            return nextFrame.bitrateKbps < 192
+                ? AudioQuality.k128k
+                : AudioQuality.k320k;
+          }
+        }
+      }
+
+      return frame.bitrateKbps < 192 ? AudioQuality.k128k : AudioQuality.k320k;
+    }
+    return null;
+  }
+
   Future<void> _executeRealPlay(
     Track track, {
     Set<String>? initialExcludedSources,
   }) async {
+    _maybeRequestAndroidNotificationPermissionOnce();
     final session = ++_playSessionId;
     _updateLoadingState(() {
       _transitioningSessionId = session;
@@ -1485,12 +1921,8 @@ class AudioPlayerService extends ChangeNotifier {
         if (isLocalFsPath && !File(rawPath).existsSync()) {
           throw FileSystemException('本地音频文件不存在或已被移除', rawPath);
         }
-        final lowerPath = rawPath.toLowerCase();
-        if (lowerPath.endsWith('.flac') || lowerPath.endsWith('.wav')) {
-          _actualQuality = AudioQuality.flac;
-        } else {
-          _actualQuality = AudioQuality.k320k;
-        }
+        _actualQuality = await _detectLocalAudioQuality(rawPath);
+        if (_isDisposed || session != _playSessionId) return;
         await _backend.play(rawPath);
         if (_isDisposed || session != _playSessionId) return;
 
@@ -1574,25 +2006,65 @@ class AudioPlayerService extends ChangeNotifier {
           );
         }
       } else if (!isInMemoryTestBackend && streamResolverOverride == null) {
-        // 正式真机对已有完整外链轻量展开校验重定向；内存测试驱动免发真实 HTTP
-        final unwrapped = await OnlineMusicService.unwrapRedirects(
+        // 正式真机对已有完整外链执行重定向展开与首包魔数门禁，并对齐首选音质门槛
+        final probe = await OnlineMusicService.probeAudioStreamMagic(
           playUrl,
           cancelToken: cancelToken,
+          fallbackQuality: _inferQualityFromUrl(playUrl),
         );
         if (_isDisposed || session != _playSessionId) return;
-        if (unwrapped.isNotEmpty &&
-            !OnlineMusicService.isPoisonedAudioUrl(unwrapped) &&
-            !unwrapped.contains('mzstatic.com') &&
-            !unwrapped.contains('apple.com')) {
-          resolvedStream = ResolvedAudioStream(
-            url: unwrapped,
-            actualSource: _inferSourceFromUrl(unwrapped, track.source),
-            actualQuality: _inferQualityFromUrl(unwrapped),
+
+        final rawLanded = (probe.resolvedUrl ?? '').trim();
+        final landedUrl = rawLanded.isNotEmpty
+            ? OnlineMusicService.upgradeToSecureUrl(rawLanded)
+            : '';
+        final bool isValidLanded = probe.isValid &&
+            landedUrl.isNotEmpty &&
+            !OnlineMusicService.isPoisonedAudioUrl(landedUrl) &&
+            !landedUrl.contains('mzstatic.com') &&
+            !landedUrl.contains('apple.com');
+
+        if (isValidLanded) {
+          final rawDetected = probe.detectedQuality;
+          final AudioQuality probedQuality =
+              (rawDetected == AudioQuality.flac24bit ||
+                      rawDetected == AudioQuality.flac)
+                  ? rawDetected!
+                  : OnlineMusicService.inferQualityFromUrl(
+                      landedUrl,
+                      fallback: rawDetected ?? _inferQualityFromUrl(landedUrl),
+                    );
+          final probedStream = ResolvedAudioStream(
+            url: landedUrl,
+            actualSource: _inferSourceFromUrl(landedUrl, track.source),
+            actualQuality: probedQuality,
             isPreview: false,
           );
+          final preferredQuality = LxSourceEngine.instance.preferredQuality;
+          if (probedQuality.bitrate >= preferredQuality.bitrate) {
+            resolvedStream = probedStream;
+          } else {
+            final upgraded = await _resolveStreamForPlay(
+              track.copyWith(audioUrl: ''),
+              forceRefresh: true,
+              cancelToken: cancelToken,
+              excludedSources: excludedSources.isEmpty ? null : excludedSources,
+            );
+            if (_isDisposed || session != _playSessionId) return;
+            if (upgraded != null &&
+                upgraded.url.isNotEmpty &&
+                !upgraded.isPreview &&
+                !upgraded.url.contains('mzstatic.com') &&
+                !upgraded.url.contains('apple.com') &&
+                upgraded.actualQuality.bitrate >= probedQuality.bitrate) {
+              resolvedStream = upgraded;
+            } else {
+              resolvedStream = probedStream;
+            }
+          }
         } else {
           resolvedStream = await _resolveStreamForPlay(
-            track,
+            track.copyWith(audioUrl: ''),
             forceRefresh: true,
             cancelToken: cancelToken,
             excludedSources: excludedSources.isEmpty ? null : excludedSources,
@@ -1835,6 +2307,183 @@ class AudioPlayerService extends ChangeNotifier {
     return false;
   }
 
+  /// 统一应用全局首选音质偏好：清理 URL 缓存与预解析；若当前在线曲目正在播放或已暂停装载，按新音质全源重新解析并保持进度与播放/暂停态
+  Future<bool> applyPreferredQuality(
+    AudioQuality quality, {
+    bool reloadCurrentOnlineTrack = true,
+  }) async {
+    if (_isDisposed) return false;
+
+    LxSourceEngine.instance.setPreferredQuality(quality);
+    OnlineMusicService.clearUrlCache();
+    _preResolvedTrackKey = null;
+    final preToken = _preResolveCancelToken;
+    _preResolveCancelToken = null;
+    if (preToken != null && !preToken.isCancelled) {
+      preToken.cancel('首选音质已变更，取消预解析');
+    }
+
+    final track = currentTrack;
+    final isLocalTrack =
+        track != null && track.localPath != null && track.localPath!.isNotEmpty;
+    final isNotActiveInBackend =
+        track == null || (!_isPlaying && _currentLoadedTrackId != track.id);
+
+    _clearQueuedOnlineAudioUrls(
+      preserveIndex: isNotActiveInBackend ? null : _currentIndex,
+    );
+
+    if (!reloadCurrentOnlineTrack ||
+        track == null ||
+        isLocalTrack ||
+        isNotActiveInBackend) {
+      if (!isLocalTrack || isNotActiveInBackend) {
+        _actualQuality = null;
+      }
+      notifyListeners();
+      return true;
+    }
+
+    final wasPlaying = _isPlaying;
+    final savedPos = _position;
+    final session = ++_playSessionId;
+    _updateLoadingState(() {
+      _transitioningSessionId = session;
+    });
+    final cancelToken = _resetActiveResolveCancelToken(
+      '切换首选音质: ${quality.value}',
+    );
+
+    try {
+      final cleanTrack = track.copyWith(audioUrl: '');
+      final resolved = await _resolveStreamForPlay(
+        cleanTrack,
+        forceRefresh: true,
+        cancelToken: cancelToken,
+      );
+      if (_isDisposed || session != _playSessionId) return false;
+
+      if (resolved == null || resolved.url.isEmpty) {
+        _setPlaybackNotice(
+          '暂未找到「${_formatQualityLabel(quality)}」可用音源，保持当前音质播放',
+          autoDismissSeconds: isRunningInTest ? 0 : 3,
+        );
+        notifyListeners();
+        return false;
+      }
+
+      final shouldKeepPlaying = wasPlaying || _isPlaying;
+      final safeUrl = OnlineMusicService.upgradeToSecureUrl(resolved.url);
+      final isPreviewStream = resolved.isPreview ||
+          safeUrl.contains('mzstatic.com') ||
+          safeUrl.contains('apple.com');
+      if (!track.isPreview && isPreviewStream) {
+        _setPlaybackNotice(
+          '暂未找到「${_formatQualityLabel(quality)}」完整音源，保持当前音质播放',
+          autoDismissSeconds: isRunningInTest ? 0 : 3,
+        );
+        notifyListeners();
+        return false;
+      }
+      final activeSource = resolved.actualSource.isNotEmpty
+          ? resolved.actualSource
+          : _inferSourceFromUrl(safeUrl, track.source);
+      final isResolvedFullSource =
+          !isPreviewStream && !safeUrl.startsWith('memory://');
+      final idx = _playlist.indexWhere((t) => t.id == track.id);
+      final existingLyrics =
+          idx != -1 ? _playlist[idx].lyrics : const <LyricLine>[];
+      final latestLyrics =
+          existingLyrics.isNotEmpty ? existingLyrics : track.lyrics;
+      final updatedTrack = track.copyWith(
+        audioUrl: safeUrl,
+        source: activeSource,
+        isPreview:
+            isResolvedFullSource ? false : (isPreviewStream || track.isPreview),
+        lyrics: latestLyrics,
+      );
+      if (idx != -1) {
+        _playlist[idx] = updatedTrack;
+      }
+
+      if (!shouldKeepPlaying) {
+        _preservePausedSessionId = session;
+      }
+      await _backend.play(safeUrl, headers: resolved.headers);
+      if (_isDisposed || session != _playSessionId) return false;
+
+      _actualQuality = resolved.actualQuality;
+
+      final targetPos = (isPreviewStream && savedPos >= const Duration(seconds: 30))
+          ? Duration.zero
+          : savedPos;
+      if (targetPos > Duration.zero) {
+        await _backend.seek(targetPos);
+        if (_isDisposed || session != _playSessionId) return false;
+      }
+      _position = targetPos;
+      _lastNotifiedPosition = targetPos;
+      positionListenable.value = targetPos;
+
+      if (shouldKeepPlaying) {
+        await _backend.resume().catchError((e) {
+          debugPrint('[AudioPlayerService] 切音质恢复播放忽略异常: $e');
+        });
+      } else {
+        await _backend.pause().catchError((e) {
+          debugPrint('[AudioPlayerService] 切音质维持暂停忽略异常: $e');
+        });
+      }
+      if (_isDisposed || session != _playSessionId) return false;
+
+      if (_preservePausedSessionId == session) {
+        _preservePausedSessionId = null;
+      }
+      _updateLoadingState(() {
+        _isPlaying = shouldKeepPlaying;
+        _transitioningSessionId = null;
+        _currentLoadedTrackId = updatedTrack.id;
+        _consecutiveFailures = 0;
+      });
+
+      await _backend.setVolume(volume);
+      if (_isDisposed || session != _playSessionId) return false;
+
+      _syncAudioEffectsToBackend();
+      _syncActiveLyricLine(_position, force: true);
+      _syncNowPlayingMetadata(shouldKeepPlaying, overrideTrack: updatedTrack);
+      WindowsTrayService.instance.updateTooltip(updatedTrack);
+      _persistQueueSnapshot();
+      _setPlaybackNotice(
+        '已切换至「${_formatQualityLabel(resolved.actualQuality)}」音质',
+        autoDismissSeconds: isRunningInTest ? 0 : 3,
+      );
+      notifyListeners();
+      return true;
+    } catch (e) {
+      if (e is DioException && e.type == DioExceptionType.cancel) {
+        return false;
+      }
+      debugPrint('[AudioPlayerService] 切换首选音质失败: $e');
+      if (_isDisposed || session != _playSessionId) return false;
+      _setPlaybackNotice(
+        '切换「${_formatQualityLabel(quality)}」失败，保持当前音频播放',
+        autoDismissSeconds: isRunningInTest ? 0 : 3,
+      );
+      notifyListeners();
+      return false;
+    } finally {
+      if (_preservePausedSessionId == session) {
+        _preservePausedSessionId = null;
+      }
+      _updateLoadingState(() {
+        if (_transitioningSessionId == session) {
+          _transitioningSessionId = null;
+        }
+      });
+    }
+  }
+
   static String formatSourceDisplayName(String source) {
     const builtinPlaceholderIds = <String>{
       'lx_default_aggregate',
@@ -1852,6 +2501,18 @@ class AudioPlayerService extends ChangeNotifier {
         !isPlaceholderDrv &&
         drv.metadata.name.trim().isNotEmpty) {
       return drv.metadata.name;
+    }
+    if (lookupId == 'lx_xinghai' || source.contains('lx_xinghai')) {
+      return '星海音乐源';
+    }
+    if (lookupId == 'lx_xigua' || source.contains('lx_xigua')) {
+      return '西瓜聚合源';
+    }
+    if (lookupId == 'lx_yuxi' || source.contains('lx_yuxi')) {
+      return '屿溪音源';
+    }
+    if (lookupId == 'lx_qingliang' || source.contains('lx_qingliang')) {
+      return '轻量音源';
     }
     if (source.contains('sixyin')) return '六音无损源';
     if (source.contains('huibq')) return 'Huibq无损源';
@@ -2619,8 +3280,10 @@ class AudioPlayerService extends ChangeNotifier {
     _updateLoadingState(() {
       _playSessionId++;
       _transitioningSessionId = null;
+      _preservePausedSessionId = null;
       _isSwitchingSource = false;
     });
+    LxSourceEngine.instance.removeListener(_onLxSourceEngineChanged);
     _cancelActiveResolve('AudioPlayerService 销毁释放');
     final preToken = _preResolveCancelToken;
     _preResolveCancelToken = null;

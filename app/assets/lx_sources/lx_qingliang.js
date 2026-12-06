@@ -27,7 +27,7 @@
     maxResolverJobs: 3,
     disabledProviders: [],
     // wy-ffapi 与 wy-bileizhen 已适配，但本次有超时样本，默认不排入队列。
-    extraProviders: ['qq-lzm', 'wy-yutang', 'wy-kangqi', 'wy-qjqq', 'wy-lzm']
+    extraProviders: ['qq-lzm', 'wy-yutang', 'wy-kangqi', 'wy-lzm']
   };
   // 可选的宿主配置，仅覆盖已知键；不使用浏览器或 Node API。
   var CONFIG = Object.assign({}, DEFAULTS);
@@ -270,9 +270,6 @@
     'wy-kangqi': { source: 'wy', qualities: ['128k', '320k', 'flac'], run: function (ctx, info, quality) {
       return formRequest(ctx, 'https://ncm.kangqiovo.com/Song_V1', { url: getId('wy', info), level: level(quality), type: 'json' }, 'https://ncm.kangqiovo.com/').then(function (r) { return apiUrl(r, ['data.url', 'url']); });
     } },
-    'wy-qjqq': { source: 'wy', qualities: ['128k', '320k', 'flac'], run: function (ctx, info, quality) {
-      return formRequest(ctx, 'https://metings.qjqq.cn/Song_V1', { url: getId('wy', info), level: level(quality), type: 'json' }).then(function (r) { return apiUrl(r, ['data.url', 'url']); });
-    } },
     'wy-ffapi': { source: 'wy', qualities: ['128k', '320k', 'flac'], run: function (ctx, info, quality) {
       return http(ctx, 'https://ffapi.cn/int/v1/netease_url?' + query({ id: getId('wy', info), quality: level(quality) })).then(function (r) { return apiUrl(r, ['url', 'data.url']); });
     } },
@@ -391,7 +388,6 @@
     }
     if (source === 'wy') {
       if (!gdAdded) add('gd:' + quality, function () { return gd(ctx, info, quality); });
-      if (quality === '128k') add('netease-free', function () { return Promise.resolve('https://music.163.com/song/media/outer/url?id=' + encodeURIComponent(getId('wy', info)) + '.mp3'); });
     }
     if (source !== 'kw' && CONFIG.allowSameSongFallback) {
       var match;

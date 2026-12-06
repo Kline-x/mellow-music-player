@@ -19,8 +19,12 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
@@ -138,12 +142,34 @@ class MellowAndroidPcmEngine(
     private var audioTrack: AudioTrack? = null
 
     private var workerThread: Thread? = null
-    private var activeSampleRate: Int = 44100
+    private var fallbackTrackSampleRate: Int = 44100
+    private var fallbackTrackChannels: Int = 2
+    private var activeInputSampleRate: Int = 44100
+    private var activeOutputSampleRate: Int = 44100
     private var activeOutChannels: Int = 2
     private var activeSrcChannels: Int = 2
     private var activeChannelMask: Int = 0
     private var activePcmEncoding: Int = AudioFormat.ENCODING_PCM_16BIT
+    private var activeDeclaredBitWidth: Int = 0
+    private var resolved24BitContainerMode: Int = 0 // 0=未确定, 1=紧凑3字节, 2=4字节左对齐Q31, 3=4字节右对齐24-in-32
+    private var hasConfirmedOutputFormat: Boolean = false
+    private var hasPassedFirstNonSilentSanity: Boolean = false
+    private var leadingSilentFrames: Int = 0
     private var targetTrackBufFrames: Int = 4410
+
+    // 高采样率 (>48kHz 母带) 抗混叠低通滤波与跨帧连续 Hermite 重采样状态（仅由解码线程访问）
+    private var resampleEnabled: Boolean = false
+    private var resampleStep: Double = 1.0
+    private var resampleFracPos: Double = 0.0
+    private val resampleHistory = FloatArray(3 * 2)
+    private var resampleScratch = FloatArray(8192)
+    private val aaB0 = DoubleArray(2)
+    private val aaB1 = DoubleArray(2)
+    private val aaB2 = DoubleArray(2)
+    private val aaA1 = DoubleArray(2)
+    private val aaA2 = DoubleArray(2)
+    private val aaZ1 = DoubleArray(4)
+    private val aaZ2 = DoubleArray(4)
 
     // 精确帧累计与进度基准（仅由解码线程写入）
     private var seekBaseUs: Long = if (initialSeekMs != null && initialSeekMs > 0L) {
@@ -359,64 +385,31 @@ class MellowAndroidPcmEngine(
                     reportedDurationMs = durUs / 1000L
                 }
             }
+            fallbackTrackSampleRate = readIntAttribute(trackFormat, MediaFormat.KEY_SAMPLE_RATE)
+                ?.coerceIn(8000, 384000) ?: 44100
+            fallbackTrackChannels = readIntAttribute(trackFormat, MediaFormat.KEY_CHANNEL_COUNT)
+                ?.coerceAtLeast(1) ?: 2
+            activeChannelMask = readChannelMask(trackFormat, null)
+            activeInputSampleRate = fallbackTrackSampleRate
+            activeOutputSampleRate = computeTargetOutputSampleRate(fallbackTrackSampleRate)
+            activeSrcChannels = fallbackTrackChannels
+            activeOutChannels = fallbackTrackChannels.coerceIn(1, 2)
 
+            // 废除强制注入 ENCODING_PCM_FLOAT：统一使用源文件原生 MediaFormat 配置解码器，
+            // 并严禁在收到真实 outputFormat 前采信输入 trackFormat 的 pcm-encoding
             val dec = MediaCodec.createDecoderByType(audioMime)
             codec = dec
-            // API 24+ 优先尝试请求 Float PCM 输出，以完整保留 24-bit/32-bit 无损动态范围
-            var configured = false
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
-                try {
-                    val floatFormat = ext.getTrackFormat(audioTrackIndex)
-                    floatFormat.setInteger(
-                        MediaFormat.KEY_PCM_ENCODING,
-                        AudioFormat.ENCODING_PCM_FLOAT
-                    )
-                    dec.configure(floatFormat, null, null, 0)
-                    trackFormat = floatFormat
-                    configured = true
-                } catch (_: Throwable) {
-                    try {
-                        dec.reset()
-                    } catch (_: Throwable) {}
-                }
-            }
-            if (!configured) {
-                val defaultFormat = ext.getTrackFormat(audioTrackIndex)
-                dec.configure(defaultFormat, null, null, 0)
-                trackFormat = defaultFormat
-            }
+            val nativeTrackFormat = ext.getTrackFormat(audioTrackIndex)
+            dec.configure(nativeTrackFormat, null, null, 0)
             dec.start()
 
             if (isReleased()) return
 
-            val outFmt = try {
-                dec.outputFormat
-            } catch (_: Throwable) {
-                trackFormat
-            }
-
-            // 初始化格式参数（后续若发生 INFO_OUTPUT_FORMAT_CHANGED 会自动重建适配）
-            val initRate = if (outFmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                outFmt.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else if (trackFormat.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-                trackFormat.getInteger(MediaFormat.KEY_SAMPLE_RATE)
-            } else {
-                44100
-            }
-            val initCh = if (outFmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                outFmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else if (trackFormat.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-                trackFormat.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            } else {
-                2
-            }
-            activeChannelMask = readChannelMask(outFmt, trackFormat)
-            val initEnc = readPcmEncoding(outFmt)
-            activeSampleRate = initRate.coerceIn(8000, 384000)
-            activeSrcChannels = initCh.coerceAtLeast(1)
-            activeOutChannels = initCh.coerceIn(1, 2)
-            activePcmEncoding = initEnc
-            dsp.configureFormat(activeSampleRate, activeOutChannels)
+            hasConfirmedOutputFormat = false
+            hasPassedFirstNonSilentSanity = false
+            leadingSilentFrames = 0
+            resolved24BitContainerMode = 0
+            resetResamplerState()
 
             // 如果起播前已附带了 seek 目标，第一时间执行初始 seek
             consumeInitialSeekIfNeeded(ext, dec)
@@ -494,6 +487,7 @@ class MellowAndroidPcmEngine(
                         // 无输出就绪，继续轮转
                     }
                     outputIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        hasConfirmedOutputFormat = true
                         handleOutputFormatChanged(dec.outputFormat)
                     }
                     outputIndex >= 0 -> {
@@ -506,6 +500,7 @@ class MellowAndroidPcmEngine(
                         }
 
                         var interruptedBySeek = false
+                        var triggeredFormatMismatch = false
                         if (outBuf != null) {
                             // Seek 后捕获首帧真实解码 PTS 校准 seekBaseUs，消除关键帧对齐漂移
                             if (awaitingSeekPtsCalibration) {
@@ -519,26 +514,85 @@ class MellowAndroidPcmEngine(
                                 }
                             }
 
-                            ensureAudioTrackReady(dec.outputFormat)
-                            val floatSamples = decodePcmBufferToFloat(
+                            if (!hasConfirmedOutputFormat || audioTrack == null) {
+                                hasConfirmedOutputFormat = true
+                                handleOutputFormatChanged(dec.outputFormat)
+                            }
+
+                            val rawSamples = decodeRawPcmToScratch(
                                 buf = outBuf,
                                 offset = bufferInfo.offset,
                                 sizeBytes = bufferInfo.size
                             )
-                            if (floatSamples > 0) {
-                                val dspApplied = dsp.process(floatScratch, floatSamples, activeOutChannels)
-                                if (!dspApplied) {
-                                    // Bypass 直通态同样保证输出样本落在 [-0.99f, 0.99f] 防止硬削波
-                                    clampSamplesToSafeRange(floatScratch, floatSamples)
+                            if (rawSamples > 0) {
+                                var skipSilentLead = false
+                                if (!hasPassedFirstNonSilentSanity) {
+                                    when (inspectPcmSanity(floatScratch, rawSamples)) {
+                                        SanityResult.MISMATCH -> {
+                                            triggeredFormatMismatch = true
+                                        }
+                                        SanityResult.SILENT -> {
+                                            leadingSilentFrames++
+                                            if (leadingSilentFrames <= 8 && !hasDeliveredAudio) {
+                                                skipSilentLead = true
+                                            } else {
+                                                hasPassedFirstNonSilentSanity = true
+                                            }
+                                        }
+                                        SanityResult.OK -> {
+                                            hasPassedFirstNonSilentSanity = true
+                                        }
+                                    }
                                 }
-                                if (fadeInFramesRemaining > 0) {
-                                    applyLinearFadeIn(floatScratch, floatSamples, activeOutChannels)
+
+                                if (!triggeredFormatMismatch && !skipSilentLead) {
+                                    val downmixedSamples = downmixScratchToOutChannels(rawSamples)
+                                    val outputSamples = resampleInterleavedFloat(
+                                        downmixedSamples,
+                                        activeOutChannels
+                                    )
+                                    if (outputSamples > 0) {
+                                        val dspApplied = dsp.process(
+                                            floatScratch,
+                                            outputSamples,
+                                            activeOutChannels
+                                        )
+                                        if (!dspApplied) {
+                                            // Bypass 直通态同样保证输出样本落在 [-0.99f, 0.99f] 防止硬削波
+                                            clampSamplesToSafeRange(floatScratch, outputSamples)
+                                        }
+                                        if (fadeInFramesRemaining > 0) {
+                                            applyLinearFadeIn(
+                                                floatScratch,
+                                                outputSamples,
+                                                activeOutChannels
+                                            )
+                                        }
+                                        interruptedBySeek = writeSamplesToTrack(
+                                            floatScratch,
+                                            outputSamples
+                                        )
+                                    }
                                 }
-                                interruptedBySeek = writeSamplesToTrack(floatScratch, floatSamples)
                             }
                         }
 
                         dec.releaseOutputBuffer(outputIndex, false)
+
+                        if (triggeredFormatMismatch) {
+                            if (!isReleased()) {
+                                if (!hasDeliveredAudio) {
+                                    listener.onFallbackRequired(sessionToken, "PCM_FORMAT_MISMATCH")
+                                } else {
+                                    listener.onError(
+                                        sessionToken,
+                                        "PCM_FORMAT_MISMATCH",
+                                        "音频 PCM 格式校验异常"
+                                    )
+                                }
+                            }
+                            break@decodeOuter
+                        }
 
                         if (interruptedBySeek) {
                             continue@decodeOuter
@@ -612,6 +666,7 @@ class MellowAndroidPcmEngine(
             try {
                 extractor.seekTo(initSeek, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
                 codec.flush()
+                resetResamplerState()
                 seekBaseUs = initSeek
                 writtenFramesSinceSeek = 0L
                 reportedPositionMs = initSeek / 1000L
@@ -622,7 +677,7 @@ class MellowAndroidPcmEngine(
     }
 
     private fun armSeekFadeIn() {
-        val frames = ((activeSampleRate.coerceAtLeast(8000) * SEEK_FADE_IN_MS) / 1000L)
+        val frames = ((activeOutputSampleRate.coerceAtLeast(8000) * SEEK_FADE_IN_MS) / 1000L)
             .toInt()
             .coerceAtLeast(1)
         fadeInTotalFrames = frames
@@ -703,6 +758,7 @@ class MellowAndroidPcmEngine(
             codec.flush()
         } catch (_: Throwable) {}
 
+        resetResamplerState()
         dsp.resetState()
         seekBaseUs = targetUs
         writtenFramesSinceSeek = 0L
@@ -730,6 +786,15 @@ class MellowAndroidPcmEngine(
         }
     }
 
+    private fun computeTargetOutputSampleRate(inRate: Int): Int {
+        val nativeRate = try {
+            AudioTrack.getNativeOutputSampleRate(AudioManager.STREAM_MUSIC).coerceIn(44100, 48000)
+        } catch (_: Throwable) {
+            48000
+        }
+        return if (inRate > nativeRate) nativeRate else inRate
+    }
+
     private fun handleOutputFormatChanged(fmt: MediaFormat) {
         if (fmt.containsKey(MediaFormat.KEY_DURATION)) {
             val durUs = fmt.getLong(MediaFormat.KEY_DURATION)
@@ -744,48 +809,54 @@ class MellowAndroidPcmEngine(
             }
         }
 
-        val newRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) {
-            fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE).coerceIn(8000, 384000)
-        } else {
-            activeSampleRate
-        }
-        val newSrcCh = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) {
-            fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT).coerceAtLeast(1)
-        } else {
-            activeSrcChannels
-        }
+        val newInRate = readIntAttribute(fmt, MediaFormat.KEY_SAMPLE_RATE)
+            ?.coerceIn(8000, 384000) ?: fallbackTrackSampleRate
+        val newSrcCh = readIntAttribute(fmt, MediaFormat.KEY_CHANNEL_COUNT)
+            ?.coerceAtLeast(1) ?: fallbackTrackChannels
         val newOutCh = newSrcCh.coerceIn(1, 2)
+        val newOutRate = computeTargetOutputSampleRate(newInRate)
         val newMask = readChannelMask(fmt, null)
         if (newMask != 0) {
             activeChannelMask = newMask
         }
         val newEnc = readPcmEncoding(fmt)
+        val newBitWidth = readExplicitBitWidth(fmt)
 
-        val needRebuildTrack = (audioTrack == null) ||
-            (newRate != activeSampleRate) ||
+        val needReconfigurePipeline = (audioTrack == null) ||
+            (newInRate != activeInputSampleRate) ||
+            (newOutRate != activeOutputSampleRate) ||
             (newOutCh != activeOutChannels)
+        val needRebuildTrack = (audioTrack == null) ||
+            (newOutRate != activeOutputSampleRate) ||
+            (newOutCh != activeOutChannels)
+        val formatChangedForContainer = (newEnc != activePcmEncoding) ||
+            (newSrcCh != activeSrcChannels) ||
+            (newBitWidth != activeDeclaredBitWidth)
 
-        val prevRate = activeSampleRate
-        activeSampleRate = newRate
+        val prevOutRate = activeOutputSampleRate
+        activeInputSampleRate = newInRate
+        activeOutputSampleRate = newOutRate
         activeSrcChannels = newSrcCh
         activeOutChannels = newOutCh
         activePcmEncoding = newEnc
+        activeDeclaredBitWidth = newBitWidth
+        if (formatChangedForContainer) {
+            resolved24BitContainerMode = 0
+        }
 
-        if (needRebuildTrack) {
+        if (needReconfigurePipeline) {
             if (writtenFramesSinceSeek > 0L) {
-                seekBaseUs += (writtenFramesSinceSeek * 1_000_000L) / prevRate.coerceAtLeast(8000)
+                seekBaseUs += (writtenFramesSinceSeek * 1_000_000L) / prevOutRate.coerceAtLeast(8000)
                 writtenFramesSinceSeek = 0L
             }
-            dsp.configureFormat(activeSampleRate, activeOutChannels)
-            rebuildAudioTrack(activeSampleRate, activeOutChannels)
-        }
-    }
-
-    private fun ensureAudioTrackReady(fmt: MediaFormat) {
-        if (audioTrack != null) return
-        handleOutputFormatChanged(fmt)
-        if (audioTrack == null) {
-            rebuildAudioTrack(activeSampleRate, activeOutChannels)
+            configureResampler(activeInputSampleRate, activeOutputSampleRate, activeOutChannels)
+            dsp.configureFormat(activeOutputSampleRate, activeOutChannels)
+            if (!hasDeliveredAudio && fadeInFramesRemaining > 0) {
+                armSeekFadeIn()
+            }
+            if (needRebuildTrack) {
+                rebuildAudioTrack(activeOutputSampleRate, activeOutChannels)
+            }
         }
     }
 
@@ -898,7 +969,7 @@ class MellowAndroidPcmEngine(
     }
 
     private fun computeAudiblePositionMs(track: AudioTrack?): Long {
-        val rate = activeSampleRate.coerceAtLeast(8000)
+        val rate = activeOutputSampleRate.coerceAtLeast(8000)
         val audibleFrames = if (track != null && track.state == AudioTrack.STATE_INITIALIZED) {
             val rawHead = readTrackHeadFrames(track)
             val playedSinceReset = (rawHead - trackHeadBaseFrames).coerceAtLeast(0L)
@@ -1002,7 +1073,7 @@ class MellowAndroidPcmEngine(
             return true
         }
 
-        val bufDurationMs = (targetTrackBufFrames * 1000L) / activeSampleRate.coerceAtLeast(8000)
+        val bufDurationMs = (targetTrackBufFrames * 1000L) / activeOutputSampleRate.coerceAtLeast(8000)
         val maxWaitMs = max(TAIL_DRAIN_MAX_WAIT_MS, bufDurationMs + 500L)
         var waitedMs = 0L
         var lastHeadFrames = -1L
@@ -1025,7 +1096,7 @@ class MellowAndroidPcmEngine(
 
             if (state >= 0L) {
                 // 排空期间收到 Seek：重建 AudioTrack 恢复可写态并跳转
-                rebuildAudioTrack(activeSampleRate, activeOutChannels)
+                rebuildAudioTrack(activeOutputSampleRate, activeOutChannels)
                 applySeekLockedResult(extractor, codec, state)
                 return false
             }
@@ -1067,17 +1138,196 @@ class MellowAndroidPcmEngine(
         return true
     }
 
-    private fun decodePcmBufferToFloat(buf: ByteBuffer, offset: Int, sizeBytes: Int): Int {
+    private enum class SanityResult {
+        OK,
+        SILENT,
+        MISMATCH
+    }
+
+    private fun inspectPcmSanity(samples: FloatArray, sampleCount: Int): SanityResult {
+        if (sampleCount <= 0) return SanityResult.SILENT
+        var maxAbs = 0f
+        var excessiveFloatCount = 0
+        var nearFullScaleCount = 0
+        var bigJumpCount = 0
+        var consecutiveSat = 0
+        var maxConsecutiveSat = 0
+        var signFlipAtSat = 0
+        var prevSample = samples[0]
+
+        for (i in 0 until sampleCount) {
+            val v = samples[i]
+            if (!v.isFinite()) {
+                return SanityResult.MISMATCH
+            }
+            val av = abs(v)
+            if (av > 2.0f) {
+                return SanityResult.MISMATCH
+            }
+            if (av > maxAbs) {
+                maxAbs = av
+            }
+            if (av > 1.05f) {
+                excessiveFloatCount++
+                if (excessiveFloatCount >= 8) {
+                    return SanityResult.MISMATCH
+                }
+            }
+            if (av >= 0.999f) {
+                consecutiveSat++
+                if (consecutiveSat > maxConsecutiveSat) {
+                    maxConsecutiveSat = consecutiveSat
+                }
+                if (i > 0 && ((v > 0f && prevSample < 0f) || (v < 0f && prevSample > 0f))) {
+                    signFlipAtSat++
+                }
+            } else {
+                consecutiveSat = 0
+            }
+            if (av >= 0.98f) {
+                nearFullScaleCount++
+            }
+            if (i > 0 && abs(v - prevSample) >= 1.0f) {
+                bigJumpCount++
+            }
+            prevSample = v
+        }
+
+        if (sampleCount >= 64 && excessiveFloatCount * 20 > sampleCount) {
+            return SanityResult.MISMATCH
+        }
+        if (maxConsecutiveSat >= 64 && signFlipAtSat >= 16) {
+            return SanityResult.MISMATCH
+        }
+        if (sampleCount >= 64 &&
+            nearFullScaleCount > (sampleCount * 45) / 100 &&
+            bigJumpCount > (sampleCount * 25) / 100
+        ) {
+            return SanityResult.MISMATCH
+        }
+        if (maxAbs < 1e-5f) {
+            return SanityResult.SILENT
+        }
+        return SanityResult.OK
+    }
+
+    private fun resolve24BitContainerMode(
+        dup: ByteBuffer,
+        offset: Int,
+        sizeBytes: Int,
+        srcCh: Int,
+        force32Container: Boolean
+    ): Int {
+        if (resolved24BitContainerMode != 0) {
+            return resolved24BitContainerMode
+        }
+
+        val frameStride3 = 3 * srcCh
+        val frameStride4 = 4 * srcCh
+        val mod3 = !force32Container && (sizeBytes % frameStride3) == 0
+        val mod4 = (sizeBytes % frameStride4) == 0
+
+        if (!force32Container && mod3 && !mod4) {
+            resolved24BitContainerMode = 1
+            return 1
+        }
+
+        val inspect32Container = force32Container || (!mod3 && mod4) || (mod3 && mod4 && sizeBytes >= 16)
+        if (inspect32Container && sizeBytes >= 4) {
+            val view = dup.duplicate()
+            view.order(ByteOrder.LITTLE_ENDIAN)
+            view.position(offset)
+            view.limit(offset + sizeBytes)
+            val ib = view.asIntBuffer()
+            val count32 = sizeBytes / 4
+            var nonZeroCount = 0
+            var lowByteZeroCount = 0
+            var signExt24Count = 0
+            var topByteZeroCount = 0
+            for (i in 0 until count32) {
+                val v = ib.get(i)
+                if (v == 0) continue
+                nonZeroCount++
+                if ((v and 0xFF) == 0) {
+                    lowByteZeroCount++
+                }
+                if (((v shl 8) shr 8) == v) {
+                    signExt24Count++
+                }
+                if ((v ushr 24) == 0) {
+                    topByteZeroCount++
+                }
+                if (nonZeroCount >= 256) break
+            }
+
+            if (nonZeroCount == 0) {
+                // 全静音帧暂不锁定容器对齐模式
+                return if (force32Container || (!mod3 && mod4)) 2 else 1
+            }
+
+            val exclusiveRightAligned = (lowByteZeroCount < nonZeroCount) &&
+                (signExt24Count == nonZeroCount || topByteZeroCount == nonZeroCount)
+            val exclusiveLeftAligned = (signExt24Count < nonZeroCount) &&
+                (topByteZeroCount < nonZeroCount)
+
+            if (force32Container || (!mod3 && mod4)) {
+                return when {
+                    exclusiveRightAligned -> {
+                        if (nonZeroCount >= 4) {
+                            resolved24BitContainerMode = 3
+                        }
+                        3
+                    }
+                    exclusiveLeftAligned -> {
+                        if (nonZeroCount >= 4) {
+                            resolved24BitContainerMode = 2
+                        }
+                        2
+                    }
+                    else -> {
+                        // 双兼容模棱两可帧（或非零样本不足 4 个）：保持未锁定状态，当次临时走左对齐
+                        2
+                    }
+                }
+            }
+
+            // mod3 && mod4 时仅在具备足够非零样本与排他特征时才锁定容器模式
+            if (nonZeroCount >= 8) {
+                if (exclusiveRightAligned) {
+                    resolved24BitContainerMode = 3
+                    return 3
+                }
+                if (exclusiveLeftAligned && lowByteZeroCount * 20 >= nonZeroCount * 19) {
+                    resolved24BitContainerMode = 2
+                    return 2
+                }
+            } else {
+                // 样本不足 8 个暂不提前锁定 3/4 字节模式，避免前奏误锁
+                return 1
+            }
+
+            // 若在 4 字节视图下仍处于双兼容模棱两可态（低 8 位全 0 且高 8 位未打破 24-bit 约束），严禁错锁为 3 字节
+            if (!exclusiveRightAligned && !exclusiveLeftAligned) {
+                return 2
+            }
+        }
+
+        if (mod3) {
+            if (force32Container) return 2
+            resolved24BitContainerMode = 1
+            return 1
+        }
+        return if (force32Container) 2 else 1
+    }
+
+    private fun decodeRawPcmToScratch(buf: ByteBuffer, offset: Int, sizeBytes: Int): Int {
         if (sizeBytes <= 0) return 0
         val dup = buf.duplicate()
-        dup.order(ByteOrder.nativeOrder())
+        dup.order(ByteOrder.LITTLE_ENDIAN)
         dup.position(offset)
         dup.limit(offset + sizeBytes)
 
         val srcCh = activeSrcChannels.coerceAtLeast(1)
-        val outCh = activeOutChannels.coerceIn(1, 2)
-
-        // 1. 先按原始声道数解码为归一化浮点样本
         val totalSrcSamples: Int
         when (activePcmEncoding) {
             AudioFormat.ENCODING_PCM_FLOAT -> {
@@ -1087,22 +1337,68 @@ class MellowAndroidPcmEngine(
                 fb.get(floatScratch, 0, totalSrcSamples)
             }
             ENCODING_PCM_24BIT_PACKED_COMPAT -> {
-                totalSrcSamples = sizeBytes / 3
-                ensureFloatScratchCapacity(totalSrcSamples)
-                for (i in 0 until totalSrcSamples) {
-                    val b0 = dup.get().toInt() and 0xFF
-                    val b1 = dup.get().toInt() and 0xFF
-                    val b2 = dup.get().toInt() // 保留最高字节符号位
-                    val sample24 = (b2 shl 16) or (b1 shl 8) or b0
-                    floatScratch[i] = sample24 / 8388608.0f
+                val mode = resolve24BitContainerMode(
+                    dup = dup,
+                    offset = offset,
+                    sizeBytes = sizeBytes,
+                    srcCh = srcCh,
+                    force32Container = false
+                )
+                if (mode == 2 || mode == 3) {
+                    totalSrcSamples = sizeBytes / 4
+                    ensureFloatScratchCapacity(totalSrcSamples)
+                    val ib = dup.asIntBuffer()
+                    if (mode == 3) {
+                        for (i in 0 until totalSrcSamples) {
+                            val s24 = (ib.get(i) shl 8) shr 8
+                            floatScratch[i] = s24 / 8388608.0f
+                        }
+                    } else {
+                        for (i in 0 until totalSrcSamples) {
+                            floatScratch[i] = ib.get(i) / 2147483648.0f
+                        }
+                    }
+                } else {
+                    totalSrcSamples = sizeBytes / 3
+                    ensureFloatScratchCapacity(totalSrcSamples)
+                    for (i in 0 until totalSrcSamples) {
+                        val b0 = dup.get().toInt() and 0xFF
+                        val b1 = dup.get().toInt() and 0xFF
+                        val b2 = dup.get().toInt() // 保留最高字节符号位
+                        val sample24 = (b2 shl 16) or (b1 shl 8) or b0
+                        floatScratch[i] = sample24 / 8388608.0f
+                    }
                 }
             }
             ENCODING_PCM_32BIT_COMPAT -> {
-                totalSrcSamples = sizeBytes / 4
-                ensureFloatScratchCapacity(totalSrcSamples)
-                val ib = dup.asIntBuffer()
-                for (i in 0 until totalSrcSamples) {
-                    floatScratch[i] = ib.get(i) / 2147483648.0f
+                if (activeDeclaredBitWidth == 24) {
+                    val mode = resolve24BitContainerMode(
+                        dup = dup,
+                        offset = offset,
+                        sizeBytes = sizeBytes,
+                        srcCh = srcCh,
+                        force32Container = true
+                    )
+                    totalSrcSamples = sizeBytes / 4
+                    ensureFloatScratchCapacity(totalSrcSamples)
+                    val ib = dup.asIntBuffer()
+                    if (mode == 3) {
+                        for (i in 0 until totalSrcSamples) {
+                            val s24 = (ib.get(i) shl 8) shr 8
+                            floatScratch[i] = s24 / 8388608.0f
+                        }
+                    } else {
+                        for (i in 0 until totalSrcSamples) {
+                            floatScratch[i] = ib.get(i) / 2147483648.0f
+                        }
+                    }
+                } else {
+                    totalSrcSamples = sizeBytes / 4
+                    ensureFloatScratchCapacity(totalSrcSamples)
+                    val ib = dup.asIntBuffer()
+                    for (i in 0 until totalSrcSamples) {
+                        floatScratch[i] = ib.get(i) / 2147483648.0f
+                    }
                 }
             }
             AudioFormat.ENCODING_PCM_8BIT -> {
@@ -1123,13 +1419,19 @@ class MellowAndroidPcmEngine(
                 }
             }
         }
+        return totalSrcSamples
+    }
 
-        // 2. 若输入为 1/2 声道，直接原样输出
+    private fun downmixScratchToOutChannels(totalSrcSamples: Int): Int {
+        val srcCh = activeSrcChannels.coerceAtLeast(1)
+        val outCh = activeOutChannels.coerceIn(1, 2)
+
+        // 若输入为 1/2 声道，直接原样输出
         if (srcCh == outCh) {
             return totalSrcSamples - (totalSrcSamples % outCh)
         }
 
-        // 3. 若源音频超过 2 声道（如 5.1/7.1 无损母带），严格按声道拓扑安全下混为立体声 2 声道
+        // 若源音频超过 2 声道（如 5.1/7.1 无损母带），严格按声道拓扑安全下混为立体声 2 声道
         val frames = totalSrcSamples / srcCh
         val outSamples = frames * 2
         if (downmixScratch.size < outSamples) {
@@ -1202,29 +1504,216 @@ class MellowAndroidPcmEngine(
         return outSamples
     }
 
+    private fun configureResampler(inRate: Int, outRate: Int, channels: Int) {
+        if (inRate > outRate && outRate > 0) {
+            resampleEnabled = true
+            resampleStep = inRate.toDouble() / outRate.toDouble()
+            // 4 阶 Butterworth 抗混叠低通滤波器（fc = 0.43 * outRate，彻底抑制母带超声频段混叠噪声）
+            val fc = outRate.toDouble() * 0.43
+            val w0 = 2.0 * Math.PI * fc / inRate.toDouble()
+            val cosW0 = cos(w0)
+            val sinW0 = sin(w0)
+            val qs = doubleArrayOf(0.541196100146197, 1.3065629648763766)
+            for (stage in 0..1) {
+                val alpha = sinW0 / (2.0 * qs[stage])
+                val a0 = 1.0 + alpha
+                aaB0[stage] = ((1.0 - cosW0) * 0.5) / a0
+                aaB1[stage] = (1.0 - cosW0) / a0
+                aaB2[stage] = ((1.0 - cosW0) * 0.5) / a0
+                aaA1[stage] = (-2.0 * cosW0) / a0
+                aaA2[stage] = (1.0 - alpha) / a0
+            }
+        } else {
+            resampleEnabled = false
+            resampleStep = 1.0
+        }
+        resetResamplerState()
+    }
+
+    private fun resetResamplerState() {
+        resampleFracPos = 0.0
+        resampleHistory.fill(0f)
+        aaZ1.fill(0.0)
+        aaZ2.fill(0.0)
+    }
+
+    private fun applyAntiAliasingLowPass(inFrames: Int, chCount: Int) {
+        val total = inFrames * chCount
+        val b0s0 = aaB0[0]; val b1s0 = aaB1[0]; val b2s0 = aaB2[0]; val a1s0 = aaA1[0]; val a2s0 = aaA2[0]
+        val b0s1 = aaB0[1]; val b1s1 = aaB1[1]; val b2s1 = aaB2[1]; val a1s1 = aaA1[1]; val a2s1 = aaA2[1]
+
+        var idx = 0
+        while (idx < total) {
+            for (c in 0 until chCount) {
+                var x = floatScratch[idx + c].toDouble()
+                // Stage 0
+                val zIdx0 = c
+                val y0 = b0s0 * x + aaZ1[zIdx0]
+                aaZ1[zIdx0] = b1s0 * x - a1s0 * y0 + aaZ2[zIdx0]
+                aaZ2[zIdx0] = b2s0 * x - a2s0 * y0
+                x = y0
+                // Stage 1
+                val zIdx1 = 2 + c
+                val y1 = b0s1 * x + aaZ1[zIdx1]
+                aaZ1[zIdx1] = b1s1 * x - a1s1 * y1 + aaZ2[zIdx1]
+                aaZ2[zIdx1] = b2s1 * x - a2s1 * y1
+                floatScratch[idx + c] = y1.toFloat()
+            }
+            idx += chCount
+        }
+        for (k in 0 until 4) {
+            if (abs(aaZ1[k]) < 1e-18) aaZ1[k] = 0.0
+            if (abs(aaZ2[k]) < 1e-18) aaZ2[k] = 0.0
+        }
+    }
+
+    private fun readResampleSample(frameIdx: Int, ch: Int, chCount: Int): Float {
+        if (frameIdx < 0) {
+            val histIdx = (3 + frameIdx).coerceIn(0, 2)
+            return resampleHistory[histIdx * chCount + ch]
+        }
+        return floatScratch[frameIdx * chCount + ch]
+    }
+
+    private fun resampleInterleavedFloat(inSampleCount: Int, chCount: Int): Int {
+        if (!resampleEnabled || inSampleCount <= 0 || chCount <= 0) {
+            return inSampleCount
+        }
+        val inFrames = inSampleCount / chCount
+        if (inFrames <= 0) return 0
+
+        // 1. 先执行 4 阶 Butterworth 抗混叠低通滤波，防止 >24kHz 超声频段混叠为杂音
+        applyAntiAliasingLowPass(inFrames, chCount)
+
+        // 2. 跨帧连续 4 点 Cubic Hermite 重采样
+        val estOutFrames = ((inFrames.toDouble() - resampleFracPos) / resampleStep)
+            .toInt()
+            .coerceAtLeast(0) + 4
+        ensureResampleScratchCapacity(estOutFrames * chCount)
+
+        var outFrameIdx = 0
+        while (true) {
+            val idx0 = floor(resampleFracPos).toInt()
+            if (idx0 + 2 >= inFrames) break
+            val t = (resampleFracPos - idx0.toDouble()).toFloat()
+            val outBase = outFrameIdx * chCount
+            ensureResampleScratchCapacity(outBase + chCount)
+            for (c in 0 until chCount) {
+                val xm1 = readResampleSample(idx0 - 1, c, chCount)
+                val x0 = readResampleSample(idx0, c, chCount)
+                val x1 = readResampleSample(idx0 + 1, c, chCount)
+                val x2 = readResampleSample(idx0 + 2, c, chCount)
+
+                val c0 = x0
+                val c1 = 0.5f * (x1 - xm1)
+                val c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2
+                val c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1)
+                val y = ((c3 * t + c2) * t + c1) * t + c0
+                resampleScratch[outBase + c] = if (y.isFinite()) y else x0
+            }
+            outFrameIdx++
+            resampleFracPos += resampleStep
+        }
+
+        // 3. 保存本块尾部 3 帧历史并更新跨块分数相位
+        if (inFrames >= 3) {
+            val srcStart = (inFrames - 3) * chCount
+            System.arraycopy(floatScratch, srcStart, resampleHistory, 0, 3 * chCount)
+        } else {
+            val keep = 3 - inFrames
+            for (f in 0 until keep) {
+                for (c in 0 until chCount) {
+                    resampleHistory[f * chCount + c] = resampleHistory[(f + inFrames) * chCount + c]
+                }
+            }
+            System.arraycopy(floatScratch, 0, resampleHistory, keep * chCount, inFrames * chCount)
+        }
+        resampleFracPos -= inFrames.toDouble()
+
+        val outSamples = outFrameIdx * chCount
+        if (outSamples > 0) {
+            ensureFloatScratchCapacity(outSamples)
+            System.arraycopy(resampleScratch, 0, floatScratch, 0, outSamples)
+        }
+        return outSamples
+    }
+
+    private fun ensureResampleScratchCapacity(needed: Int) {
+        if (resampleScratch.size < needed) {
+            resampleScratch = FloatArray(max(needed, resampleScratch.size * 2))
+        }
+    }
+
     private fun ensureFloatScratchCapacity(needed: Int) {
         if (floatScratch.size < needed) {
             floatScratch = FloatArray(max(needed, floatScratch.size * 2))
         }
     }
 
-    private fun readChannelMask(primary: MediaFormat, fallback: MediaFormat?): Int {
-        if (primary.containsKey(MediaFormat.KEY_CHANNEL_MASK)) {
-            return primary.getInteger(MediaFormat.KEY_CHANNEL_MASK)
+    private fun readIntAttribute(fmt: MediaFormat, key: String): Int? {
+        if (!fmt.containsKey(key)) return null
+        return try {
+            fmt.getInteger(key)
+        } catch (_: Throwable) {
+            try {
+                fmt.getLong(key).toInt()
+            } catch (_: Throwable) {
+                try {
+                    fmt.getString(key)?.trim()?.toIntOrNull()
+                } catch (_: Throwable) {
+                    null
+                }
+            }
         }
-        if (fallback != null && fallback.containsKey(MediaFormat.KEY_CHANNEL_MASK)) {
-            return fallback.getInteger(MediaFormat.KEY_CHANNEL_MASK)
+    }
+
+    private fun readExplicitBitWidth(fmt: MediaFormat): Int {
+        val keys = arrayOf("bits-per-sample", "bit-width", "raw-audio-bit-width")
+        for (k in keys) {
+            val v = readIntAttribute(fmt, k)
+            if (v != null && (v == 8 || v == 16 || v == 24 || v == 32)) {
+                return v
+            }
+        }
+        return 0
+    }
+
+    private fun readChannelMask(primary: MediaFormat, fallback: MediaFormat?): Int {
+        readIntAttribute(primary, MediaFormat.KEY_CHANNEL_MASK)?.let { return it }
+        if (fallback != null) {
+            readIntAttribute(fallback, MediaFormat.KEY_CHANNEL_MASK)?.let { return it }
         }
         return 0
     }
 
     private fun readPcmEncoding(fmt: MediaFormat): Int {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N &&
-            fmt.containsKey(MediaFormat.KEY_PCM_ENCODING)
-        ) {
-            return fmt.getInteger(MediaFormat.KEY_PCM_ENCODING)
+        val rawEnc = readIntAttribute(fmt, "pcm-encoding")
+            ?: if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                readIntAttribute(fmt, MediaFormat.KEY_PCM_ENCODING)
+            } else {
+                null
+            }
+        val explicitEnc = when (rawEnc) {
+            AudioFormat.ENCODING_PCM_FLOAT,
+            ENCODING_PCM_32BIT_COMPAT,
+            ENCODING_PCM_24BIT_PACKED_COMPAT,
+            AudioFormat.ENCODING_PCM_8BIT,
+            AudioFormat.ENCODING_PCM_16BIT -> rawEnc
+            else -> null
         }
-        return AudioFormat.ENCODING_PCM_16BIT
+
+        val bitWidth = readExplicitBitWidth(fmt)
+        return when {
+            explicitEnc == AudioFormat.ENCODING_PCM_FLOAT -> AudioFormat.ENCODING_PCM_FLOAT
+            explicitEnc == ENCODING_PCM_32BIT_COMPAT -> ENCODING_PCM_32BIT_COMPAT
+            explicitEnc == ENCODING_PCM_24BIT_PACKED_COMPAT -> ENCODING_PCM_24BIT_PACKED_COMPAT
+            explicitEnc == AudioFormat.ENCODING_PCM_8BIT -> AudioFormat.ENCODING_PCM_8BIT
+            bitWidth == 24 -> ENCODING_PCM_24BIT_PACKED_COMPAT
+            bitWidth == 32 && explicitEnc == null -> ENCODING_PCM_32BIT_COMPAT
+            bitWidth == 8 && explicitEnc == null -> AudioFormat.ENCODING_PCM_8BIT
+            explicitEnc != null -> explicitEnc
+            else -> AudioFormat.ENCODING_PCM_16BIT
+        }
     }
 
     private fun releaseInternalResources(codec: MediaCodec?, extractor: MediaExtractor?) {

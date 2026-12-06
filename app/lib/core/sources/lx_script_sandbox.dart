@@ -1187,21 +1187,26 @@ class LxSourceEngine extends ChangeNotifier {
     'lx_ikun',
   };
 
+  /// 已下线废弃的旧版随包内置脚本 ID 名单（启动恢复时自动从持久化清理并注销）
+  static const Set<String> _legacyDeprecatedBuiltinIds = {
+    'lx_changqing',
+    'lx_huanyin',
+  };
+
+  static const String _keyMigratedDefaultXinghai =
+      'mellow_migrated_default_xinghai_v1';
+
   /// 默认随包内置的真实可用落雪社区音源脚本资产清单（app/assets/lx_sources/**）
   static const List<({String id, String assetPath})> bundledRealScriptAssets = [
     (id: 'lx_xinghai', assetPath: 'assets/lx_sources/lx_xinghai.js'),
-    (id: 'lx_changqing', assetPath: 'assets/lx_sources/lx_changqing.js'),
+    (id: 'lx_xigua', assetPath: 'assets/lx_sources/lx_xigua.js'),
+    (id: 'lx_yuxi', assetPath: 'assets/lx_sources/lx_yuxi.js'),
     (id: 'lx_qingliang', assetPath: 'assets/lx_sources/lx_qingliang.js'),
-    (id: 'lx_huanyin', assetPath: 'assets/lx_sources/lx_huanyin.js'),
   ];
 
   /// 随包内置真实落雪脚本 ID 集合
-  static const Set<String> bundledRealScriptIds = {
-    'lx_xinghai',
-    'lx_changqing',
-    'lx_qingliang',
-    'lx_huanyin',
-  };
+  static Set<String> get bundledRealScriptIds =>
+      bundledRealScriptAssets.map((item) => item.id).toSet();
 
   final Map<String, LxSourceDriver> _drivers = {};
   String _activeSourceId = LxPlatformId.mellow;
@@ -1225,7 +1230,7 @@ class LxSourceEngine extends ChangeNotifier {
 
   /// 从本地持久化存储恢复配置与已导入的脚本，并按需加载随包内置的真实落雪社区音源
   Future<void> initFromStorage({
-    bool loadBundledAssets = true,
+    bool loadBundledAssets = false,
     AssetBundle? bundle,
   }) async {
     _initializedFromStorage = true;
@@ -1237,7 +1242,7 @@ class LxSourceEngine extends ChangeNotifier {
       _preferredQuality = AudioQuality.fromString(savedQuality);
     }
 
-    // 2. 恢复保存的第三方脚本（过滤并自动净化覆盖升级遗留的旧内置死链模板污染）
+    // 2. 恢复保存的第三方脚本（过滤并自动净化覆盖升级遗留的旧内置死链模板与下线旧源污染）
     final savedScripts = storage.getCustomScripts();
     bool hadLegacyBuiltinPollution = false;
     if (savedScripts != null && savedScripts.isNotEmpty) {
@@ -1246,6 +1251,7 @@ class LxSourceEngine extends ChangeNotifier {
           final customDriver = LxCustomScriptDriver.fromScript(script);
           final isLegacyBuiltin =
               _builtinPlaceholderIds.contains(customDriver.metadata.id) ||
+                  _legacyDeprecatedBuiltinIds.contains(customDriver.metadata.id) ||
                   bundledRealScriptIds.contains(customDriver.metadata.id) ||
                   customDriver.metadata.author.contains('Mellow Community') ||
                   customDriver.metadata.author == 'MellowLxCommunity';
@@ -1263,6 +1269,17 @@ class LxSourceEngine extends ChangeNotifier {
             unawaited(customDriver.initialize().then((_) => notifyListeners()).catchError((_) {}));
           }
         } catch (_) {}
+      }
+    }
+
+    // 清理内存中可能残留的已废弃旧内置源（如 lx_changqing / lx_huanyin）
+    for (final deprecatedId in _legacyDeprecatedBuiltinIds) {
+      final stale = _drivers.remove(deprecatedId);
+      if (stale != null) {
+        hadLegacyBuiltinPollution = true;
+        if (stale is LxCustomScriptDriver) {
+          stale.dispose();
+        }
       }
     }
 
@@ -1305,35 +1322,60 @@ class LxSourceEngine extends ChangeNotifier {
       _drivers['lx_official_builtin'] = LxOfficialSourceDriver();
     }
 
-    // 默认自动加载随包内置的真实落雪社区音源脚本（真实客户端冷启动即激活）
-    if (loadBundledAssets && !LxCustomScriptDriver._isRunningInTest) {
+    // 按需加载随包内置的真实落雪社区音源脚本
+    if (loadBundledAssets) {
       await loadBundledRealScripts(bundle: bundle);
     }
 
-    // 若检测到覆盖升级遗留的旧内置死链模板污染，立即覆写净化本地持久化
+    // 若检测到覆盖升级遗留的旧内置死链模板或废弃源污染，立即覆写净化本地持久化
     if (hadLegacyBuiltinPollution) {
       _persistCustomScripts();
     }
 
-    // 3. 恢复主活跃音源（屏蔽单测专用 mellow 及旧空壳占位源，自动迁移至落雪官方内置直连源）
+    // 3. 恢复主活跃音源（屏蔽单测专用 mellow、已下线旧源及旧空壳占位源，首次升级自动迁移至 lx_xinghai）
+    bool migratedToXinghai = false;
+    try {
+      migratedToXinghai =
+          storage.prefs.getBool(_keyMigratedDefaultXinghai) ?? false;
+    } catch (_) {}
+
     final savedActiveId = storage.getActiveSourceId();
     final savedDrv = savedActiveId != null ? _drivers[savedActiveId] : null;
-    if (savedActiveId != null &&
-        savedDrv != null &&
-        savedActiveId != LxPlatformId.mellow &&
-        !(savedDrv is LxCustomScriptDriver && savedDrv.isTemplatePlaceholder)) {
+    final isDeprecatedSaved = savedActiveId != null &&
+        _legacyDeprecatedBuiltinIds.contains(savedActiveId);
+    final isLegacyBuiltinToMigrate =
+        !migratedToXinghai && savedActiveId == 'lx_official_builtin';
+    final isBundledRealId =
+        savedActiveId != null && bundledRealScriptIds.contains(savedActiveId);
+    final isPlaceholderSaved = savedActiveId == LxPlatformId.mellow ||
+        (savedActiveId != null &&
+            _builtinPlaceholderIds.contains(savedActiveId)) ||
+        (savedDrv is LxCustomScriptDriver && savedDrv.isTemplatePlaceholder);
+
+    final isSavedValid = savedActiveId != null &&
+        savedActiveId.isNotEmpty &&
+        !isDeprecatedSaved &&
+        !isLegacyBuiltinToMigrate &&
+        !isPlaceholderSaved &&
+        (isBundledRealId || savedDrv != null);
+
+    if (isSavedValid) {
       _activeSourceId = savedActiveId;
     } else {
-      _activeSourceId = _drivers.containsKey('lx_official_builtin')
-          ? 'lx_official_builtin'
-          : LxPlatformId.kw;
+      _activeSourceId = 'lx_xinghai';
       await storage.saveActiveSourceId(_activeSourceId);
+    }
+
+    if (!migratedToXinghai) {
+      try {
+        await storage.prefs.setBool(_keyMigratedDefaultXinghai, true);
+      } catch (_) {}
     }
 
     notifyListeners();
   }
 
-  /// 加载随包内置的真实落雪社区音源脚本（星海/长青/轻量/幻音）并在可用原生 JS 沙箱中激活
+  /// 加载随包内置的真实落雪社区音源脚本（星海/西瓜/屿溪/轻量）并在可用原生 JS 沙箱中激活
   Future<void> loadBundledRealScripts({AssetBundle? bundle}) async {
     final loader = bundle ?? rootBundle;
     final driversToInit = <LxCustomScriptDriver>[];
@@ -1377,7 +1419,7 @@ class LxSourceEngine extends ChangeNotifier {
                   .catchError((_) {}),
             ),
           ).timeout(
-            const Duration(milliseconds: 1800),
+            const Duration(milliseconds: 5000),
             onTimeout: () => <dynamic>[],
           );
         }
@@ -1392,6 +1434,7 @@ class LxSourceEngine extends ChangeNotifier {
     for (final driver in _drivers.values) {
       if (driver is LxCustomScriptDriver &&
           !_builtinPlaceholderIds.contains(driver.metadata.id) &&
+          !_legacyDeprecatedBuiltinIds.contains(driver.metadata.id) &&
           !bundledRealScriptIds.contains(driver.metadata.id) &&
           driver.metadata.scriptContent != null &&
           driver.metadata.scriptContent!.isNotEmpty) {
@@ -1502,6 +1545,7 @@ class LxSourceEngine extends ChangeNotifier {
   /// 获取当前主激活驱动
   LxSourceDriver get activeDriver {
     return _drivers[_activeSourceId] ??
+        _drivers['lx_xinghai'] ??
         _drivers['lx_official_builtin'] ??
         _drivers[LxPlatformId.mellow] ??
         _drivers.values.first;
@@ -1534,8 +1578,8 @@ class LxSourceEngine extends ChangeNotifier {
 
   /// 根据当前引擎上下文计算安全回退主源 ID
   ///
-  /// 真实应用经过 [initFromStorage] 初始化后优先回退至已启用的 `lx_official_builtin`，
-  /// 避免掉回单测专用 Mock 源 `mellow`；未调用过 [initFromStorage] 的纯内存单测保持回退 `mellow`。
+  /// 真实应用经过 [initFromStorage] 初始化后优先回退至已启用的 `lx_xinghai`，
+  /// 其次其余随包内置真实源、`lx_official_builtin`；未调用过 [initFromStorage] 的纯内存单测保持回退 `mellow`。
   String _resolveFallbackSourceId({String? excludingSourceId}) {
     final hasEnabledOfficial = excludingSourceId != 'lx_official_builtin' &&
         _drivers.containsKey('lx_official_builtin') &&
@@ -1545,6 +1589,15 @@ class LxSourceEngine extends ChangeNotifier {
         _drivers[LxPlatformId.mellow]!.metadata.isEnabled;
 
     if (_initializedFromStorage) {
+      for (final item in bundledRealScriptAssets) {
+        if (item.id == excludingSourceId) continue;
+        final drv = _drivers[item.id];
+        if (drv != null &&
+            drv.metadata.isEnabled &&
+            !(drv is LxCustomScriptDriver && drv.isTemplatePlaceholder)) {
+          return item.id;
+        }
+      }
       if (hasEnabledOfficial) return 'lx_official_builtin';
       if (excludingSourceId != LxPlatformId.kw &&
           _drivers.containsKey(LxPlatformId.kw) &&

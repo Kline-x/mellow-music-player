@@ -2,9 +2,13 @@ import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../../core/audio/audio_player_service.dart';
 import '../../../core/audio/windows_tray_service.dart';
 import '../../../core/services/version_check_service.dart';
+import '../../../core/sources/lx_script_sandbox.dart';
+import '../../../core/sources/lx_source_model.dart';
 import '../../../core/window/desktop_floating_lyric_service.dart';
+import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
@@ -24,6 +28,34 @@ class DesktopSettingsView extends StatefulWidget {
 class _DesktopSettingsViewState extends State<DesktopSettingsView> {
   late bool _minimizeToTray;
   bool _isCheckingUpdate = false;
+  AudioQuality? _applyingQuality;
+
+  AudioPlayerService? _tryReadPlayer(BuildContext context) {
+    try {
+      return context.read<AudioPlayerService>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  Future<void> _selectPreferredQuality(
+    AudioQuality quality,
+    AudioPlayerService? player,
+  ) async {
+    if (_applyingQuality != null) return;
+    setState(() => _applyingQuality = quality);
+    try {
+      if (player != null) {
+        await player.applyPreferredQuality(quality);
+      } else {
+        LxSourceEngine.instance.setPreferredQuality(quality);
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _applyingQuality = null);
+      }
+    }
+  }
 
   Future<void> _checkUpdate({bool forceMock = false}) async {
     if (_isCheckingUpdate) return;
@@ -225,6 +257,215 @@ class _DesktopSettingsViewState extends State<DesktopSettingsView> {
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(height: 16),
+
+              // 3.5. 声学默认音质与数据源
+              Builder(
+                builder: (context) {
+                  final player = _tryReadPlayer(context);
+                  return ListenableBuilder(
+                    listenable: Listenable.merge([
+                      LxSourceEngine.instance,
+                      if (player != null) player,
+                    ]),
+                    builder: (context, _) {
+                      final engine = LxSourceEngine.instance;
+                      final activeSourceName =
+                          AudioPlayerService.formatSourceDisplayName(
+                        engine.activeSourceId,
+                      );
+                      final outputQualityLabel = player?.actualQualityLabel ??
+                          engine.preferredQuality.displayName;
+                      return SoftCard(
+                        key: const Key('settings_audio_quality_source_card'),
+                        padding: const EdgeInsets.all(20),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                Flexible(
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Icon(
+                                        Icons.high_quality_rounded,
+                                        size: 18,
+                                        color: theme.accentColor,
+                                      ),
+                                      const SizedBox(width: 8),
+                                      Flexible(
+                                        child: Text(
+                                          '声学默认音质与数据源',
+                                          style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.bold,
+                                            color: theme.textPrimary,
+                                          ),
+                                          overflow: TextOverflow.ellipsis,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                const SizedBox(width: 12),
+                                SoftButton(
+                                  key: const Key('settings_manage_sources_btn'),
+                                  label: '管理音源 ->',
+                                  icon: Icons.extension_rounded,
+                                  isPill: true,
+                                  onTap: () => widget.onNavigate('sources'),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 14),
+                            Wrap(
+                              spacing: 8,
+                              runSpacing: 8,
+                              children: AudioQuality.values.map((quality) {
+                                final isSelected =
+                                    engine.preferredQuality == quality;
+                                final isLoadingThis =
+                                    _applyingQuality == quality;
+                                return GestureDetector(
+                                  onTap: _applyingQuality != null
+                                      ? null
+                                      : () => _selectPreferredQuality(
+                                            quality,
+                                            player,
+                                          ),
+                                  child: MouseRegion(
+                                    cursor: _applyingQuality != null
+                                        ? SystemMouseCursors.basic
+                                        : SystemMouseCursors.click,
+                                    child: AnimatedContainer(
+                                      duration: const Duration(milliseconds: 200),
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 8,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: isSelected
+                                            ? theme.accentColor
+                                            : theme.accentColor
+                                                .withValues(alpha: 0.08),
+                                        borderRadius: MellowRadii.borderPill,
+                                        border: Border.all(
+                                          color: isSelected
+                                              ? theme.accentColor
+                                              : Colors.transparent,
+                                          width: 1.5,
+                                        ),
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          if (isLoadingThis) ...[
+                                            SizedBox(
+                                              width: 12,
+                                              height: 12,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 1.8,
+                                                valueColor:
+                                                    AlwaysStoppedAnimation<
+                                                        Color>(
+                                                  isSelected
+                                                      ? Colors.white
+                                                      : theme.accentColor,
+                                                ),
+                                              ),
+                                            ),
+                                            const SizedBox(width: 6),
+                                          ] else if (isSelected) ...[
+                                            const Icon(
+                                              Icons.check_circle_rounded,
+                                              size: 14,
+                                              color: Colors.white,
+                                            ),
+                                            const SizedBox(width: 4),
+                                          ],
+                                          Text(
+                                            '${quality.label} · ${quality.displayName.split(' ').last}',
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: isSelected
+                                                  ? FontWeight.bold
+                                                  : FontWeight.w500,
+                                              color: isSelected
+                                                  ? Colors.white
+                                                  : theme.textPrimary,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                );
+                              }).toList(),
+                            ),
+                            const SizedBox(height: 14),
+                            RecessedWell(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 10,
+                              ),
+                              borderRadius: MellowRadii.borderR12,
+                              child: Wrap(
+                                spacing: 18,
+                                runSpacing: 6,
+                                crossAxisAlignment: WrapCrossAlignment.center,
+                                children: [
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        '当前主音源：',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: theme.textMuted,
+                                        ),
+                                      ),
+                                      Text(
+                                        activeSourceName,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.bold,
+                                          color: theme.accentColor,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                  Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      Text(
+                                        '当前输出音质：',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: theme.textMuted,
+                                        ),
+                                      ),
+                                      Text(
+                                        outputQualityLabel,
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.bold,
+                                          color: theme.textPrimary,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  );
+                },
               ),
               const SizedBox(height: 16),
 

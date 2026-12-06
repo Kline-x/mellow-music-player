@@ -45,6 +45,11 @@ void main() async {
   }
 
   await StorageService.instance.init();
+  try {
+    await LxSourceEngine.instance.initFromStorage(loadBundledAssets: false);
+  } catch (e) {
+    debugPrint('[Init] LxSourceEngine 配置恢复异常: $e');
+  }
 
   // 激活 Web 端实时 10 频段 DSP 后端（非 Web 端由条件导出安全隔离并走各自原生通道）
   AudioPlayerBackendFactory.webDspBackendBuilder = () => WebAudioDspBackend();
@@ -62,7 +67,7 @@ void main() async {
     ),
   );
 
-  // 首帧渲染就绪回调：通知原生窗口淡入展现，杜绝冷启动黑屏/闪烁（严格加 !kIsWeb 守卫）
+  // 首帧渲染就绪回调：通知原生窗口淡入展现并后台激活内置落雪音源沙箱，杜绝冷启动黑屏/闪烁
   WidgetsBinding.instance.addPostFrameCallback((_) {
     if (!kIsWeb &&
         (defaultTargetPlatform == TargetPlatform.macOS ||
@@ -71,6 +76,11 @@ void main() async {
           .invokeMethod('firstFrameReady')
           .catchError((_) => null);
     }
+    unawaited(
+      LxSourceEngine.instance.loadBundledRealScripts().catchError((Object e) {
+        debugPrint('[Init] LxSourceEngine 内置音源沙箱加载异常: $e');
+      }),
+    );
   });
 
   // 首帧立即上屏后，后台异步非阻塞并行初始化非核心重量级服务，根除启动黑屏与卡顿
@@ -81,12 +91,6 @@ void main() async {
       await VersionCheckService.instance.syncCurrentVersionFromPlatform();
     } catch (e) {
       debugPrint('[Init] VersionCheckService 版本同步异常: $e');
-    }
-
-    try {
-      await LxSourceEngine.instance.initFromStorage();
-    } catch (e) {
-      debugPrint('[Init] LxSourceEngine 初始化异常: $e');
     }
 
     if (!kIsWeb) {

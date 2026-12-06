@@ -119,15 +119,20 @@ class _MobileSystemIslandStatusCardState
   void _showIslandGuideDialog(BuildContext context) {
     showMobileInfoDialog(
       context,
-      title: '系统灵动岛 / 超级岛开启指南',
+      title: '系统灵动岛 / 原子岛开启指南',
       icon: Icons.help_outline_rounded,
-      body: '1. 小米澎湃 OS（HyperOS 超级岛）：\n'
-          '• 开启本应用「通知权限」及「锁屏通知 / 焦点通知」权限；\n'
-          '• 播放音乐并按返回键或切换后台，即可实时触发澎湃焦点超级岛胶囊与歌词联动。\n\n'
-          '2. vivo OriginOS（原子岛）/ ColorOS（流体云）：\n'
-          '• 确保「允许通知」处于开启状态，并在多任务栏为润音加锁防后台清理。\n\n'
-          '3. Apple iOS（Dynamic Island）：\n'
-          '• 系统原生自动接入 MediaSession / Now Playing 控制中心与灵动岛显示。',
+      body: '1. vivo / iQOO（OriginOS 原子岛）：\n'
+          '• 打开「设置 -> 通知与状态栏 -> 原子岛 -> 开启原子随身听」，并确保本应用通知权限已开启；\n'
+          '• 说明：老版本 OriginOS 4 系统受内置包名白名单限制，锁屏与控制中心可正常控歌，状态栏可开启上方「应用内灵动岛胶囊」作为兜底。\n\n'
+          '2. OPPO / 一加 / 真我（ColorOS 流体云）：\n'
+          '• 打开「设置 -> 通知与状态栏 -> 流体云」，开启媒体开关，并允许应用通知与后台运行。\n\n'
+          '3. 荣耀（MagicOS 灵动胶囊）：\n'
+          '• 打开「设置 -> 通知和状态栏 -> 灵动胶囊」，开启媒体胶囊与通知权限。\n\n'
+          '4. 小米 / Redmi（HyperOS 超级岛）：\n'
+          '• 打开「设置 -> 通知与状态栏 -> 焦点通知 / 超级岛」，开启焦点通知权限；\n'
+          '• 建议将润音省电策略设为无限制（高电量后台保活），退后台即可触发超级岛。\n\n'
+          '5. iPhone（iOS 灵动岛）：\n'
+          '• 锁屏或退后台自动接入系统灵动岛与控制中心，支持轻按/长按展开控制。',
       secondaryActionText: _isAndroid ? '前往系统设置' : null,
       onSecondaryAction: _isAndroid ? _openNotificationSettings : null,
     );
@@ -137,6 +142,10 @@ class _MobileSystemIslandStatusCardState
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
     final bool granted = _hasNotificationPermission == true;
+    final bool isPermissionMissing =
+        _isAndroid && !_checking && _hasNotificationPermission == false;
+    final Color warningOrange =
+        theme.isDarkMode ? const Color(0xFFFB923C) : const Color(0xFFEA580C);
 
     final String statusTitle;
     final String statusDesc;
@@ -152,12 +161,12 @@ class _MobileSystemIslandStatusCardState
         statusDesc = '已接入澎湃超级岛 / 原子岛焦点媒体通知，退后台可保活上岛';
         statusColor = const Color(0xFF10B981);
       } else if (_hasNotificationPermission == false) {
-        statusTitle = '系统媒体超级岛已就绪（锁屏/退后台可上岛）';
-        statusDesc = '开启通知权限可额外启用状态栏歌词';
-        statusColor = const Color(0xFFF59E0B);
+        statusTitle = '未授予系统通知权限，原子岛/流体云/超级岛无法显示，请点击授权';
+        statusDesc = '缺少通知权限将无法推送系统媒体通知，请点击下方「申请权限」或「前往设置」开启';
+        statusColor = warningOrange;
       } else {
-        statusTitle = '系统媒体控制通道已就绪';
-        statusDesc = '点击右侧「检测」可重新核验系统通知权限状态';
+        statusTitle = '系统媒体通知权限状态待检测';
+        statusDesc = '点击下方「重新检测」核验系统通知权限状态';
         statusColor = theme.accentColor;
       }
     } else if (_isApple) {
@@ -174,11 +183,13 @@ class _MobileSystemIslandStatusCardState
       key: const Key('profile_system_island_card'),
       padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
-        color: theme.cardColor.withValues(alpha: theme.isDarkMode ? 0.6 : 0.9),
+        color: isPermissionMissing
+            ? statusColor.withValues(alpha: theme.isDarkMode ? 0.1 : 0.06)
+            : theme.cardColor.withValues(alpha: theme.isDarkMode ? 0.6 : 0.9),
         borderRadius: MellowRadii.borderR16,
         border: Border.all(
-          color: statusColor.withValues(alpha: 0.3),
-          width: 0.9,
+          color: statusColor.withValues(alpha: isPermissionMissing ? 0.55 : 0.3),
+          width: isPermissionMissing ? 1.1 : 0.9,
         ),
       ),
       child: Column(
@@ -195,7 +206,9 @@ class _MobileSystemIslandStatusCardState
                 child: Icon(
                   granted || _isApple
                       ? Icons.verified_user_rounded
-                      : Icons.notifications_active_rounded,
+                      : (isPermissionMissing
+                          ? Icons.warning_amber_rounded
+                          : Icons.notifications_active_rounded),
                   color: statusColor,
                   size: 20,
                 ),
@@ -207,18 +220,20 @@ class _MobileSystemIslandStatusCardState
                   children: [
                     Text(
                       statusTitle,
-                      maxLines: 2,
+                      maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontWeight: FontWeight.bold,
                         fontSize: 13,
-                        color: theme.textPrimary,
+                        color: isPermissionMissing
+                            ? statusColor
+                            : theme.textPrimary,
                       ),
                     ),
                     const SizedBox(height: 2),
                     Text(
                       statusDesc,
-                      maxLines: 2,
+                      maxLines: 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11, color: theme.textMuted),
                     ),
@@ -297,6 +312,53 @@ class _MobileQualityPickerSheet extends StatefulWidget {
 }
 
 class _MobileQualityPickerSheetState extends State<_MobileQualityPickerSheet> {
+  AudioQuality? _applyingQuality;
+
+  AudioPlayerService? _tryReadPlayer(BuildContext context) {
+    try {
+      return context.read<AudioPlayerService>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
+
+  Future<void> _selectQuality(AudioQuality q) async {
+    if (_applyingQuality != null) return;
+    final navigator = Navigator.of(context);
+    final player = _tryReadPlayer(context);
+    setState(() => _applyingQuality = q);
+    bool ok = true;
+    try {
+      if (player != null) {
+        ok = await player.applyPreferredQuality(q);
+      } else {
+        LxSourceEngine.instance.setPreferredQuality(q);
+      }
+    } catch (e) {
+      debugPrint('设置默认音质失败: $e');
+      ok = false;
+    } finally {
+      if (mounted) {
+        setState(() => _applyingQuality = null);
+      }
+    }
+    if (!mounted) return;
+    final hasOnlinePlaying = player != null &&
+        player.currentTrack != null &&
+        (player.currentTrack!.localPath == null ||
+            player.currentTrack!.localPath!.isEmpty);
+    showMellowToast(
+      context,
+      ok
+          ? (hasOnlinePlaying
+              ? '默认音质已设为「${q.displayName}」 · 当前输出：${player.actualQualityLabel}'
+              : '默认音质已设为「${q.displayName}」')
+          : '默认音质已保存为「${q.displayName}」，当前曲目暂未返回更高音质流',
+      icon: Icons.high_quality_rounded,
+    );
+    navigator.pop();
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
@@ -341,11 +403,7 @@ class _MobileQualityPickerSheetState extends State<_MobileQualityPickerSheet> {
                 color: current == q
                     ? theme.accentColor.withValues(alpha: 0.12)
                     : null,
-                onTap: () {
-                  engine.setPreferredQuality(q);
-                  setState(() {});
-                  Navigator.of(context).pop();
-                },
+                onTap: _applyingQuality != null ? null : () => _selectQuality(q),
                 child: Row(
                   children: [
                     Expanded(
@@ -372,7 +430,16 @@ class _MobileQualityPickerSheetState extends State<_MobileQualityPickerSheet> {
                         ],
                       ),
                     ),
-                    if (current == q)
+                    if (_applyingQuality == q)
+                      SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: theme.accentColor,
+                        ),
+                      )
+                    else if (current == q)
                       Icon(Icons.check_circle_rounded,
                           color: theme.accentColor, size: 20),
                   ],

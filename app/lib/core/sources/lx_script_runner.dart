@@ -237,31 +237,29 @@ class LxScriptRunner {
 
   static String _normalizePlatformId(String rawSource, String rawTrackId) {
     final s = rawSource.trim().toLowerCase();
+    // 第一优先级：若 rawSource 已明确指定五大标准平台之一，直接采信，不被历史 trackId 前缀反向覆盖
+    if (s == 'wy' || s.contains('netease')) return 'wy';
+    if (s == 'kw' || s.contains('kuwo')) return 'kw';
+    if (s == 'tx' || s.contains('qq') || s.contains('tencent')) return 'tx';
+    if (s == 'kg' || s.contains('kugou')) return 'kg';
+    if (s == 'mg' || s.contains('migu')) return 'mg';
+
+    // 第二优先级：仅当 rawSource 为空或非五大明确平台（如 lx / local / unknown）时，回退按 trackId 前缀推断
     final id = rawTrackId.trim().toLowerCase();
-    if (s == 'wy' || s.contains('netease') || id.startsWith('netease_') || id.startsWith('wy_')) {
-      return 'wy';
-    }
-    if (s == 'kw' || s.contains('kuwo') || id.startsWith('kw_')) {
-      return 'kw';
-    }
-    if (s == 'tx' || s.contains('qq') || s.contains('tencent') || id.startsWith('tx_')) {
-      return 'tx';
-    }
-    if (s == 'kg' || s.contains('kugou') || id.startsWith('kg_')) {
-      return 'kg';
-    }
-    if (s == 'mg' || s.contains('migu') || id.startsWith('mg_')) {
-      return 'mg';
-    }
-    if (const {'kw', 'kg', 'tx', 'wy', 'mg'}.contains(s)) {
-      return s;
-    }
+    if (id.startsWith('netease_') || id.startsWith('wy_')) return 'wy';
+    if (id.startsWith('kw_')) return 'kw';
+    if (id.startsWith('tx_')) return 'tx';
+    if (id.startsWith('kg_')) return 'kg';
+    if (id.startsWith('mg_')) return 'mg';
     return 'wy';
   }
 
   static String _extractPureMid(LxSongInfo song) {
     final raw = song.songMid.isNotEmpty ? song.songMid : song.id;
-    return raw.replaceFirst(RegExp(r'^(netease_|wy_|kw_|tx_|kg_|mg_)'), '');
+    return raw.replaceFirst(
+      RegExp(r'^(netease_|wy_|kw_|tx_|kg_|mg_)', caseSensitive: false),
+      '',
+    );
   }
 
   /// 在真实 JS 沙箱中执行落雪脚本 `musicUrl` 动作获取音频直链及请求头
@@ -295,7 +293,7 @@ class LxScriptRunner {
       }
 
       final info = <String, dynamic>{
-        'type': q.value,
+        'type': decl?.rawQualityTokens[q] ?? q.value,
         'musicInfo': <String, dynamic>{
           'id': song.id,
           'songmid': cleanMid,

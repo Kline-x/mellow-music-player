@@ -16,6 +16,6 @@
         <domain includeSubdomains="true">music.163.com</domain>
         <domain includeSubdomains="true">qqmusic.qq.com</domain>
         <domain includeSubdomains="true">gtimg.cn</domain>
-        <domain includeSubdomains="true">nxinxz.com</domain>
+        <domain includeSubdomains="true">migu.cn</domain>
     </domain-config>
 </network-security-config>

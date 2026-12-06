@@ -229,7 +229,7 @@ function fetchServerToken() {
     return new Promise((resolve) => {
         requestWithFallback(url, {
             method: 'GET',
-            timeout: 6000,
+            timeout: 2000,
             headers: { 'User-Agent': 'lx-music', 'X-Client': clientHeader || 'LX-Music-Mobile' }
         }, (err, resp) => {
             if (err) return resolve('');
@@ -342,7 +342,7 @@ async function getWyChkszUrl(id, quality) {
     const level = CHKSZ_NETEASE_LEVEL_MAP[quality];
     if (!level) throw new Error('chksz不支持该品质');
     const url = `https://${URL_CONFIG.domains.chkszNew}${URL_CONFIG.paths.chkszNetease}?id=${id}&level=${level}&apikey=${encodeURIComponent(CHKSZ_CONFIG.apikey)}`;
-    const resp = await httpFetch(url, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 8000 });
+    const resp = await httpFetch(url, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 2400 });
     if (resp.statusCode !== 200 || !resp.body || resp.body.code !== 200 || !resp.body.data || !resp.body.data.url) {
         throw new Error(`chksz网易失败(${resp.statusCode}): ${(resp.body && resp.body.msg) || '未返回url'}`);
     }
@@ -355,7 +355,7 @@ async function getTxChkszUrl(musicInfo, quality) {
     const mid = musicInfo.songmid || musicInfo.id;
     if (!mid) throw new Error('缺少QQ mid');
     const url = `https://${URL_CONFIG.domains.chkszNew}${URL_CONFIG.paths.chkszQQ}?mid=${mid}&size=${size}&type=json&apikey=${encodeURIComponent(CHKSZ_CONFIG.apikey)}`;
-    const resp = await httpFetch(url, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 8000 });
+    const resp = await httpFetch(url, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 2400 });
     if (resp.statusCode !== 200 || !resp.body || resp.body.code !== 200 || !resp.body.url) {
         throw new Error(`chksz QQ失败(${resp.statusCode}): ${(resp.body && resp.body.msg) || '未返回url'}`);
     }
@@ -365,10 +365,10 @@ async function getTxChkszUrl(musicInfo, quality) {
 async function getWyGDUrl(id, q) {
     const br = GD_BR_MAP[q] || '320';
     const url = buildUrl('gdStudio', 'gdApi', `&${URL_CONFIG.gdParams}&types=url&source=netease&id=${id}&br=${br}`);
-    let resp = await httpFetch(url, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 8000 });
+    let resp = await httpFetch(url, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 2400 });
     if (q === 'hires' && (resp.statusCode !== 200 || !resp.body.url)) {
         const fallbackUrl = buildUrl('gdStudio', 'gdApi', `&${URL_CONFIG.gdParams}&types=url&source=netease&id=${id}&br=740`);
-        resp = await httpFetch(fallbackUrl, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 8000 });
+        resp = await httpFetch(fallbackUrl, { headers: { 'User-Agent': 'LX-Music-Mobile' }, timeout: 2400 });
     }
     if (resp.statusCode !== 200 || !resp.body.url) {
         throw new Error(`GD接口状态${resp.statusCode}，未返回音频`);
@@ -400,7 +400,7 @@ async function getUrlFromBackend(source, musicInfo, quality) {
     }
     const query = Object.keys(params).map(k => `${encodeURIComponent(k)}=${encodeURIComponent(params[k])}`).join('&');
     const url = `${baseUrl}?${query}`;
-    const resp = await httpFetch(url, { method: 'GET', timeout: 8000 });
+    const resp = await httpFetch(url, { method: 'GET', timeout: 2400 });
 
     if (resp.statusCode !== 200) throw new Error(`后端接口状态${resp.statusCode}`);
 
@@ -541,7 +541,7 @@ async function checkUpdate() {
     try {
         const resp = await httpFetch(
             buildUrl('primary', 'version') + '?ver=' + encodeURIComponent(SCRIPT_VERSION),
-            { timeout: 5000 }
+            { timeout: 3000 }
         );
         if (resp.statusCode === 200 && resp.body && resp.body.update_url) {
             send(EVENT_NAMES.updateAlert, {

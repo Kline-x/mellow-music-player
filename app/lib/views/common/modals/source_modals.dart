@@ -7,7 +7,6 @@ import '../../../core/audio/track_model.dart';
 import '../../../core/sources/lx_script_runner.dart';
 import '../../../core/sources/lx_script_sandbox.dart';
 import '../../../core/sources/lx_source_model.dart';
-import '../../../core/sources/online_music_service.dart';
 import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/recessed_well.dart';
 import '../../../design_system/soft_button.dart';
@@ -669,18 +668,38 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
   Future<void> _handleSelectQuality({
     required BuildContext context,
     required AudioPlayerService player,
-    required LxSourceEngine engine,
     required Track activeTrack,
     required bool isPlayingCurrentTrack,
     required AudioQuality quality,
     required String label,
   }) async {
     if (_isSwitching) return;
-    engine.setPreferredQuality(quality);
-    OnlineMusicService.clearUrlCache();
-
+    final playerService = context.read<AudioPlayerService>();
     final isLocalTrack =
         activeTrack.localPath != null && activeTrack.localPath!.isNotEmpty;
+
+    setState(() {
+      _isSwitching = true;
+      _switchingQuality = quality;
+    });
+    bool ok = false;
+    try {
+      ok = await playerService.applyPreferredQuality(
+        quality,
+        reloadCurrentOnlineTrack: isPlayingCurrentTrack && !isLocalTrack,
+      );
+    } catch (e) {
+      debugPrint('切换目标音质重解析异常: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _isSwitching = false;
+          _switchingQuality = null;
+        });
+      }
+    }
+
+    if (!mounted || !context.mounted) return;
     if (isLocalTrack) {
       showMellowToast(
         context,
@@ -699,31 +718,6 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
       return;
     }
 
-    // 针对正在播放的曲目，触发按新首选音质重新解析播放（保留当前进度）
-    final rawSrc = activeTrack.source.trim();
-    final bool canReResolveDirect = rawSrc.isNotEmpty &&
-        !rawSrc.contains('preset') &&
-        !rawSrc.contains('mellow') &&
-        !rawSrc.contains('itunes') &&
-        !rawSrc.contains('local');
-    final targetSource = canReResolveDirect ? rawSrc : 'kuwo-sq';
-
-    setState(() {
-      _isSwitching = true;
-      _switchingQuality = quality;
-    });
-    bool ok = false;
-    try {
-      ok = await player.switchSource(activeTrack, targetSource);
-    } catch (e) {
-      debugPrint('切换目标音质重解析异常: $e');
-    }
-    if (!mounted) return;
-    setState(() {
-      _isSwitching = false;
-      _switchingQuality = null;
-    });
-    if (!context.mounted) return;
     showMellowToast(
       context,
       ok
@@ -802,7 +796,6 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
                             : () => _handleSelectQuality(
                                   context: context,
                                   player: player,
-                                  engine: engine,
                                   activeTrack: activeTrack,
                                   isPlayingCurrentTrack: isPlayingCurrentTrack,
                                   quality: q,
@@ -832,13 +825,16 @@ class _SourceSwitcherModalState extends State<SourceSwitcherModal> {
                               mainAxisSize: MainAxisSize.min,
                               children: [
                                 if (isLoadingThis) ...[
-                                  const SizedBox(
+                                  SizedBox(
                                     width: 11,
                                     height: 11,
                                     child: CircularProgressIndicator(
                                       strokeWidth: 1.8,
                                       valueColor: AlwaysStoppedAnimation<Color>(
-                                          Colors.white),
+                                        isSelected
+                                            ? Colors.white
+                                            : theme.accentColor,
+                                      ),
                                     ),
                                   ),
                                   const SizedBox(width: 4),

@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import '../../../core/audio/audio_player_service.dart';
 import '../../../core/sources/lx_script_sandbox.dart';
 import '../../../core/sources/lx_source_model.dart';
 import '../../../design_system/mellow_toast.dart';
@@ -14,6 +15,14 @@ import '../../common/modals.dart';
 class DesktopSourceManagerView extends StatelessWidget {
   final Function(String viewId, [String? extra]) onNavigate;
   const DesktopSourceManagerView({super.key, required this.onNavigate});
+
+  AudioPlayerService? _tryReadPlayer(BuildContext context) {
+    try {
+      return context.read<AudioPlayerService>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -125,7 +134,14 @@ class DesktopSourceManagerView extends StatelessWidget {
                                 children: AudioQuality.values.map((quality) {
                                   final isSelected = engine.preferredQuality == quality;
                                   return GestureDetector(
-                                    onTap: () => engine.setPreferredQuality(quality),
+                                    onTap: () async {
+                                      final player = _tryReadPlayer(context);
+                                      if (player != null) {
+                                        await player.applyPreferredQuality(quality);
+                                      } else {
+                                        engine.setPreferredQuality(quality);
+                                      }
+                                    },
                                     child: AnimatedContainer(
                                       duration: const Duration(milliseconds: 200),
                                       padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),

@@ -431,7 +431,9 @@ private let mellowTapPrepareCallback: MTAudioProcessingTapPrepareCallback = { ta
     let fmt = processingFormat.pointee
     ctx.sampleRate = fmt.mSampleRate > 100.0 ? fmt.mSampleRate : 44100.0
     ctx.channelCount = Int(fmt.mChannelsPerFrame)
-    ctx.isFloat32 = (fmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+    let isFloat = (fmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+    let isLittleEndian = (fmt.mFormatFlags & kAudioFormatFlagIsBigEndian) == 0
+    ctx.isFloat32 = isFloat && fmt.mBitsPerChannel == 32 && isLittleEndian
     ctx.isNonInterleaved = (fmt.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
     ctx.hub.updateSampleRate(ctx.sampleRate)
     ctx.resetStates()
@@ -473,6 +475,7 @@ final class MellowAppleAudioEngine: NSObject {
 
     private let dspHub = DspParameterHub()
     private let artworkCache = NSCache<NSString, MPMediaItemArtwork>()
+    private var defaultAppArtwork: MPMediaItemArtwork?
 
     private var channel: FlutterMethodChannel?
     private weak var fallbackSmtcChannel: FlutterMethodChannel?
@@ -1010,6 +1013,9 @@ final class MellowAppleAudioEngine: NSObject {
     func setLockscreenLyricEnabled(_ enabled: Bool) {
         guard lockscreenLyricEnabled != enabled else { return }
         lockscreenLyricEnabled = enabled
+        #if os(iOS)
+        guard isBluetoothOrCarAudioRoute() else { return }
+        #endif
         refreshNowPlayingInfoDictionary()
     }
 
@@ -1025,6 +1031,9 @@ final class MellowAppleAudioEngine: NSObject {
         }
         npCurrentLyric = cleanLyric
         npNextLyric = cleanNext
+        #if os(iOS)
+        guard isBluetoothOrCarAudioRoute() else { return }
+        #endif
         refreshNowPlayingInfoDictionary()
     }
 
@@ -1047,9 +1056,75 @@ final class MellowAppleAudioEngine: NSObject {
         #endif
     }
 
+    private func isBluetoothOrCarAudioRoute() -> Bool {
+        #if os(iOS)
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        for output in outputs {
+            switch output.portType {
+            case .bluetoothA2DP, .bluetoothLE, .bluetoothHFP, .carAudio:
+                return true
+            default:
+                break
+            }
+        }
+        return false
+        #else
+        return false
+        #endif
+    }
+
+    private func resolveDefaultArtwork() -> MPMediaItemArtwork? {
+        if let cached = defaultAppArtwork {
+            return cached
+        }
+        var iconImage: PlatformImage? = nil
+        #if os(iOS)
+        if let iconsDict = Bundle.main.infoDictionary?["CFBundleIcons"] as? [String: Any],
+           let primaryIcon = iconsDict["CFBundlePrimaryIcon"] as? [String: Any] {
+            if let iconFiles = primaryIcon["CFBundleIconFiles"] as? [String] {
+                for name in iconFiles.reversed() {
+                    if let img = UIImage(named: name) {
+                        iconImage = img
+                        break
+                    }
+                }
+            }
+            if iconImage == nil, let iconName = primaryIcon["CFBundleIconName"] as? String {
+                iconImage = UIImage(named: iconName)
+            }
+        }
+        if iconImage == nil {
+            iconImage = UIImage(named: "AppIcon")
+        }
+        #elseif os(macOS)
+        let appIcon: NSImage? = NSApplication.shared.applicationIconImage
+        if let img = appIcon, img.size.width > 0 && img.size.height > 0 {
+            iconImage = img
+        } else if let named = NSImage(named: NSImage.applicationIconName) {
+            iconImage = named
+        } else {
+            let bundleIcon = NSWorkspace.shared.icon(forFile: Bundle.main.bundlePath)
+            if bundleIcon.size.width > 0 && bundleIcon.size.height > 0 {
+                iconImage = bundleIcon
+            }
+        }
+        #endif
+        guard let image = iconImage, image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        let artwork = MPMediaItemArtwork(boundsSize: image.size) { _ in image }
+        defaultAppArtwork = artwork
+        return artwork
+    }
+
     private func refreshNowPlayingInfoDictionary() {
         guard !npTitle.isEmpty || !npArtist.isEmpty else { return }
-        let showLyricInNowPlaying = lockscreenLyricEnabled && !npCurrentLyric.isEmpty
+        #if os(iOS)
+        let allowLyricInTitle = isBluetoothOrCarAudioRoute()
+        #else
+        let allowLyricInTitle = true
+        #endif
+        let showLyricInNowPlaying = lockscreenLyricEnabled && !npCurrentLyric.isEmpty && allowLyricInTitle
         let displayTitle: String
         let displayArtist: String
         if showLyricInNowPlaying {
@@ -1076,7 +1151,7 @@ final class MellowAppleAudioEngine: NSObject {
             MPNowPlayingInfoPropertyPlaybackRate: npIsPlaying ? 1.0 : 0.0,
             MPNowPlayingInfoPropertyDefaultPlaybackRate: 1.0
         ]
-        if let artwork = npArtwork {
+        if let artwork = npArtwork ?? resolveDefaultArtwork() {
             info[MPMediaItemPropertyArtwork] = artwork
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
@@ -1258,15 +1333,16 @@ final class MellowAppleAudioEngine: NSObject {
               let reason = AVAudioSession.RouteChangeReason(rawValue: reasonValue) else {
             return
         }
-        if reason == .oldDeviceUnavailable {
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if reason == .oldDeviceUnavailable {
                 if self.npIsPlaying || self.wantToPlay || (self.player?.timeControlStatus == .playing) {
                     self.wasPlayingBeforeInterruption = false
                     self.pause()
                     self.dispatchMediaButton("pause")
                 }
             }
+            self.refreshNowPlayingInfoDictionary()
         }
     }
     #endif

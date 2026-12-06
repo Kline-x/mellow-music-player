@@ -1258,6 +1258,8 @@ void ConvertToStereoFloat(const BYTE* raw_data,
                           uint32_t src_channels,
                           bool is_float_pcm,
                           uint32_t bits_per_sample,
+                          uint32_t block_align,
+                          int* resolved_24bit_mode,
                           std::vector<float>* scratch_src,
                           std::vector<float>* out_stereo) {
   if (!raw_data || raw_bytes == 0 || src_channels == 0 || !scratch_src ||
@@ -1280,14 +1282,88 @@ void ConvertToStereoFloat(const BYTE* raw_data,
       (*scratch_src)[i] = static_cast<float>(src16[i]) / 32768.0f;
     }
   } else if (!is_float_pcm && bits_per_sample == 24) {
-    total_src_samples = raw_bytes / 3;
-    scratch_src->resize(total_src_samples);
-    for (size_t i = 0; i < total_src_samples; ++i) {
-      const int32_t b0 = raw_data[i * 3];
-      const int32_t b1 = raw_data[i * 3 + 1];
-      const int8_t b2 = static_cast<int8_t>(raw_data[i * 3 + 2]);
-      const int32_t sample24 = (static_cast<int32_t>(b2) << 16) | (b1 << 8) | b0;
-      (*scratch_src)[i] = static_cast<float>(sample24) / 8388608.0f;
+    const uint32_t bytes_per_sample =
+        (block_align >= src_channels && (block_align % src_channels) == 0)
+            ? (block_align / src_channels)
+            : 3;
+    if (bytes_per_sample == 4) {
+      // 32-bit 容器装 24-bit 有效位：兼容左对齐 Q31（低 8 位为 0）与右对齐 24-in-32（高 8 位符号扩展或零扩展）
+      total_src_samples = raw_bytes / sizeof(int32_t);
+      scratch_src->resize(total_src_samples);
+      const auto* src32 = reinterpret_cast<const int32_t*>(raw_data);
+      int mode = (resolved_24bit_mode != nullptr) ? *resolved_24bit_mode : 0;
+      if (mode == 0) {
+        size_t non_zero_count = 0;
+        size_t low_byte_zero_count = 0;
+        size_t sign_ext_24_count = 0;
+        size_t top_byte_zero_count = 0;
+        for (size_t i = 0; i < total_src_samples && non_zero_count < 256; ++i) {
+          const uint32_t uv = static_cast<uint32_t>(src32[i]);
+          if (uv == 0U) continue;
+          ++non_zero_count;
+          if ((uv & 0xFFU) == 0U) {
+            ++low_byte_zero_count;
+          }
+          const uint8_t b3 = static_cast<uint8_t>((uv >> 24) & 0xFFU);
+          const uint8_t expected_b3 =
+              ((uv & 0x00800000U) != 0U) ? 0xFFU : 0x00U;
+          if (b3 == expected_b3) {
+            ++sign_ext_24_count;
+          }
+          if ((uv & 0xFF000000U) == 0U) {
+            ++top_byte_zero_count;
+          }
+        }
+        if (non_zero_count > 0) {
+          const bool exclusive_right_aligned =
+              (low_byte_zero_count < non_zero_count) &&
+              (sign_ext_24_count == non_zero_count ||
+               top_byte_zero_count == non_zero_count);
+          const bool exclusive_left_aligned =
+              (sign_ext_24_count < non_zero_count) &&
+              (top_byte_zero_count < non_zero_count);
+          if (exclusive_right_aligned) {
+            mode = 1;
+            if (resolved_24bit_mode != nullptr && non_zero_count >= 4) {
+              *resolved_24bit_mode = 1;
+            }
+          } else if (exclusive_left_aligned) {
+            mode = 2;
+            if (resolved_24bit_mode != nullptr && non_zero_count >= 4) {
+              *resolved_24bit_mode = 2;
+            }
+          } else {
+            // 双兼容模棱两可帧（或非零样本不足 4 个）：保持未锁定状态，当次局部使用左对齐
+            mode = 2;
+          }
+        } else {
+          mode = 2;
+        }
+      }
+      if (mode == 1) {
+        for (size_t i = 0; i < total_src_samples; ++i) {
+          const uint32_t uv = static_cast<uint32_t>(src32[i]);
+          const int32_t s24 = (uv & 0x00800000U) != 0U
+                                  ? static_cast<int32_t>((uv & 0x00FFFFFFU) | 0xFF000000U)
+                                  : static_cast<int32_t>(uv & 0x00FFFFFFU);
+          (*scratch_src)[i] = static_cast<float>(s24) / 8388608.0f;
+        }
+      } else {
+        for (size_t i = 0; i < total_src_samples; ++i) {
+          (*scratch_src)[i] = static_cast<float>(src32[i]) / 2147483648.0f;
+        }
+      }
+    } else {
+      // 紧凑 3 字节 24-bit PCM
+      total_src_samples = raw_bytes / 3;
+      scratch_src->resize(total_src_samples);
+      for (size_t i = 0; i < total_src_samples; ++i) {
+        const int32_t b0 = raw_data[i * 3];
+        const int32_t b1 = raw_data[i * 3 + 1];
+        const int8_t b2 = static_cast<int8_t>(raw_data[i * 3 + 2]);
+        const int32_t sample24 = (static_cast<int32_t>(b2) << 16) | (b1 << 8) | b0;
+        (*scratch_src)[i] = static_cast<float>(sample24) / 8388608.0f;
+      }
     }
   } else if (!is_float_pcm && bits_per_sample == 32) {
     total_src_samples = raw_bytes / sizeof(int32_t);
@@ -1625,6 +1701,7 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
   uint32_t src_channels = target_channels;
   bool is_float_pcm = true;
   uint32_t bits_per_sample = 32;
+  uint32_t block_align = 0;
   if (SUCCEEDED(reader->GetCurrentMediaType(
           static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM),
           &actual_type)) &&
@@ -1632,6 +1709,7 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
     UINT32 actual_rate = 0;
     UINT32 actual_ch = 0;
     UINT32 actual_bits = 0;
+    UINT32 actual_block_align = 0;
     GUID actual_sub = GUID_NULL;
     if (SUCCEEDED(actual_type->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND,
                                          &actual_rate)) &&
@@ -1652,6 +1730,11 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
       bits_per_sample = actual_bits;
     } else {
       bits_per_sample = is_float_pcm ? 32 : 16;
+    }
+    if (SUCCEEDED(actual_type->GetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT,
+                                         &actual_block_align)) &&
+        actual_block_align > 0) {
+      block_align = actual_block_align;
     }
   }
 
@@ -1723,6 +1806,7 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
   std::vector<float> scratch_src;
   std::vector<float> stereo_pcm;
   size_t ring_index = 0;
+  int resolved_24bit_mode = 0; // 0=未定, 1=右对齐24-in-32, 2=左对齐Q31
 
   int64_t position_base_ms = 0;
   uint64_t samples_played_base = 0;
@@ -1866,7 +1950,8 @@ void RunPlaybackWorker(std::shared_ptr<MellowWinAudioEngine::SharedState> shared
     }
 
     ConvertToStereoFloat(raw_data, raw_bytes, src_channels, is_float_pcm,
-                         bits_per_sample, &scratch_src, &stereo_pcm);
+                         bits_per_sample, block_align, &resolved_24bit_mode,
+                         &scratch_src, &stereo_pcm);
     media_buffer->Unlock();
 
     const size_t total_frames = stereo_pcm.size() / 2;

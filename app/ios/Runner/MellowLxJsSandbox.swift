@@ -176,10 +176,10 @@ private final class MellowJsSandboxInstance {
             self.pendingLoadResult = result
             let timeout = DispatchWorkItem { [weak self] in
                 guard let self = self, !self.isDisposed else { return }
-                self.finishLoad(ok: false, sources: nil, error: "loadScript 超时 (3s): 未收到脚本 inited 回调")
+                self.finishLoad(ok: false, sources: nil, error: "loadScript 超时 (8s): 未收到脚本 inited 回调")
             }
             self.loadTimeoutWork = timeout
-            self.serialQueue.asyncAfter(deadline: .now() + 3.0, execute: timeout)
+            self.serialQueue.asyncAfter(deadline: .now() + 8.0, execute: timeout)
 
             self.setupEnvironment(scriptInfo: scriptInfo)
 

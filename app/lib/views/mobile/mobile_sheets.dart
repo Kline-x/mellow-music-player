@@ -1070,38 +1070,114 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
               ),
             ),
             const SizedBox(height: 8),
-            GestureDetector(
-              onTap: () => showDialog(
-                context: context,
-                builder: (_) => SourceSwitcherModal(track: track),
-              ),
-              child: Container(
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 3.5),
-                decoration: BoxDecoration(
-                  color: theme.accentColor.withValues(alpha: 0.12),
-                  borderRadius: BorderRadius.circular(12),
-                  border: Border.all(
-                    color: theme.accentColor.withValues(alpha: 0.3),
-                    width: 0.8,
-                  ),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Icon(Icons.swap_calls_rounded,
-                        size: 13, color: theme.accentColor),
-                    const SizedBox(width: 4),
-                    Text(
-                      '${AudioPlayerService.formatSourceDisplayName(track.source)} · 点击换源',
-                      style: TextStyle(
-                        fontSize: 11,
-                        fontWeight: FontWeight.w600,
-                        color: theme.accentColor,
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 24),
+              child: Selector<AudioPlayerService, String>(
+                selector: (_, p) => p.actualQualityLabel,
+                builder: (context, qualityLabel, _) {
+                  final sourceName =
+                      AudioPlayerService.formatSourceDisplayName(track.source);
+                  final isHiRes = qualityLabel.contains('Hi-Res');
+                  final isLossless = qualityLabel.contains('SQ');
+                  final qualityColor = isHiRes
+                      ? const Color(0xFFF59E0B)
+                      : (isLossless
+                          ? const Color(0xFF10B981)
+                          : theme.accentColor);
+                  return Tooltip(
+                    message: '点击切换播放音源或目标音质',
+                    child: GestureDetector(
+                      key: const Key('mobile_vinyl_source_quality_pill'),
+                      onTap: () => showDialog(
+                        context: context,
+                        builder: (_) => SourceSwitcherModal(track: track),
+                      ),
+                      child: Container(
+                        constraints: BoxConstraints(
+                          maxWidth: (maxWidth - 48).clamp(80.0, 360.0),
+                        ),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 4,
+                        ),
+                        decoration: BoxDecoration(
+                          color: theme.accentColor.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(14),
+                          border: Border.all(
+                            color: theme.accentColor.withValues(alpha: 0.3),
+                            width: 0.8,
+                          ),
+                        ),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Icon(
+                              Icons.swap_calls_rounded,
+                              size: 13,
+                              color: theme.accentColor,
+                            ),
+                            const SizedBox(width: 4),
+                            Flexible(
+                              child: Text(
+                                sourceName,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: theme.accentColor,
+                                ),
+                              ),
+                            ),
+                            Padding(
+                              padding:
+                                  const EdgeInsets.symmetric(horizontal: 5),
+                              child: Text(
+                                '·',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.bold,
+                                  color:
+                                      theme.accentColor.withValues(alpha: 0.7),
+                                ),
+                              ),
+                            ),
+                            Flexible(
+                              fit: FlexFit.loose,
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 1.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: qualityColor.withValues(
+                                    alpha: isDark ? 0.18 : 0.12,
+                                  ),
+                                  borderRadius: BorderRadius.circular(8),
+                                  border: Border.all(
+                                    color: qualityColor.withValues(alpha: 0.42),
+                                    width: 0.6,
+                                  ),
+                                ),
+                                child: Text(
+                                  qualityLabel,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 10,
+                                    fontWeight: FontWeight.bold,
+                                    color: qualityColor,
+                                    height: 1.1,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
-                  ],
-                ),
+                  );
+                },
               ),
             ),
             const SizedBox(height: 12),

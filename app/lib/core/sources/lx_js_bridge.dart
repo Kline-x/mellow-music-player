@@ -15,6 +15,7 @@ class LxSandboxSourceDeclaration {
   final String type;
   final List<String> actions;
   final List<AudioQuality> qualities;
+  final Map<AudioQuality, String> rawQualityTokens;
 
   const LxSandboxSourceDeclaration({
     required this.platformId,
@@ -22,7 +23,43 @@ class LxSandboxSourceDeclaration {
     required this.type,
     required this.actions,
     required this.qualities,
+    this.rawQualityTokens = const {},
   });
+
+  static ({AudioQuality quality, int priority})? _parseSandboxQualityToken(
+    String rawToken,
+  ) {
+    switch (rawToken.trim().toLowerCase()) {
+      case '128k':
+        return (quality: AudioQuality.k128k, priority: 100);
+      case '320k':
+        return (quality: AudioQuality.k320k, priority: 100);
+      case '192k':
+        return (quality: AudioQuality.k320k, priority: 50);
+      case 'flac':
+        return (quality: AudioQuality.flac, priority: 100);
+      case 'lossless':
+        return (quality: AudioQuality.flac, priority: 80);
+      case 'sq':
+        return (quality: AudioQuality.flac, priority: 60);
+      case 'ape':
+        return (quality: AudioQuality.flac, priority: 40);
+      case 'flac24bit':
+        return (quality: AudioQuality.flac24bit, priority: 100);
+      case 'hires':
+        return (quality: AudioQuality.flac24bit, priority: 90);
+      case 'hi-res':
+        return (quality: AudioQuality.flac24bit, priority: 80);
+      case '24bit':
+        return (quality: AudioQuality.flac24bit, priority: 70);
+      case 'master':
+        return (quality: AudioQuality.flac24bit, priority: 60);
+      case 'jymaster':
+        return (quality: AudioQuality.flac24bit, priority: 50);
+      default:
+        return null;
+    }
+  }
 
   factory LxSandboxSourceDeclaration.fromMap(
     String platformId,
@@ -36,10 +73,21 @@ class LxSandboxSourceDeclaration {
     final rawQualities =
         (raw['qualitys'] as List<dynamic>? ?? raw['qualities'] as List<dynamic>? ?? const []);
     final qualities = <AudioQuality>[];
+    final rawQualityTokens = <AudioQuality, String>{};
+    final tokenPriorities = <AudioQuality, int>{};
     for (final q in rawQualities) {
-      final parsed = AudioQuality.tryParse(q.toString());
-      if (parsed != null && !qualities.contains(parsed)) {
+      final token = q.toString().trim();
+      if (token.isEmpty) continue;
+      final match = _parseSandboxQualityToken(token);
+      if (match == null) continue;
+      final parsed = match.quality;
+      if (!qualities.contains(parsed)) {
         qualities.add(parsed);
+      }
+      final prevPriority = tokenPriorities[parsed] ?? -1;
+      if (match.priority > prevPriority) {
+        tokenPriorities[parsed] = match.priority;
+        rawQualityTokens[parsed] = token;
       }
     }
     return LxSandboxSourceDeclaration(
@@ -50,6 +98,9 @@ class LxSandboxSourceDeclaration {
       qualities: qualities.isNotEmpty
           ? qualities
           : const [AudioQuality.k128k, AudioQuality.k320k, AudioQuality.flac],
+      rawQualityTokens: rawQualityTokens.isEmpty
+          ? const {}
+          : Map.unmodifiable(rawQualityTokens),
     );
   }
 }
