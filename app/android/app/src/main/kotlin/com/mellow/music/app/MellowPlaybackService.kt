@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -107,6 +108,9 @@ class MellowPlaybackService : MediaBrowserService() {
 
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
+        private const val NATIVE_ISLAND_PREFS = "mellow_native_island_prefs"
+        private const val KEY_GLOBAL_ISLAND_ENABLED = "global_island_enabled"
+        private const val ACTION_VIVO_MUSIC_WIDGET_SERVICE = "com.vivo.musicwidgetmix.support.service"
 
         @Volatile
         var activeInstance: MellowPlaybackService? = null
@@ -180,6 +184,10 @@ class MellowPlaybackService : MediaBrowserService() {
     private var lockscreenLyricEnabled: Boolean = false
     private var hasActiveNowPlaying: Boolean = false
     private lateinit var floatingLyricOverlay: MellowFloatingLyricOverlay
+    private lateinit var globalIslandOverlay: MellowGlobalIslandOverlay
+    private var isGlobalIslandEnabled: Boolean = false
+    private var isAppInForeground: Boolean = false
+    private var lastSyncedVivoLyric: String? = null
 
     private var sessionPlayStartElapsedMs: Long = 0L
     private var lastMediaSessionSyncElapsedMs: Long = 0L
@@ -203,6 +211,9 @@ class MellowPlaybackService : MediaBrowserService() {
                     if (hasActiveNowPlaying) {
                         updateMetadata()
                         updatePlaybackState()
+                    }
+                    if (::globalIslandOverlay.isInitialized && globalIslandOverlay.isVisible) {
+                        globalIslandOverlay.updateProgress(resolveCurrentPositionMs(), durationMs)
                     }
                 }
             }
@@ -360,6 +371,10 @@ class MellowPlaybackService : MediaBrowserService() {
                 }
             }
 
+            if (::globalIslandOverlay.isInitialized && globalIslandOverlay.isVisible) {
+                globalIslandOverlay.updateProgress(pos, dur)
+            }
+
             mainHandler.postDelayed(this, PROGRESS_INTERVAL_MS)
         }
     }
@@ -387,6 +402,7 @@ class MellowPlaybackService : MediaBrowserService() {
         ensureNotificationChannel()
         initMediaSession()
         initFloatingLyricOverlay()
+        initGlobalIslandOverlay()
         registerBecomingNoisyReceiver()
         registerAudioDeviceMonitor()
         refreshOutputDeviceProfile()
@@ -452,11 +468,67 @@ class MellowPlaybackService : MediaBrowserService() {
         }
     }
 
+    private fun initGlobalIslandOverlay() {
+        isGlobalIslandEnabled = try {
+            getSharedPreferences(NATIVE_ISLAND_PREFS, Context.MODE_PRIVATE)
+                .getBoolean(KEY_GLOBAL_ISLAND_ENABLED, false)
+        } catch (_: Throwable) {
+            false
+        }
+        globalIslandOverlay = MellowGlobalIslandOverlay(this).apply {
+            onAction = { action ->
+                handleGlobalIslandAction(action)
+            }
+            onSeekTo = { posMs ->
+                seek(posMs)
+                callbackRef?.get()?.onSeekTo(posMs)
+            }
+        }
+    }
+
+    private fun handleGlobalIslandAction(action: String) {
+        when (action) {
+            MellowGlobalIslandOverlay.ACTION_PREV -> dispatchMediaAction("previous")
+            MellowGlobalIslandOverlay.ACTION_TOGGLE_PLAY -> dispatchMediaAction("togglePlay")
+            MellowGlobalIslandOverlay.ACTION_NEXT -> dispatchMediaAction("next")
+            MellowGlobalIslandOverlay.ACTION_OPEN_APP -> launchMainActivityFromOverlay()
+        }
+    }
+
+    private fun launchMainActivityFromOverlay() {
+        try {
+            val launchIntent = packageManager.getLaunchIntentForPackage(packageName)?.apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP
+                )
+            } ?: Intent(this, MainActivity::class.java).apply {
+                action = Intent.ACTION_MAIN
+                addCategory(Intent.CATEGORY_LAUNCHER)
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+            }
+            startActivity(launchIntent)
+        } catch (_: Throwable) {}
+    }
+
     override fun onBind(intent: Intent?): IBinder? {
-        return if (MediaBrowserService.SERVICE_INTERFACE == intent?.action) {
+        val action = intent?.action
+        return if (MediaBrowserService.SERVICE_INTERFACE == action ||
+            ACTION_VIVO_MUSIC_WIDGET_SERVICE == action
+        ) {
             super.onBind(intent)
         } else {
             binder
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.onConfigurationChanged()
         }
     }
 
@@ -548,6 +620,9 @@ class MellowPlaybackService : MediaBrowserService() {
         if (::floatingLyricOverlay.isInitialized) {
             floatingLyricOverlay.destroy()
         }
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.destroy()
+        }
         try {
             if (isForegroundActive) {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -566,6 +641,12 @@ class MellowPlaybackService : MediaBrowserService() {
 
     fun setCallback(callback: ServiceCallback?) {
         callbackRef = if (callback != null) WeakReference(callback) else null
+    }
+
+    fun clearCallback(callback: ServiceCallback) {
+        if (callbackRef?.get() === callback) {
+            callbackRef = null
+        }
     }
 
     fun handleMediaKeyEvent(keyEvent: KeyEvent): Boolean {
@@ -634,6 +715,9 @@ class MellowPlaybackService : MediaBrowserService() {
         if (::floatingLyricOverlay.isInitialized) {
             floatingLyricOverlay.setPlaying(false)
         }
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.setPlaying(false)
+        }
         if (currentDurationMs > 0L) {
             currentPositionMs = currentDurationMs
         }
@@ -655,6 +739,9 @@ class MellowPlaybackService : MediaBrowserService() {
         currentIsPlaying = false
         if (::floatingLyricOverlay.isInitialized) {
             floatingLyricOverlay.setPlaying(false)
+        }
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.setPlaying(false)
         }
         if (hasActiveNowPlaying) {
             syncMediaSessionAndNotification()
@@ -946,6 +1033,9 @@ class MellowPlaybackService : MediaBrowserService() {
         if (::floatingLyricOverlay.isInitialized) {
             floatingLyricOverlay.setPlaying(false)
         }
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.setPlaying(false)
+        }
         callbackRef?.get()?.onPlayingChanged(false)
         if (hasActiveNowPlaying) {
             syncMediaSessionAndNotification()
@@ -958,16 +1048,20 @@ class MellowPlaybackService : MediaBrowserService() {
 
         if (!usingFallbackPlayer) {
             val engine = pcmEngine
-            if (engine != null && isPrepared) {
+            if (engine != null) {
                 requestAudioFocus()
                 acquireWakeLock()
                 engine.setVolume(effectiveOutputVolume())
                 engine.resume()
-                currentIsPlaying = true
-                hasActiveNowPlaying = true
-                callbackRef?.get()?.onPlayingChanged(true)
-                startProgressUpdates()
-                syncMediaSessionAndNotification()
+                if (isPrepared) {
+                    currentIsPlaying = true
+                    hasActiveNowPlaying = true
+                    callbackRef?.get()?.onPlayingChanged(true)
+                    startProgressUpdates()
+                    syncMediaSessionAndNotification()
+                } else if (hasActiveNowPlaying) {
+                    syncMediaSessionAndNotification()
+                }
             }
         } else {
             val mp = fallbackMediaPlayer
@@ -1000,6 +1094,8 @@ class MellowPlaybackService : MediaBrowserService() {
                     callbackRef?.get()?.onPlayingChanged(false)
                     callbackRef?.get()?.onPlaybackError("RESUME_ERROR", e.message ?: "恢复播放失败")
                 }
+            } else if (mp != null && hasActiveNowPlaying) {
+                syncMediaSessionAndNotification()
             }
         }
     }
@@ -1044,6 +1140,9 @@ class MellowPlaybackService : MediaBrowserService() {
                     if (hasActiveNowPlaying) {
                         updatePlaybackState()
                     }
+                    if (::globalIslandOverlay.isInitialized && globalIslandOverlay.isVisible) {
+                        globalIslandOverlay.updateProgress(target, currentDurationMs)
+                    }
                 }
             } else if (isPreparing) {
                 pendingSeekMs = target
@@ -1060,6 +1159,9 @@ class MellowPlaybackService : MediaBrowserService() {
                     callbackRef?.get()?.onPositionChanged(target)
                     if (hasActiveNowPlaying) {
                         updatePlaybackState()
+                    }
+                    if (::globalIslandOverlay.isInitialized && globalIslandOverlay.isVisible) {
+                        globalIslandOverlay.updateProgress(target, currentDurationMs)
                     }
                 } catch (_: Throwable) {}
             } else if (isPreparing) {
@@ -1119,11 +1221,17 @@ class MellowPlaybackService : MediaBrowserService() {
         positionMs: Long,
         isPlaying: Boolean
     ) {
-        val trackIdentityChanged = trackId != currentTrackId
+        val trimmedTitle = title.trim()
+        val nextTitle = if (trimmedTitle.isNotEmpty()) trimmedTitle else currentTitle
+        val nextArtist = artist.trim().ifBlank { "未知歌手" }
+        val trackIdentityChanged =
+            trackId != currentTrackId ||
+                (trimmedTitle.isNotEmpty() && trimmedTitle != currentTitle) ||
+                nextArtist != currentArtist
         val coverChanged = coverUrl != currentCoverUrl
         currentTrackId = trackId
-        if (title.isNotBlank()) currentTitle = title
-        currentArtist = artist.ifBlank { "未知歌手" }
+        currentTitle = nextTitle
+        currentArtist = nextArtist
         currentAlbum = album
 
         if (trackIdentityChanged) {
@@ -1157,6 +1265,10 @@ class MellowPlaybackService : MediaBrowserService() {
             lastLyricLine = ""
             lastFloatingLyricLine = ""
             lastNextLyricLine = ""
+            lastSyncedVivoLyric = null
+            if (::globalIslandOverlay.isInitialized) {
+                globalIslandOverlay.updateLyric("")
+            }
         }
         if (trackIdentityChanged || coverChanged) {
             currentCoverUrl = coverUrl
@@ -1198,6 +1310,12 @@ class MellowPlaybackService : MediaBrowserService() {
                 artist = effectiveArtist
             )
         }
+        if (hasActiveNowPlaying) {
+            updateVivoMediaSessionLyricsExtra()
+        }
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.updateLyric(clean)
+        }
     }
 
     @JvmOverloads
@@ -1238,6 +1356,12 @@ class MellowPlaybackService : MediaBrowserService() {
         }
 
         if (!hasActiveNowPlaying || !contentChanged) return
+
+        val effectiveLyric = lastFloatingLyricLine.ifEmpty { lastLyricLine }
+        updateVivoMediaSessionLyricsExtra()
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.updateLyric(effectiveLyric)
+        }
 
         val btConnected = isBluetoothAudioConnected()
         val supportsTicker = isXiaomiFamily() || isMeizuFamily()
@@ -1318,6 +1442,88 @@ class MellowPlaybackService : MediaBrowserService() {
         floatingLyricOverlay.setPosition(x, y)
     }
 
+    fun setAppInForeground(inForeground: Boolean) {
+        isAppInForeground = inForeground
+        syncGlobalIslandVisibility()
+    }
+
+    fun setGlobalIslandEnabled(enabled: Boolean) {
+        isGlobalIslandEnabled = enabled
+        try {
+            getSharedPreferences(NATIVE_ISLAND_PREFS, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_GLOBAL_ISLAND_ENABLED, enabled)
+                .apply()
+        } catch (_: Throwable) {}
+        syncGlobalIslandVisibility()
+    }
+
+    fun isGlobalIslandEnabled(): Boolean = isGlobalIslandEnabled
+
+    fun isGlobalIslandVisible(): Boolean {
+        return ::globalIslandOverlay.isInitialized && globalIslandOverlay.isVisible
+    }
+
+    fun syncGlobalIslandVisibility() {
+        if (!::globalIslandOverlay.isInitialized) return
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { syncGlobalIslandVisibility() }
+            return
+        }
+        val shouldShow = isGlobalIslandEnabled &&
+            !isAppInForeground &&
+            hasActiveNowPlaying &&
+            globalIslandOverlay.canDrawOverlays()
+        if (shouldShow) {
+            if (!globalIslandOverlay.isVisible) {
+                if (globalIslandOverlay.show()) {
+                    syncGlobalIslandData()
+                }
+            }
+        } else if (globalIslandOverlay.isVisible) {
+            globalIslandOverlay.hide()
+        }
+    }
+
+    private fun syncGlobalIslandData() {
+        if (!::globalIslandOverlay.isInitialized) return
+        val effectiveLyric = lastFloatingLyricLine.ifEmpty { lastLyricLine }.trim()
+        globalIslandOverlay.updateMetadata(
+            title = currentTitle,
+            artist = currentArtist,
+            album = currentAlbum,
+            lyric = effectiveLyric,
+            coverBitmap = resolveEffectiveCoverBitmap(),
+            durationMs = currentDurationMs,
+            positionMs = resolveCurrentPositionMs(),
+            isPlaying = currentIsPlaying
+        )
+    }
+
+    private fun resolveCurrentPositionMs(): Long {
+        var pos = if (isPreparing && pendingSeekMs == null) {
+            0L
+        } else if (isPrepared && currentIsPlaying) {
+            if (!usingFallbackPlayer) {
+                pcmEngine?.getPositionMs()?.coerceAtLeast(0L) ?: currentPositionMs
+            } else {
+                try {
+                    fallbackMediaPlayer?.takeIf { it.isPlaying }?.currentPosition?.toLong()?.coerceAtLeast(0L)
+                        ?: currentPositionMs
+                } catch (_: Throwable) {
+                    currentPositionMs
+                }
+            }
+        } else {
+            currentPositionMs
+        }
+        pos = pos.coerceAtLeast(0L)
+        if (currentDurationMs > 0L && pos > currentDurationMs) {
+            pos = currentDurationMs
+        }
+        return pos
+    }
+
     private fun refreshNotificationIfActive() {
         if (!hasActiveNowPlaying) return
         try {
@@ -1332,9 +1538,15 @@ class MellowPlaybackService : MediaBrowserService() {
         lastLyricLine = ""
         lastFloatingLyricLine = ""
         lastNextLyricLine = ""
+        lastSyncedVivoLyric = null
         if (::floatingLyricOverlay.isInitialized) {
             floatingLyricOverlay.setPlaying(false)
         }
+        if (::globalIslandOverlay.isInitialized) {
+            globalIslandOverlay.setPlaying(false)
+            globalIslandOverlay.hide()
+        }
+        updateVivoMediaSessionLyricsExtra()
         lastMediaSessionSyncElapsedMs = 0L
         lastSyncedSessionPositionMs = -1L
         lastSyncedSessionDurationMs = -1L
@@ -1489,7 +1701,10 @@ class MellowPlaybackService : MediaBrowserService() {
         if (::floatingLyricOverlay.isInitialized) {
             floatingLyricOverlay.setPlaying(currentIsPlaying)
         }
-        if (!hasActiveNowPlaying) return
+        if (!hasActiveNowPlaying) {
+            syncGlobalIslandVisibility()
+            return
+        }
 
         try {
             if (!mediaSession.isActive) {
@@ -1497,6 +1712,9 @@ class MellowPlaybackService : MediaBrowserService() {
             }
             updateMetadata()
             updatePlaybackState()
+            updateVivoMediaSessionLyricsExtra()
+            syncGlobalIslandData()
+            syncGlobalIslandVisibility()
 
             val notification = buildMediaNotification(lyricTicker = lastLyricLine.ifBlank { null })
             if (currentIsPlaying || (isPreparing && wantToPlay)) {
@@ -1555,6 +1773,41 @@ class MellowPlaybackService : MediaBrowserService() {
         val manufacturer = Build.MANUFACTURER?.lowercase(Locale.ROOT) ?: ""
         val brand = Build.BRAND?.lowercase(Locale.ROOT) ?: ""
         return listOf(manufacturer, brand).any { it.contains("meizu") }
+    }
+
+    private fun isVivoFamily(): Boolean {
+        val manufacturer = Build.MANUFACTURER?.lowercase(Locale.ROOT) ?: ""
+        val brand = Build.BRAND?.lowercase(Locale.ROOT) ?: ""
+        if (manufacturer.contains("vivo") || manufacturer.contains("iqoo") ||
+            brand.contains("vivo") || brand.contains("iqoo")
+        ) {
+            return true
+        }
+        return !readSystemProperty("ro.vivo.os.version").isNullOrBlank()
+    }
+
+    @Suppress("PrivateApi")
+    private fun readSystemProperty(key: String): String? {
+        return try {
+            val spClass = Class.forName("android.os.SystemProperties")
+            val getMethod = spClass.getMethod("get", String::class.java, String::class.java)
+            (getMethod.invoke(null, key, "") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun updateVivoMediaSessionLyricsExtra() {
+        if (!isVivoFamily() || !::mediaSession.isInitialized) return
+        val effectiveLyric = lastFloatingLyricLine.ifEmpty { lastLyricLine }.trim()
+        if (effectiveLyric == lastSyncedVivoLyric) return
+        lastSyncedVivoLyric = effectiveLyric
+        try {
+            val extras = Bundle().apply {
+                putString("LYRICS_WHOLE", effectiveLyric)
+            }
+            mediaSession.setExtras(extras)
+        } catch (_: Throwable) {}
     }
 
     private fun isBluetoothAudioConnected(): Boolean {

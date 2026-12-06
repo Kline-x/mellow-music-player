@@ -120,9 +120,11 @@ void main() {
         endpoints.first,
         'https://github.com/Kline-x/mellow-music-player/releases/latest/download/version_manifest.json',
       );
-      expect(endpoints.any((u) => u.contains('gh-proxy.com')), isTrue);
+      expect(endpoints.any((u) => u.contains('edgeone.gh-proxy.org')), isTrue);
+      expect(endpoints.any((u) => u.contains('cdn.gh-proxy.org')), isTrue);
       expect(endpoints.any((u) => u.contains('gh-proxy.org')), isTrue);
-      expect(endpoints.any((u) => u.contains('hk.gh-proxy.org')), isTrue);
+      expect(endpoints.any((u) => u.contains('gh-proxy.com')), isTrue);
+      expect(endpoints.any((u) => u.contains('hk.gh-proxy.org')), isFalse);
       expect(endpoints.any((u) => u.contains('raw.githubusercontent.com')), isTrue);
 
       const originalUrl =
@@ -130,9 +132,10 @@ void main() {
       final candidates =
           VersionCheckService.buildAcceleratedDownloadUrls(originalUrl);
       expect(candidates.first, originalUrl);
-      expect(candidates.any((u) => u.contains('gh-proxy.com')), isTrue);
+      expect(candidates.any((u) => u.contains('edgeone.gh-proxy.org')), isTrue);
+      expect(candidates.any((u) => u.contains('cdn.gh-proxy.org')), isTrue);
       expect(candidates.any((u) => u.contains('gh-proxy.org')), isTrue);
-      expect(candidates.any((u) => u.contains('hk.gh-proxy.org')), isTrue);
+      expect(candidates.any((u) => u.contains('hk.gh-proxy.org')), isFalse);
     });
 
     test('sanitizeVersionTag 严防命令注入与路径穿越字符', () {

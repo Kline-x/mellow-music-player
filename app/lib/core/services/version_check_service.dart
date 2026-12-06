@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -177,6 +178,25 @@ class VersionCheckService {
 
   bool get hasActiveDownload => activeDownload.value != null;
 
+  Object? _lastDownloadError;
+  bool _lastDownloadCancelled = false;
+  int? _lastDownloadVersionCode;
+
+  /// 最近一次后台下载或安装调度失败的异常对象（成功或取消时为 null）
+  Object? get lastDownloadError => _lastDownloadError;
+
+  /// 最近一次后台下载是否因取消而中止
+  bool get lastDownloadCancelled => _lastDownloadCancelled;
+
+  /// 最近一次启动下载或安装会话的目标版本号
+  int? get lastDownloadVersionCode => _lastDownloadVersionCode;
+
+  /// 清空最近一次下载/安装错误与取消状态
+  void clearLastDownloadError() {
+    _lastDownloadError = null;
+    _lastDownloadCancelled = false;
+  }
+
   @visibleForTesting
   Future<void> Function()? exitProcessHookForTest;
 
@@ -185,6 +205,18 @@ class VersionCheckService {
 
   @visibleForTesting
   int minDownloadBytesPerSecForTest = 4 * 1024;
+
+  @visibleForTesting
+  Duration chunkStallTimeoutForTest = const Duration(seconds: 4);
+
+  @visibleForTesting
+  int chunkMinBytesPerSecForTest = 128 * 1024;
+
+  @visibleForTesting
+  int multipartMinBytesForTest = 2 * 1024 * 1024;
+
+  @visibleForTesting
+  int multipartWorkersForTest = 4;
 
   MethodChannel _installerChannel =
       const MethodChannel('com.kline.mellow_music/app_installer');
@@ -270,12 +302,29 @@ class VersionCheckService {
 
   static const String appRepo = 'Kline-x/mellow-music-player';
 
-  /// 第三方反代镜像列表（仅作为官方源直连失败时的后置备选，且产物受强 SHA256 校验保护）
+  /// 第三方高速反代镜像列表（移除失效节点，受 64 位 SHA256 校验保护）
   static const List<String> gitHubProxyMirrors = [
-    'https://gh-proxy.com/',
+    'https://edgeone.gh-proxy.org/',
+    'https://cdn.gh-proxy.org/',
     'https://gh-proxy.org/',
-    'https://hk.gh-proxy.org/',
+    'https://cors.isteed.cc/',
+    'https://gh.chjina.com/',
+    'https://gh-proxy.com/',
   ];
+
+  static const List<String> _legacyProxyPrefixes = [
+    'https://hk.gh-proxy.org/',
+    'https://ghproxy.net/',
+    'https://ghfast.top/',
+  ];
+
+  static final RegExp _sha256HexPattern = RegExp(r'^[0-9a-fA-F]{64}$');
+  static final RegExp _contentRangePattern = RegExp(
+    r'bytes\s+(?:(\d+)-(\d+)|\*)/(\d+)',
+    caseSensitive: false,
+  );
+  static const int _probeTargetBytes = 256 * 1024;
+  static const double _probeFastEarlyStopBps = 1.5 * 1024 * 1024;
 
   /// 净化版本号字符串，仅保留安全字符 `[a-zA-Z0-9._+-]` 防止路径穿越或命令注入
   static String sanitizeVersionTag(String rawVersion) {
@@ -283,11 +332,11 @@ class VersionCheckService {
     return cleaned.isEmpty ? '0.0.0' : cleaned;
   }
 
-  /// 生成候选下载列表：优先官方直连 URL，第三方反代置于后续备选
+  /// 生成候选下载列表：优先官方直连 URL，高速反代置于后续备选
   static List<String> buildAcceleratedDownloadUrls(String? originalUrl) {
     if (originalUrl == null || originalUrl.trim().isEmpty) return [];
     var cleanUrl = originalUrl.trim();
-    for (final mirror in gitHubProxyMirrors) {
+    for (final mirror in [...gitHubProxyMirrors, ..._legacyProxyPrefixes]) {
       if (cleanUrl.startsWith(mirror)) {
         cleanUrl = cleanUrl.substring(mirror.length);
         break;
@@ -304,64 +353,272 @@ class VersionCheckService {
     return result.toSet().toList();
   }
 
-  /// 对候选下载节点并发轻量测速探测（带 Range: bytes=0-0 的轻量 GET 探针，复用共享 Dio）
+  /// 为当前宿主平台生成去重后的完整候选下载地址列表
+  List<String> buildDownloadCandidateUrls(AppVersionInfo info) {
+    final platformInfo = resolvePlatformInfo(info);
+    return <String>{
+      ...buildAcceleratedDownloadUrls(platformInfo?.downloadUrl),
+      ...buildAcceleratedDownloadUrls(platformInfo?.backupUrl),
+      if (platformInfo == null) ...buildAcceleratedDownloadUrls(info.downloadUrl),
+    }.toList();
+  }
+
+  /// 并发探测候选 URL（Range: bytes=0-262143，最高读取 256KB 后立即主动断流），
+  /// 按真实吞吐率降序排列，并在已有源 >= 1.5MB/s 时留 120ms 窗口极速早停。
   static Future<List<String>> raceCandidateUrls(
     List<String> urls, {
     Duration timeout = const Duration(milliseconds: 1500),
+    CancelToken? cancelToken,
   }) async {
     if (urls.length <= 1) return urls;
-    final results = <String, int>{};
+    final probe = await VersionCheckService()._probeCandidateUrls(
+      urls,
+      timeout: timeout,
+      cancelToken: cancelToken,
+    );
+    return probe.sortedUrls;
+  }
+
+  /// 浏览器下载前置测速：在 2000ms 总预算内选出最快可达直链，全失败回退 backupUrl ?? downloadUrl
+  Future<String> resolveFastestBrowserDownloadUrl(AppVersionInfo info) async {
+    final platformInfo = resolvePlatformInfo(info);
+    final backup = platformInfo?.backupUrl?.trim();
+    final direct = platformInfo?.downloadUrl?.trim();
+    final fallback = (backup != null && backup.isNotEmpty)
+        ? backup
+        : ((direct != null && direct.isNotEmpty) ? direct : info.downloadUrl);
+
+    final candidates = buildDownloadCandidateUrls(info);
+    if (candidates.isEmpty) return fallback;
+    try {
+      final probe = await _probeCandidateUrls(
+        candidates,
+        timeout: const Duration(milliseconds: 2000),
+      );
+      if (probe.succeededUrls.isNotEmpty) {
+        return probe.succeededUrls.first;
+      }
+    } catch (_) {}
+    return fallback;
+  }
+
+  Future<_CandidateProbeReport> _probeCandidateUrls(
+    List<String> urls, {
+    Duration timeout = const Duration(milliseconds: 1500),
+    CancelToken? cancelToken,
+  }) async {
+    if (urls.isEmpty) {
+      return const _CandidateProbeReport(
+        sortedUrls: [],
+        succeededUrls: [],
+        metrics: {},
+      );
+    }
+
     final originalIndex = <String, int>{
       for (int i = 0; i < urls.length; i++) urls[i]: i,
     };
-    final futures = <Future<void>>[];
-    final probeDio = VersionCheckService()._dio;
+    final metrics = <String, _ProbeCandidateMetrics>{};
+    final tokens = <CancelToken>[];
+    final completer = Completer<void>();
+    var remaining = urls.length;
+    Timer? earlyStopTimer;
+    var earlyStopTriggered = false;
+
+    void cancelAllRemaining(String reason) {
+      earlyStopTimer?.cancel();
+      earlyStopTimer = null;
+      for (final t in tokens) {
+        if (!t.isCancelled) {
+          t.cancel(reason);
+        }
+      }
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+
+    if (cancelToken != null) {
+      if (cancelToken.isCancelled) {
+        return _CandidateProbeReport(
+          sortedUrls: urls,
+          succeededUrls: const [],
+          metrics: const {},
+        );
+      }
+      unawaited(cancelToken.whenCancel.then((_) {
+        cancelAllRemaining('上级取消测速');
+      }));
+    }
 
     for (final url in urls) {
-      futures.add(() async {
-        final cancelToken = CancelToken();
+      final childToken = CancelToken();
+      tokens.add(childToken);
+
+      unawaited(() async {
         final sw = Stopwatch()..start();
+        StreamSubscription<List<int>>? sub;
+        Timer? sampleTimeoutTimer;
+        var bytesReceived = 0;
+        var supportsRange206 = false;
+        int? totalBytes;
+        var streamClosed = false;
+
         try {
-          final res = await probeDio.get<ResponseBody>(
+          final res = await _dio.get<ResponseBody>(
             url,
-            cancelToken: cancelToken,
+            cancelToken: childToken,
             options: Options(
               responseType: ResponseType.stream,
               sendTimeout: timeout,
               receiveTimeout: timeout,
-              headers: const {'Range': 'bytes=0-0'},
+              headers: const {'Range': 'bytes=0-262143'},
               validateStatus: (status) =>
                   status != null && status >= 200 && status < 400,
             ),
           );
-          if (res.statusCode == 200 || res.statusCode == 206) {
+
+          final status = res.statusCode ?? 0;
+          if ((status == 200 || status == 206) &&
+              !childToken.isCancelled &&
+              !completer.isCompleted) {
+            supportsRange206 = status == 206;
+            if (supportsRange206) {
+              final contentRange = res.headers.value('content-range');
+              if (contentRange != null) {
+                final match = _contentRangePattern.firstMatch(contentRange);
+                if (match != null) {
+                  totalBytes = int.tryParse(match.group(3)!);
+                }
+              }
+            } else {
+              final contentLen = res.headers.value(Headers.contentLengthHeader);
+              if (contentLen != null) {
+                totalBytes = int.tryParse(contentLen.trim());
+              }
+            }
+
             final stream = res.data?.stream;
             if (stream != null) {
-              await stream.take(1).drain<void>().timeout(timeout);
+              final streamDone = Completer<void>();
+
+              Future<void> finishStream() async {
+                if (streamClosed) return;
+                streamClosed = true;
+                sampleTimeoutTimer?.cancel();
+                sampleTimeoutTimer = null;
+                try {
+                  await sub?.cancel();
+                } catch (_) {}
+                if (!childToken.isCancelled) {
+                  childToken.cancel('采样完成断开探测流');
+                }
+                if (!streamDone.isCompleted) {
+                  streamDone.complete();
+                }
+              }
+
+              final elapsedSinceReq = sw.elapsedMilliseconds;
+              final remainingSampleMs =
+                  math.max(100, timeout.inMilliseconds - elapsedSinceReq);
+              sampleTimeoutTimer = Timer(
+                Duration(milliseconds: remainingSampleMs),
+                () {
+                  unawaited(finishStream());
+                },
+              );
+
+              sub = stream.listen(
+                (chunk) {
+                  if (streamClosed) return;
+                  bytesReceived += chunk.length;
+                  if (bytesReceived >= _probeTargetBytes) {
+                    unawaited(finishStream());
+                  }
+                },
+                onError: (_) {
+                  unawaited(finishStream());
+                },
+                onDone: () {
+                  unawaited(finishStream());
+                },
+                cancelOnError: true,
+              );
+
+              await streamDone.future;
             }
-            results[url] = sw.elapsedMilliseconds;
+
+            if (bytesReceived > 0) {
+              final elapsedMs = math.max(sw.elapsedMilliseconds, 1);
+              final bps = bytesReceived / (elapsedMs / 1000.0);
+              metrics[url] = _ProbeCandidateMetrics(
+                url: url,
+                bytesReceived: bytesReceived,
+                elapsedMs: elapsedMs,
+                throughputBps: bps,
+                supportsRange206: supportsRange206,
+                totalBytes: totalBytes,
+              );
+
+              if (!earlyStopTriggered &&
+                  bps >= _probeFastEarlyStopBps &&
+                  remaining > 1) {
+                earlyStopTriggered = true;
+                earlyStopTimer ??= Timer(
+                  const Duration(milliseconds: 120),
+                  () => cancelAllRemaining('命中高速源极速早停'),
+                );
+              }
+            }
           }
         } catch (_) {
         } finally {
-          if (!cancelToken.isCancelled) {
-            cancelToken.cancel('测速探针完成');
+          sampleTimeoutTimer?.cancel();
+          if (!streamClosed) {
+            try {
+              await sub?.cancel();
+            } catch (_) {}
+          }
+          if (!childToken.isCancelled) {
+            childToken.cancel('测速探针结束');
+          }
+          remaining--;
+          if (remaining <= 0 && !completer.isCompleted) {
+            earlyStopTimer?.cancel();
+            completer.complete();
           }
         }
       }());
     }
 
-    await Future.wait(futures);
-    if (results.isEmpty) return urls;
+    await completer.future;
 
-    final sorted = urls.toList()
+    if (metrics.isEmpty) {
+      return _CandidateProbeReport(
+        sortedUrls: urls,
+        succeededUrls: const [],
+        metrics: const {},
+      );
+    }
+
+    final succeededUrls = metrics.keys.toList()
       ..sort((a, b) {
-        final tA = results[a] ?? 999999;
-        final tB = results[b] ?? 999999;
-        final cmp = tA.compareTo(tB);
-        if (cmp != 0) return cmp;
+        final mA = metrics[a]!;
+        final mB = metrics[b]!;
+        final bpsCmp = mB.throughputBps.compareTo(mA.throughputBps);
+        if (bpsCmp != 0) return bpsCmp;
+        final timeCmp = mA.elapsedMs.compareTo(mB.elapsedMs);
+        if (timeCmp != 0) return timeCmp;
         return (originalIndex[a] ?? 0).compareTo(originalIndex[b] ?? 0);
       });
-    return sorted;
+
+    final failedUrls = urls.where((u) => !metrics.containsKey(u)).toList();
+    final sortedUrls = [...succeededUrls, ...failedUrls];
+    return _CandidateProbeReport(
+      sortedUrls: sortedUrls,
+      succeededUrls: succeededUrls,
+      metrics: Map.unmodifiable(metrics),
+    );
   }
 
   /// 将平台 versionCode 规范化为真实基准构建号 (过滤 Android split-per-abi 自动附加的 1000 * ABI)
@@ -441,18 +698,18 @@ class VersionCheckService {
     return remoteNormCode > localNormCode;
   }
 
-  /// 远程清单探测地址（首选官方 Release 最新已签发资产清单及其存活加速镜像，分支主清单作为末位兜底）
+  /// 远程清单探测地址（首选官方 Release 最新已签发资产清单及其高速加速镜像，分支主清单作为兜底）
   static List<String> get manifestEndpoints => [
         'https://github.com/$appRepo/releases/latest/download/version_manifest.json',
-        'https://gh-proxy.com/https://github.com/$appRepo/releases/latest/download/version_manifest.json',
-        'https://gh-proxy.org/https://github.com/$appRepo/releases/latest/download/version_manifest.json',
-        'https://hk.gh-proxy.org/https://github.com/$appRepo/releases/latest/download/version_manifest.json',
-        'https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
+        for (final mirror in gitHubProxyMirrors)
+          '${mirror}https://github.com/$appRepo/releases/latest/download/version_manifest.json',
         'https://cdn.jsdelivr.net/gh/$appRepo@main/version_manifest.json',
-        'https://gh-proxy.com/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
+        'https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
+        'https://edgeone.gh-proxy.org/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
+        'https://cdn.gh-proxy.org/https://raw.githubusercontent.com/$appRepo/main/version_manifest.json',
       ];
 
-  /// 检查是否有最新版本
+  /// 检查是否有最新版本（多端点并发竞速，首个返回合法完整清单者立即胜出并取消其余请求）
   Future<AppVersionInfo?> checkLatestVersion({
     String? customEndpoint,
     bool forceMock = false,
@@ -466,73 +723,160 @@ class VersionCheckService {
     final endpoints = customEndpoint != null
         ? [customEndpoint, ...manifestEndpoints]
         : manifestEndpoints;
+    if (endpoints.isEmpty) return null;
 
-    bool networkSuccess = false;
-    for (final endpoint in endpoints) {
-      try {
-        final uri = Uri.parse(endpoint);
-        final queryParams = Map<String, String>.from(uri.queryParameters);
-        queryParams['_t'] = DateTime.now().millisecondsSinceEpoch.toString();
-        final requestUrl = uri.replace(queryParameters: queryParams).toString();
+    final tokens = <CancelToken>[];
+    final completer = Completer<AppVersionInfo?>();
+    var remaining = endpoints.length;
+    var anyNetworkSuccess = false;
+    var anyValidDecision = false;
 
-        final res = await _dio.get<dynamic>(
-          requestUrl,
-          options: Options(
-            sendTimeout: const Duration(milliseconds: 3000),
-            receiveTimeout: const Duration(milliseconds: 4000),
-            headers: {
-              'Cache-Control': 'no-cache, no-store, must-revalidate',
-              'Pragma': 'no-cache',
-            },
-          ),
-        );
-
-        if (res.statusCode == 200 && res.data != null) {
-          Map<String, dynamic>? jsonMap;
-          if (res.data is Map<String, dynamic>) {
-            jsonMap = res.data as Map<String, dynamic>;
-          } else if (res.data is Map) {
-            jsonMap = Map<String, dynamic>.from(res.data as Map);
-          } else if (res.data is String) {
-            final decoded = jsonDecode((res.data as String).trim());
-            if (decoded is Map<String, dynamic>) {
-              jsonMap = decoded;
-            } else if (decoded is Map) {
-              jsonMap = Map<String, dynamic>.from(decoded);
-            }
-          }
-
-          if (jsonMap != null) {
-            networkSuccess = true;
-            final info = AppVersionInfo.fromJson(jsonMap);
-            final platformInfo = _resolvePlatformInfo(info);
-            final platformSha = platformInfo?.sha256?.trim() ?? '';
-            final requiresSha = platformInfo != null &&
-                platformInfo.installMode != 'app_store' &&
-                !allowEmptySha256ForTest;
-            if (requiresSha && platformSha.isEmpty) {
-              debugPrint(
-                '[VersionCheckService] 节点 $endpoint 返回占位草稿清单（当前平台 sha256 为空），跳过并探测下一节点',
-              );
-              continue;
-            }
-            if (isNewerVersion(info)) {
-              return info;
-            } else {
-              return null; // 已经是最新版
-            }
-          }
+    void cancelOtherRequests(CancelToken winner) {
+      for (final t in tokens) {
+        if (!identical(t, winner) && !t.isCancelled) {
+          t.cancel('已从最快有效端点获取正式版本清单');
         }
-      } catch (e) {
-        debugPrint('[VersionCheckService] 节点 $endpoint 探测未响应: $e');
       }
     }
 
-    if (!networkSuccess) {
-      throw Exception('网络连接超时，无法连接至更新服务器');
+    for (final endpoint in endpoints) {
+      final token = CancelToken();
+      tokens.add(token);
+
+      unawaited(() async {
+        try {
+          if (token.isCancelled || completer.isCompleted) return;
+          final uri = Uri.parse(endpoint);
+          final queryParams = Map<String, String>.from(uri.queryParameters);
+          queryParams['_t'] = DateTime.now().millisecondsSinceEpoch.toString();
+          final requestUrl = uri.replace(queryParameters: queryParams).toString();
+
+          final res = await _dio.get<dynamic>(
+            requestUrl,
+            cancelToken: token,
+            options: Options(
+              sendTimeout: const Duration(milliseconds: 3000),
+              receiveTimeout: const Duration(milliseconds: 4000),
+              headers: {
+                'Cache-Control': 'no-cache, no-store, must-revalidate',
+                'Pragma': 'no-cache',
+              },
+            ),
+          );
+
+          if (token.isCancelled || completer.isCompleted) return;
+
+          if (res.statusCode == 200 && res.data != null) {
+            Map<String, dynamic>? jsonMap;
+            if (res.data is Map<String, dynamic>) {
+              jsonMap = res.data as Map<String, dynamic>;
+            } else if (res.data is Map) {
+              jsonMap = Map<String, dynamic>.from(res.data as Map);
+            } else if (res.data is String) {
+              final decoded = jsonDecode((res.data as String).trim());
+              if (decoded is Map<String, dynamic>) {
+                jsonMap = decoded;
+              } else if (decoded is Map) {
+                jsonMap = Map<String, dynamic>.from(decoded);
+              }
+            }
+
+            if (jsonMap != null) {
+              anyNetworkSuccess = true;
+              final info = AppVersionInfo.fromJson(jsonMap);
+              final platformInfo = resolvePlatformInfo(info);
+              final platformSha = platformInfo?.sha256?.trim() ?? '';
+              final requiresSha = platformInfo != null &&
+                  platformInfo.installMode != 'app_store' &&
+                  !allowEmptySha256ForTest;
+              final hasValidSha = _sha256HexPattern.hasMatch(platformSha);
+
+              // 草稿或 SHA256 非法的清单绝不打断其余并发端点，直接跳过继续等待正式节点
+              if (requiresSha && !hasValidSha) {
+                debugPrint(
+                  '[VersionCheckService] 节点 $endpoint 返回占位或非法摘要清单（sha256="${platformSha.isEmpty ? '空' : '格式错误'}"），等待其余节点',
+                );
+                return;
+              }
+
+              if (!completer.isCompleted) {
+                anyValidDecision = true;
+                cancelOtherRequests(token);
+                completer.complete(isNewerVersion(info) ? info : null);
+              }
+            }
+          }
+        } catch (e) {
+          if (!token.isCancelled) {
+            debugPrint('[VersionCheckService] 节点 $endpoint 探测未响应: $e');
+          }
+        } finally {
+          remaining--;
+          if (remaining <= 0 && !completer.isCompleted) {
+            if (!anyNetworkSuccess && !anyValidDecision) {
+              completer.completeError(Exception('网络连接超时，无法连接至更新服务器'));
+            } else {
+              completer.complete(null);
+            }
+          }
+        }
+      }());
     }
 
-    return null;
+    return completer.future;
+  }
+
+  static final Object _sessionTokenZoneKey = Object();
+
+  /// 统一管理「下载校验 + 安装器拉起」完整会话生命周期（支持嵌套复用、同版本防重入及异常终态精准归档）
+  Future<T> _withDownloadSession<T>(
+    AppVersionInfo info,
+    CancelToken? cancelToken,
+    Future<T> Function(CancelToken sessionToken) body,
+  ) async {
+    final zoneToken = Zone.current[_sessionTokenZoneKey];
+    final currentActive = activeDownload.value;
+    if (zoneToken is CancelToken &&
+        currentActive != null &&
+        identical(currentActive.cancelToken, zoneToken)) {
+      return await body(zoneToken);
+    }
+
+    if (currentActive != null &&
+        currentActive.info.versionCode == info.versionCode) {
+      throw StateError('相同版本的更新包正在下载中');
+    }
+
+    _lastDownloadVersionCode = info.versionCode;
+    _lastDownloadError = null;
+    _lastDownloadCancelled = false;
+    final token = cancelToken ?? CancelToken();
+    activeDownload.value = ActiveDownload(info: info, cancelToken: token);
+
+    try {
+      final result = await runZoned(
+        () => body(token),
+        zoneValues: {_sessionTokenZoneKey: token},
+      );
+      _lastDownloadError = null;
+      _lastDownloadCancelled = false;
+      return result;
+    } catch (e) {
+      final cancelled = token.isCancelled ||
+          (e is DioException && e.type == DioExceptionType.cancel);
+      if (cancelled) {
+        _lastDownloadCancelled = true;
+        _lastDownloadError = null;
+      } else {
+        _lastDownloadCancelled = false;
+        _lastDownloadError = e;
+      }
+      rethrow;
+    } finally {
+      if (identical(activeDownload.value?.cancelToken, token)) {
+        activeDownload.value = null;
+      }
+    }
   }
 
   /// 跨平台执行下载、校验与安装升级
@@ -546,34 +890,46 @@ class VersionCheckService {
     }
 
     if (isAndroidPlatform) {
-      await _downloadAndInstallAndroidApk(
+      await _withDownloadSession<void>(
         info,
-        onProgress: onProgress,
-        cancelToken: cancelToken,
+        cancelToken,
+        (sessionToken) => _downloadAndInstallAndroidApk(
+          info,
+          onProgress: onProgress,
+          cancelToken: sessionToken,
+        ),
       );
       return;
     }
 
     if (isWindowsPlatform) {
-      await _downloadAndExecuteWindowsInstaller(
+      await _withDownloadSession<void>(
         info,
-        onProgress: onProgress,
-        cancelToken: cancelToken,
+        cancelToken,
+        (sessionToken) => _downloadAndExecuteWindowsInstaller(
+          info,
+          onProgress: onProgress,
+          cancelToken: sessionToken,
+        ),
       );
       return;
     }
 
     if (isMacOsPlatform) {
-      await _downloadAndOpenMacInstaller(
+      await _withDownloadSession<void>(
         info,
-        onProgress: onProgress,
-        cancelToken: cancelToken,
+        cancelToken,
+        (sessionToken) => _downloadAndOpenMacInstaller(
+          info,
+          onProgress: onProgress,
+          cancelToken: sessionToken,
+        ),
       );
       return;
     }
 
-    if (isIosPlatform || _resolvePlatformInfo(info)?.installMode == 'browser') {
-      final platformInfo = _resolvePlatformInfo(info);
+    if (isIosPlatform || resolvePlatformInfo(info)?.installMode == 'browser') {
+      final platformInfo = resolvePlatformInfo(info);
       final targetUrl =
           platformInfo?.storeUrl ?? platformInfo?.downloadUrl ?? info.downloadUrl;
       final opened = await openReleaseInBrowser(url: targetUrl);
@@ -585,10 +941,14 @@ class VersionCheckService {
     }
 
     if (Platform.isLinux) {
-      await _downloadAndOpenLinuxPackage(
+      await _withDownloadSession<void>(
         info,
-        onProgress: onProgress,
-        cancelToken: cancelToken,
+        cancelToken,
+        (sessionToken) => _downloadAndOpenLinuxPackage(
+          info,
+          onProgress: onProgress,
+          cancelToken: sessionToken,
+        ),
       );
       return;
     }
@@ -601,7 +961,7 @@ class VersionCheckService {
     AppVersionInfo? info,
     String? url,
   }) async {
-    final platformInfo = info != null ? _resolvePlatformInfo(info) : null;
+    final platformInfo = info != null ? resolvePlatformInfo(info) : null;
     final rawTarget = (url != null && url.trim().isNotEmpty)
         ? url.trim()
         : (platformInfo?.storeUrl ??
@@ -649,15 +1009,27 @@ class VersionCheckService {
     required void Function(double progress, [String? speedText]) onProgress,
     CancelToken? cancelToken,
   }) async {
-    final safeVersion = sanitizeVersionTag(info.versionName);
-    final saveFile = await _downloadVerifiedPackage(
-      info,
-      fileName: 'mellow_music_v$safeVersion.apk',
-      onProgress: onProgress,
-      cancelToken: cancelToken,
-    );
-    await _installerChannel.invokeMethod('installApk', {
-      'filePath': saveFile.path,
+    await _withDownloadSession<void>(info, cancelToken, (sessionToken) async {
+      final safeVersion = sanitizeVersionTag(info.versionName);
+      final saveFile = await _downloadVerifiedPackage(
+        info,
+        fileName: 'mellow_music_v$safeVersion.apk',
+        onProgress: onProgress,
+        cancelToken: sessionToken,
+      );
+      if (sessionToken.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: saveFile.path),
+          reason: '安装已取消',
+        );
+      }
+      activeDownload.value = activeDownload.value?.copyWith(
+        progress: 1.0,
+        speedText: '正在唤起安装程序...',
+      );
+      await _installerChannel.invokeMethod('installApk', {
+        'filePath': saveFile.path,
+      });
     });
   }
 
@@ -666,25 +1038,37 @@ class VersionCheckService {
     required void Function(double progress, [String? speedText]) onProgress,
     CancelToken? cancelToken,
   }) async {
-    final safeVersion = sanitizeVersionTag(info.versionName);
-    final saveFile = await _downloadVerifiedPackage(
-      info,
-      fileName: 'mellow_music_setup_v$safeVersion.exe',
-      onProgress: onProgress,
-      cancelToken: cancelToken,
-    );
-    final launched = await _installerChannel.invokeMethod<dynamic>(
-      'launchInstaller',
-      {'filePath': saveFile.path},
-    );
-    if (launched == true) {
-      await _prepareExitForWindowsInstaller();
-      return;
-    }
-    throw PlatformException(
-      code: 'INSTALL_CANCELLED',
-      message: '您已取消安装授权，可随时重试或通过浏览器下载安装包',
-    );
+    await _withDownloadSession<void>(info, cancelToken, (sessionToken) async {
+      final safeVersion = sanitizeVersionTag(info.versionName);
+      final saveFile = await _downloadVerifiedPackage(
+        info,
+        fileName: 'mellow_music_setup_v$safeVersion.exe',
+        onProgress: onProgress,
+        cancelToken: sessionToken,
+      );
+      if (sessionToken.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: saveFile.path),
+          reason: '安装已取消',
+        );
+      }
+      activeDownload.value = activeDownload.value?.copyWith(
+        progress: 1.0,
+        speedText: '正在唤起安装程序...',
+      );
+      final launched = await _installerChannel.invokeMethod<dynamic>(
+        'launchInstaller',
+        {'filePath': saveFile.path},
+      );
+      if (launched == true) {
+        await _prepareExitForWindowsInstaller();
+        return;
+      }
+      throw PlatformException(
+        code: 'INSTALL_CANCELLED',
+        message: '您已取消安装授权，可随时重试或通过浏览器下载安装包',
+      );
+    });
   }
 
   /// 主动请求退出当前应用（供 Windows 安装器或 macOS 拖拽覆盖后释放文件锁复用）
@@ -729,20 +1113,39 @@ class VersionCheckService {
     required void Function(double progress, [String? speedText]) onProgress,
     CancelToken? cancelToken,
   }) async {
-    final safeVersion = sanitizeVersionTag(info.versionName);
-    final saveFile = await _downloadVerifiedPackage(
-      info,
-      fileName: 'mellow_music_v$safeVersion.dmg',
-      onProgress: onProgress,
-      cancelToken: cancelToken,
-    );
+    await _withDownloadSession<void>(info, cancelToken, (sessionToken) async {
+      final safeVersion = sanitizeVersionTag(info.versionName);
+      final saveFile = await _downloadVerifiedPackage(
+        info,
+        fileName: 'mellow_music_v$safeVersion.dmg',
+        onProgress: onProgress,
+        cancelToken: sessionToken,
+      );
+      if (sessionToken.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: saveFile.path),
+          reason: '安装已取消',
+        );
+      }
+      activeDownload.value = activeDownload.value?.copyWith(
+        progress: 1.0,
+        speedText: '正在唤起安装程序...',
+      );
 
-    try {
-      await _windowChannel.invokeMethod('openFile', {'path': saveFile.path});
-    } catch (e) {
-      debugPrint('[VersionCheckService] macOS window channel openFile 回退: $e');
-      await Process.run('open', [saveFile.path], runInShell: false);
-    }
+      try {
+        await _windowChannel.invokeMethod('openFile', {'path': saveFile.path});
+      } catch (e) {
+        debugPrint('[VersionCheckService] macOS window channel openFile 回退: $e');
+        final proc =
+            await Process.run('open', [saveFile.path], runInShell: false);
+        if (proc.exitCode != 0) {
+          final stderrText = proc.stderr?.toString().trim() ?? '';
+          throw Exception(
+            '打开 macOS 安装包失败 (exit=${proc.exitCode})${stderrText.isNotEmpty ? ': $stderrText' : ''}',
+          );
+        }
+      }
+    });
   }
 
   Future<void> _downloadAndOpenLinuxPackage(
@@ -750,17 +1153,37 @@ class VersionCheckService {
     required void Function(double progress, [String? speedText]) onProgress,
     CancelToken? cancelToken,
   }) async {
-    final safeVersion = sanitizeVersionTag(info.versionName);
-    final saveFile = await _downloadVerifiedPackage(
-      info,
-      fileName: 'mellow_music_v$safeVersion.deb',
-      onProgress: onProgress,
-      cancelToken: cancelToken,
-    );
-    await Process.run('xdg-open', [saveFile.path], runInShell: false);
+    await _withDownloadSession<void>(info, cancelToken, (sessionToken) async {
+      final safeVersion = sanitizeVersionTag(info.versionName);
+      final saveFile = await _downloadVerifiedPackage(
+        info,
+        fileName: 'mellow_music_v$safeVersion.deb',
+        onProgress: onProgress,
+        cancelToken: sessionToken,
+      );
+      if (sessionToken.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: saveFile.path),
+          reason: '安装已取消',
+        );
+      }
+      activeDownload.value = activeDownload.value?.copyWith(
+        progress: 1.0,
+        speedText: '正在唤起安装程序...',
+      );
+      final proc =
+          await Process.run('xdg-open', [saveFile.path], runInShell: false);
+      if (proc.exitCode != 0) {
+        final stderrText = proc.stderr?.toString().trim() ?? '';
+        throw Exception(
+          '打开 Linux 安装包失败 (exit=${proc.exitCode})${stderrText.isNotEmpty ? ': $stderrText' : ''}',
+        );
+      }
+    });
   }
 
-  PlatformUpdateInfo? _resolvePlatformInfo(AppVersionInfo info) {
+  /// 获取当前宿主平台的升级包配置（兼容单元测试平台覆写）
+  PlatformUpdateInfo? resolvePlatformInfo(AppVersionInfo info) {
     if (isAndroidOverride) return info.platforms['android'];
     if (isMacOsOverride) return info.platforms['macos'];
     if (isWindowsOverride) return info.platforms['windows'];
@@ -768,48 +1191,43 @@ class VersionCheckService {
     return info.currentPlatformInfo;
   }
 
-  /// 统一安全流式下载与校验核心（带并发锁、本地已校验包 0 流量缓存命中、无 Content-Length 进度反馈及强 SHA256 校验）
+  /// 统一安全分片/流式下载与校验核心：
+  /// 1. 优先命中本地已通过 SHA256 校验的安装包 0 流量秒装；
+  /// 2. 256KB 带宽探针优选测速；
+  /// 3. >= 2MB 且支持 206 Range 时启用 4 路并发分片下载 + `.part` 断点续传 + 慢分片动态漂移；
+  /// 4. 小包或不支持 206 时降级增强单流 `.part` 下载；
+  /// 5. 全部通过 64 位 SHA256 铁闸校验后原子提交。
   Future<File> _downloadVerifiedPackage(
     AppVersionInfo info, {
     required String fileName,
     required void Function(double progress, [String? speedText]) onProgress,
     CancelToken? cancelToken,
   }) async {
-    final running = activeDownload.value;
-    if (running != null && running.info.versionCode == info.versionCode) {
-      throw StateError('相同版本的更新包正在下载中');
-    }
-
-    final token = cancelToken ?? CancelToken();
-    activeDownload.value = ActiveDownload(info: info, cancelToken: token);
-
-    try {
+    return _withDownloadSession<File>(info, cancelToken, (token) async {
       final tempDir = downloadDirectoryOverride ?? await getTemporaryDirectory();
       final saveFile = File(p.join(tempDir.path, fileName));
-      final platformInfo = _resolvePlatformInfo(info);
+      final partFile = File('${saveFile.path}.part');
+      final metaFile = File('${saveFile.path}.part.meta');
+      final platformInfo = resolvePlatformInfo(info);
 
-      // 优先官方直连地址，仅在官方失败时回退加速节点
-      final rawCandidates = <String>{
-        ...buildAcceleratedDownloadUrls(platformInfo?.downloadUrl),
-        ...buildAcceleratedDownloadUrls(platformInfo?.backupUrl),
-        if (platformInfo == null)
-          ...buildAcceleratedDownloadUrls(info.downloadUrl),
-      }.toList();
-
+      final rawCandidates = buildDownloadCandidateUrls(info);
       if (rawCandidates.isEmpty) {
         throw Exception('当前版本未提供可用的下载链接');
       }
 
-      // 正式环境提前阻断无 SHA256 摘要的下载，防止耗费流量下载未签名受信任包
-      final expectedSha = platformInfo?.sha256?.trim();
-      if ((expectedSha == null || expectedSha.isEmpty) &&
-          !allowEmptySha256ForTest) {
-        throw Exception('安全校验拒绝：版本清单缺少安装包 SHA256 校验摘要');
+      // 正式环境提前阻断无 SHA256 摘要或非 64 位十六进制的下载
+      final expectedSha = platformInfo?.sha256?.trim().toLowerCase() ?? '';
+      if (!allowEmptySha256ForTest && !_sha256HexPattern.hasMatch(expectedSha)) {
+        throw Exception('安全校验拒绝：版本清单缺少合法 64 位安装包 SHA256 校验摘要');
       }
 
       // 命中本地同名且完整通过 SHA256 校验的已下载安装包时，直接 0 流量秒装
       if (await saveFile.exists()) {
-        final cachedErr = await verifyDownloadedFile(saveFile, platformInfo);
+        final cachedErr = await verifyDownloadedFile(
+          saveFile,
+          platformInfo,
+          expectedSha256: expectedSha,
+        );
         if (cachedErr == null) {
           debugPrint('[VersionCheckService] 命中本地已校验安装包缓存，0 流量秒装: ${saveFile.path}');
           onProgress(1.0, '本地缓存校验通过');
@@ -820,154 +1238,877 @@ class VersionCheckService {
         } catch (_) {}
       }
 
-      // 并发轻量 GET 测速并对直连/反代候选节点按实测响应排序
-      final candidates = await raceCandidateUrls(rawCandidates);
+      // 256KB 并发测速探测并对全部候选排序（同时收集 206 Range 支持及精确 totalBytes）
+      final probeReport = await _probeCandidateUrls(
+        rawCandidates,
+        cancelToken: token,
+      );
+      if (token.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: rawCandidates.first),
+          reason: '下载已取消',
+        );
+      }
+      final candidates = probeReport.sortedUrls;
+
+      // 从测速报告提取 206 Range 元信息；若无足够信息则必要时补一次轻量 0-0 探测
+      final known200OnlyUrls = <String>{};
+      int? rangeTotalBytes;
+      for (final url in candidates) {
+        final m = probeReport.metrics[url];
+        if (m == null) continue;
+        if (!m.supportsRange206) {
+          known200OnlyUrls.add(url);
+        } else if (m.totalBytes != null && m.totalBytes! > 0) {
+          rangeTotalBytes ??= m.totalBytes;
+        }
+      }
+
+      final shouldTryMultipart = rangeTotalBytes != null &&
+          rangeTotalBytes >= multipartMinBytesForTest &&
+          candidates.any((u) => !known200OnlyUrls.contains(u));
 
       String? lastVerifyError;
-      for (final url in candidates) {
-        if (token.isCancelled) {
-          throw DioException.requestCancelled(
-            requestOptions: RequestOptions(path: url),
-            reason: '下载已取消',
+      if (shouldTryMultipart) {
+        var multipartHasCompletedChunks = false;
+        try {
+          await _downloadMultipartWithResume(
+            info: info,
+            platformInfo: platformInfo,
+            expectedSha: expectedSha,
+            totalBytes: rangeTotalBytes,
+            candidates: candidates,
+            known200OnlyUrls: known200OnlyUrls,
+            partFile: partFile,
+            metaFile: metaFile,
+            token: token,
+            onProgress: onProgress,
+            onCompletedChunksChanged: (hasAny) {
+              multipartHasCompletedChunks = hasAny;
+            },
+          );
+          final verifyErr = await verifyDownloadedFile(
+            partFile,
+            platformInfo,
+            expectedSha256: expectedSha,
+          );
+          if (verifyErr == null) {
+            await _commitVerifiedPartFile(
+              partFile: partFile,
+              saveFile: saveFile,
+              metaFile: metaFile,
+            );
+            onProgress(1.0, null);
+            return saveFile;
+          }
+          lastVerifyError = verifyErr;
+          debugPrint('[VersionCheckService] 分片产物校验失败($verifyErr)，清理残片并降级纯净单流重试');
+          await _safeDeletePartArtifacts(partFile, metaFile);
+        } on _RangeUnsupportedFallbackException catch (e) {
+          debugPrint('[VersionCheckService] 节点不支持 206 分片(${e.reason})，安全降级增强单流下载');
+          await _safeDeletePartArtifacts(partFile, metaFile);
+        } catch (e) {
+          if (token.isCancelled) rethrow;
+          if (multipartHasCompletedChunks) {
+            debugPrint(
+              '[VersionCheckService] 4路分片中途中断($e)，已保留本地分片断点 (.part / .part.meta) 供下次秒级续传',
+            );
+            rethrow;
+          }
+          debugPrint('[VersionCheckService] 4路分片未落盘有效分片即失败($e)，清理残片并尝试单流备选兜底');
+          await _safeDeletePartArtifacts(partFile, metaFile);
+        }
+      }
+
+      // 增强单流下载路径（<2MB 小包、不支持 206、或未产生有效断点的分片兜底）
+      final singleResult = await _downloadSingleStreamWithFallback(
+        candidates: candidates,
+        platformInfo: platformInfo,
+        expectedSha: expectedSha,
+        partFile: partFile,
+        saveFile: saveFile,
+        metaFile: metaFile,
+        token: token,
+        onProgress: onProgress,
+      );
+      if (singleResult.savedFile != null) {
+        return singleResult.savedFile!;
+      }
+
+      throw Exception(
+        singleResult.lastVerifyError ??
+            lastVerifyError ??
+            '所有下载节点均不可用，请检查网络后重试',
+      );
+    });
+  }
+
+  int _computeChunkSize(int totalBytes) {
+    if (totalBytes < 8 * 1024 * 1024) {
+      return (totalBytes / 4).ceil().clamp(1, 2 * 1024 * 1024);
+    }
+    if (totalBytes <= 16 * 1024 * 1024) {
+      return 2 * 1024 * 1024;
+    }
+    return (totalBytes / 8).ceil().clamp(2 * 1024 * 1024, 4 * 1024 * 1024);
+  }
+
+  Future<void> _downloadMultipartWithResume({
+    required AppVersionInfo info,
+    required PlatformUpdateInfo? platformInfo,
+    required String expectedSha,
+    required int totalBytes,
+    required List<String> candidates,
+    required Set<String> known200OnlyUrls,
+    required File partFile,
+    required File metaFile,
+    required CancelToken token,
+    required void Function(double progress, [String? speedText]) onProgress,
+    void Function(bool hasCompletedChunks)? onCompletedChunksChanged,
+  }) async {
+    final chunkSize = _computeChunkSize(totalBytes);
+    final chunkCount = (totalBytes / chunkSize).ceil();
+    final chunkRanges = <({int index, int start, int end})>[];
+    for (var i = 0; i < chunkCount; i++) {
+      final start = i * chunkSize;
+      final end = math.min(totalBytes - 1, start + chunkSize - 1);
+      chunkRanges.add((index: i, start: start, end: end));
+    }
+
+    final completedChunks = <int>{};
+    var canResume = false;
+    if (await partFile.exists() && await metaFile.exists()) {
+      try {
+        final rawMeta = jsonDecode(await metaFile.readAsString());
+        if (rawMeta is Map &&
+            rawMeta['version'] == 1 &&
+            rawMeta['versionCode'] == info.versionCode &&
+            rawMeta['expectedSha256'] == expectedSha &&
+            rawMeta['totalBytes'] == totalBytes &&
+            rawMeta['chunkSize'] == chunkSize &&
+            await partFile.length() == totalBytes) {
+          final rawDone = rawMeta['completedChunks'];
+          if (rawDone is List) {
+            for (final item in rawDone) {
+              if (item is int && item >= 0 && item < chunkCount) {
+                completedChunks.add(item);
+              }
+            }
+          }
+          canResume = completedChunks.isNotEmpty;
+        }
+      } catch (_) {}
+    }
+
+    RandomAccessFile? raf;
+    Future<void> ioChain = Future<void>.value();
+    final resumeTempFile = File('${partFile.path}.resume');
+    final groupToken = CancelToken();
+    Object? firstError;
+    StackTrace? firstStack;
+
+    unawaited(token.whenCancel.then((_) {
+      if (!groupToken.isCancelled) {
+        groupToken.cancel('下载已取消');
+      }
+    }));
+
+    Future<void> enqueueWrite(int offset, List<int> data) {
+      final c = Completer<void>();
+      ioChain = ioChain.then((_) async {
+        try {
+          final activeRaf = raf;
+          if (activeRaf == null || groupToken.isCancelled || firstError != null) {
+            c.completeError(StateError('分片文件句柄已关闭或分片组已中止'));
+            return;
+          }
+          await activeRaf.setPosition(offset);
+          await activeRaf.writeFrom(data);
+          c.complete();
+        } catch (e, st) {
+          c.completeError(e, st);
+        }
+      });
+      return c.future;
+    }
+
+    Future<void> persistMeta({bool checkGroupActive = true}) {
+      final snapshot = jsonEncode({
+        'version': 1,
+        'versionCode': info.versionCode,
+        'expectedSha256': expectedSha,
+        'totalBytes': totalBytes,
+        'chunkSize': chunkSize,
+        'completedChunks': completedChunks.toList()..sort(),
+      });
+      final c = Completer<void>();
+      ioChain = ioChain.then((_) async {
+        try {
+          if (checkGroupActive &&
+              (raf == null || groupToken.isCancelled || firstError != null)) {
+            c.completeError(StateError('分片文件句柄已关闭或分片组已中止'));
+            return;
+          }
+          await metaFile.writeAsString(snapshot, flush: false);
+          c.complete();
+        } catch (e, st) {
+          c.completeError(e, st);
+        }
+      });
+      return c.future;
+    }
+
+    try {
+      if (canResume) {
+        onCompletedChunksChanged?.call(true);
+        if (await resumeTempFile.exists()) {
+          await resumeTempFile.delete();
+        }
+        await partFile.rename(resumeTempFile.path);
+        raf = await partFile.open(mode: FileMode.write);
+        await raf.truncate(totalBytes);
+
+        // 安全从旧 .resume 文件流式回填已完成分片，绕开 FileMode.append 无随机偏移限制
+        final reader = await resumeTempFile.open(mode: FileMode.read);
+        try {
+          for (final chunkIdx in completedChunks) {
+            final range = chunkRanges[chunkIdx];
+            var cursor = range.start;
+            await reader.setPosition(cursor);
+            while (cursor <= range.end) {
+              final want = math.min(64 * 1024, range.end - cursor + 1);
+              final buf = await reader.read(want);
+              if (buf.isEmpty) {
+                throw StateError('断点恢复文件损坏');
+              }
+              await raf.setPosition(cursor);
+              await raf.writeFrom(buf);
+              cursor += buf.length;
+            }
+          }
+        } finally {
+          await reader.close();
+          if (await resumeTempFile.exists()) {
+            await resumeTempFile.delete();
+          }
+        }
+      } else {
+        onCompletedChunksChanged?.call(false);
+        await _safeDeletePartArtifacts(partFile, metaFile);
+        if (await resumeTempFile.exists()) {
+          await resumeTempFile.delete();
+        }
+        raf = await partFile.open(mode: FileMode.write);
+        await raf.truncate(totalBytes);
+        await persistMeta(checkGroupActive: false);
+      }
+
+      var initialBytes = 0;
+      for (final idx in completedChunks) {
+        final r = chunkRanges[idx];
+        initialBytes += (r.end - r.start + 1);
+      }
+
+      var totalReceived = initialBytes;
+      var maxReportedBytes = initialBytes;
+      var speedWindowBytes = 0;
+      var speedWindowStart = DateTime.now();
+      var currentSpeedBps = 0.0;
+
+      void reportProgressDelta(int delta, {bool forceEmit = false}) {
+        totalReceived += delta;
+        speedWindowBytes += delta;
+        final now = DateTime.now();
+        final elapsedMs = now.difference(speedWindowStart).inMilliseconds;
+        if (elapsedMs >= 250) {
+          currentSpeedBps = speedWindowBytes / (elapsedMs / 1000.0);
+          speedWindowBytes = 0;
+          speedWindowStart = now;
+        }
+        final clamped = totalReceived.clamp(0, totalBytes);
+        if (!forceEmit && clamped < maxReportedBytes) return;
+        maxReportedBytes = math.max(maxReportedBytes, clamped);
+
+        final progress =
+            (maxReportedBytes / totalBytes).clamp(0.0, 0.999);
+        final speedLabel = _formatSpeedLabel(
+          currentSpeedBps,
+          receivedBytes: maxReportedBytes,
+          totalBytes: totalBytes,
+        );
+        activeDownload.value = activeDownload.value?.copyWith(
+          progress: progress,
+          speedText: speedLabel,
+        );
+        onProgress(progress, speedLabel);
+      }
+
+      reportProgressDelta(0, forceEmit: true);
+
+      final pendingQueue = chunkRanges
+          .where((r) => !completedChunks.contains(r.index))
+          .toList();
+      var queueIndex = 0;
+      final urlPenalty = <String, int>{};
+
+      Future<void> runWorker() async {
+        try {
+          while (true) {
+            if (groupToken.isCancelled || firstError != null) {
+              return;
+            }
+            if (queueIndex >= pendingQueue.length) return;
+            final chunk = pendingQueue[queueIndex++];
+
+            await _downloadChunkWithDrift(
+              chunkIndex: chunk.index,
+              chunkStart: chunk.start,
+              chunkEnd: chunk.end,
+              totalBytes: totalBytes,
+              candidates: candidates,
+              known200OnlyUrls: known200OnlyUrls,
+              urlPenalty: urlPenalty,
+              token: groupToken,
+              enqueueWrite: enqueueWrite,
+              onBytesWritten: (count) => reportProgressDelta(count),
+            );
+
+            if (!groupToken.isCancelled && raf != null && firstError == null) {
+              completedChunks.add(chunk.index);
+              await persistMeta();
+              onCompletedChunksChanged?.call(completedChunks.isNotEmpty);
+            }
+          }
+        } catch (e, st) {
+          final isGroupRelayCancel = e is DioException &&
+              e.type == DioExceptionType.cancel &&
+              groupToken.isCancelled &&
+              !token.isCancelled;
+          if (!isGroupRelayCancel) {
+            final currentIsRelayCancel = firstError is DioException &&
+                (firstError as DioException).type == DioExceptionType.cancel &&
+                !token.isCancelled;
+            if (firstError == null || currentIsRelayCancel) {
+              firstError = e;
+              firstStack = st;
+            }
+          } else {
+            firstError ??= e;
+            firstStack ??= st;
+          }
+          if (!groupToken.isCancelled) {
+            groupToken.cancel('分片组异常中止');
+          }
+        }
+      }
+
+      final workerCount = math.min(
+        math.max(1, multipartWorkersForTest),
+        math.max(1, pendingQueue.length),
+      );
+      await Future.wait(
+        List.generate(workerCount, (_) => runWorker()),
+        eagerError: false,
+      );
+
+      await ioChain;
+      if (firstError != null) {
+        Error.throwWithStackTrace(firstError!, firstStack!);
+      }
+      if (token.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: candidates.first),
+          reason: '下载已取消',
+        );
+      }
+      await raf.flush();
+    } finally {
+      if (!groupToken.isCancelled) {
+        groupToken.cancel('分片组收尾关闭');
+      }
+      try {
+        await ioChain;
+      } catch (_) {}
+      try {
+        await raf?.close();
+      } catch (_) {}
+      raf = null;
+    }
+  }
+
+  Future<void> _downloadChunkWithDrift({
+    required int chunkIndex,
+    required int chunkStart,
+    required int chunkEnd,
+    required int totalBytes,
+    required List<String> candidates,
+    required Set<String> known200OnlyUrls,
+    required Map<String, int> urlPenalty,
+    required CancelToken token,
+    required Future<void> Function(int offset, List<int> data) enqueueWrite,
+    required void Function(int count) onBytesWritten,
+  }) async {
+    var currentPos = chunkStart;
+    String? lastFailedUrl;
+    Object? lastError;
+    final maxAttempts = math.max(candidates.length * 3, 6);
+
+    for (var attempt = 0;
+        attempt < maxAttempts && currentPos <= chunkEnd;
+        attempt++) {
+      if (token.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: candidates.first),
+          reason: '下载已取消',
+        );
+      }
+
+      final eligible =
+          candidates.where((u) => !known200OnlyUrls.contains(u)).toList();
+      if (eligible.isEmpty) {
+        throw const _RangeUnsupportedFallbackException('所有镜像均不支持 HTTP 206 Range');
+      }
+
+      eligible.sort((a, b) {
+        final avoidA = a == lastFailedUrl ? 1 : 0;
+        final avoidB = b == lastFailedUrl ? 1 : 0;
+        if (avoidA != avoidB) return avoidA.compareTo(avoidB);
+        final penCmp = (urlPenalty[a] ?? 0).compareTo(urlPenalty[b] ?? 0);
+        if (penCmp != 0) return penCmp;
+        return candidates.indexOf(a).compareTo(candidates.indexOf(b));
+      });
+
+      final url = eligible.first;
+      final attemptToken = CancelToken();
+      var aborted = false;
+      var driftTriggered = false;
+      var protocol200Violated = false;
+      var attemptFinished = false;
+
+      final linkCancel = token.whenCancel.then((_) {
+        aborted = true;
+        if (!attemptToken.isCancelled) {
+          attemptToken.cancel('下载已取消');
+        }
+      });
+      unawaited(linkCancel);
+
+      final attemptStartAt = DateTime.now();
+      var lastDataAt = attemptStartAt;
+      var windowStartAt = attemptStartAt;
+      var windowBytes = 0;
+
+      final checkIntervalMs =
+          (chunkStallTimeoutForTest.inMilliseconds ~/ 4).clamp(25, 500);
+      Timer? watchTimer;
+      StreamSubscription<List<int>>? sub;
+      Future<void> writeQueue = Future<void>.value();
+
+      try {
+        final res = await _dio.get<ResponseBody>(
+          url,
+          cancelToken: attemptToken,
+          options: Options(
+            responseType: ResponseType.stream,
+            sendTimeout: const Duration(seconds: 15),
+            receiveTimeout: const Duration(seconds: 30),
+            headers: {'Range': 'bytes=$currentPos-$chunkEnd'},
+            validateStatus: (status) =>
+                status != null && status >= 200 && status < 400,
+          ),
+        );
+
+        final sc = res.statusCode ?? 0;
+        if (sc == 200) {
+          known200OnlyUrls.add(url);
+          protocol200Violated = true;
+          lastFailedUrl = url;
+          final sub200 = res.data?.stream.listen((_) {});
+          await sub200?.cancel();
+          if (!attemptToken.isCancelled) {
+            attemptToken.cancel('镜像违背 Range 返回 200 全量流');
+          }
+          continue;
+        }
+        if (sc != 206) {
+          throw DioException.badResponse(
+            statusCode: sc,
+            requestOptions: res.requestOptions,
+            response: Response(requestOptions: res.requestOptions, statusCode: sc),
           );
         }
 
-        final attemptToken = CancelToken();
-        bool isAttemptFinished = false;
-        DateTime windowStartAt = DateTime.now();
-        int windowStartBytes = 0;
-        int latestBytes = 0;
+        // 严格要求 206 响应携带合法 Content-Range，且起点与总字节数必须精准匹配，否则踢出防跨版本混拼
+        final crHeader = res.headers.value('content-range');
+        final m = crHeader != null ? _contentRangePattern.firstMatch(crHeader) : null;
+        final respStart = m?.group(1) != null ? int.tryParse(m!.group(1)!) : null;
+        final respTotal = m?.group(3) != null ? int.tryParse(m!.group(3)!) : null;
+        if (m == null ||
+            respStart == null ||
+            respTotal == null ||
+            respStart != currentPos ||
+            respTotal != totalBytes) {
+          known200OnlyUrls.add(url);
+          lastFailedUrl = url;
+          final badSub = res.data?.stream.listen((_) {});
+          await badSub?.cancel();
+          continue;
+        }
 
-        unawaited(token.whenCancel.then((_) {
-          if (!isAttemptFinished && !attemptToken.isCancelled) {
-            attemptToken.cancel('下载已取消');
-          }
-        }));
+        final stream = res.data?.stream;
+        if (stream == null) {
+          throw StateError('分片 #$chunkIndex 响应体流为空');
+        }
 
-        final checkIntervalMs =
-            (lowSpeedTimeoutForTest.inMilliseconds ~/ 2).clamp(20, 2000);
-        final slowWatchTimer = Timer.periodic(
+        final streamCompleter = Completer<void>();
+
+        watchTimer = Timer.periodic(
           Duration(milliseconds: checkIntervalMs),
-          (timer) {
-            if (isAttemptFinished) {
-              timer.cancel();
-              return;
-            }
-            if (token.isCancelled) {
-              if (!attemptToken.isCancelled) {
-                attemptToken.cancel('下载已取消');
-              }
-              timer.cancel();
+          (t) {
+            if (attemptFinished || aborted || token.isCancelled) {
+              t.cancel();
               return;
             }
             final now = DateTime.now();
-            final elapsed = now.difference(windowStartAt);
-            if (elapsed >= lowSpeedTimeoutForTest) {
-              final bytesInWindow = latestBytes - windowStartBytes;
-              final elapsedSec = elapsed.inMilliseconds / 1000.0;
-              final speedBps =
-                  elapsedSec > 0 ? bytesInWindow / elapsedSec : 0.0;
-              if (speedBps < minDownloadBytesPerSecForTest) {
-                debugPrint(
-                  '[VersionCheckService] 节点 $url 持续低速 (${speedBps.toStringAsFixed(0)} B/s)，切换下一镜像',
+            final hasAlt = eligible.any((u) => u != url);
+            final idle = now.difference(lastDataAt);
+            if (idle >= chunkStallTimeoutForTest && hasAlt) {
+              driftTriggered = true;
+              aborted = true;
+              urlPenalty[url] = (urlPenalty[url] ?? 0) + 1;
+              lastFailedUrl = url;
+              t.cancel();
+              if (!attemptToken.isCancelled) {
+                attemptToken.cancel('分片长时间无新字节，漂移至备选源');
+              }
+              if (!streamCompleter.isCompleted) streamCompleter.complete();
+              return;
+            }
+            if (!hasAlt && idle >= lowSpeedTimeoutForTest) {
+              aborted = true;
+              t.cancel();
+              if (!attemptToken.isCancelled) {
+                attemptToken.cancel('唯一可用节点停滞超时');
+              }
+              if (!streamCompleter.isCompleted) {
+                streamCompleter.completeError(
+                  TimeoutException('分片 #$chunkIndex 下载停滞超时'),
                 );
+              }
+              return;
+            }
+
+            final winElapsed = now.difference(windowStartAt);
+            if (winElapsed >= chunkStallTimeoutForTest) {
+              final sec = winElapsed.inMilliseconds / 1000.0;
+              final bps = sec > 0 ? windowBytes / sec : 0.0;
+              if (bps < chunkMinBytesPerSecForTest && hasAlt) {
+                driftTriggered = true;
+                aborted = true;
+                urlPenalty[url] = (urlPenalty[url] ?? 0) + 1;
+                lastFailedUrl = url;
+                t.cancel();
                 if (!attemptToken.isCancelled) {
-                  attemptToken.cancel('持续低速超时，切换下一镜像');
+                  attemptToken.cancel(
+                    '分片速率过低 (${bps.toStringAsFixed(0)} B/s)，漂移至备选源',
+                  );
                 }
-                timer.cancel();
+                if (!streamCompleter.isCompleted) streamCompleter.complete();
                 return;
               }
               windowStartAt = now;
-              windowStartBytes = latestBytes;
+              windowBytes = 0;
             }
           },
         );
 
-        try {
-          if (await saveFile.exists()) {
-            await saveFile.delete();
-          }
-          int lastReceived = 0;
-          int lastTimestamp = DateTime.now().millisecondsSinceEpoch;
-          double currentSpeedBytesPerSec = 0.0;
+        sub = stream.listen(
+          (rawChunk) {
+            if (aborted || attemptFinished || token.isCancelled) return;
+            if (rawChunk.isEmpty) return;
 
-          final response = await _dio.download(
-            url,
-            saveFile.path,
-            cancelToken: attemptToken,
-            options: Options(
-              receiveTimeout: const Duration(seconds: 90),
-              sendTimeout: const Duration(seconds: 20),
-            ),
-            onReceiveProgress: (received, total) {
-              latestBytes = received;
-              final now = DateTime.now().millisecondsSinceEpoch;
-              final deltaMs = now - lastTimestamp;
-              if (deltaMs >= 500) {
-                final bytesDelta = received - lastReceived;
-                currentSpeedBytesPerSec = bytesDelta / (deltaMs / 1000.0);
-                lastReceived = received;
-                lastTimestamp = now;
+            final remaining = (chunkEnd + 1) - currentPos;
+            if (remaining <= 0) {
+              aborted = true;
+              if (!attemptToken.isCancelled) {
+                attemptToken.cancel('分片已满额完成');
               }
-
-              final effectiveTotal = total > 0
-                  ? total
-                  : (platformInfo?.fileSize ?? 0);
-              final double progress = effectiveTotal > 0
-                  ? (received / effectiveTotal).clamp(0.0, total > 0 ? 1.0 : 0.99)
-                  : 0.0; // 未知总长时传 0.0 触发 UI 不确定进度条动画
-
-              final speedLabel = _formatSpeedLabel(
-                currentSpeedBytesPerSec,
-                receivedBytes: received,
-                unknownTotal: effectiveTotal <= 0,
-              );
-
-              activeDownload.value = activeDownload.value?.copyWith(
-                progress: progress,
-                speedText: speedLabel,
-              );
-              onProgress(progress, speedLabel);
-            },
-          );
-
-          if (response.statusCode == 200 && await saveFile.exists()) {
-            final reason = await verifyDownloadedFile(saveFile, platformInfo);
-            if (reason != null) {
-              lastVerifyError = reason;
-              debugPrint('[VersionCheckService] 文件校验未通过($reason)，尝试备选节点');
-              await saveFile.delete();
-              continue;
+              if (!streamCompleter.isCompleted) streamCompleter.complete();
+              return;
             }
-            onProgress(1.0, null);
-            return saveFile;
-          }
-        } catch (e) {
-          if (token.isCancelled) rethrow;
-          debugPrint('[VersionCheckService] 节点 $url 下载失败: $e');
-          if (await saveFile.exists()) {
-            try {
-              await saveFile.delete();
-            } catch (_) {}
-          }
-        } finally {
-          isAttemptFinished = true;
-          slowWatchTimer.cancel();
+
+            final data = rawChunk.length <= remaining
+                ? rawChunk
+                : rawChunk.sublist(0, remaining);
+            final writeOffset = currentPos;
+            currentPos += data.length;
+            windowBytes += data.length;
+            lastDataAt = DateTime.now();
+
+            writeQueue = writeQueue.then((_) => enqueueWrite(writeOffset, data));
+            onBytesWritten(data.length);
+
+            if (currentPos > chunkEnd) {
+              aborted = true;
+              if (!attemptToken.isCancelled) {
+                attemptToken.cancel('分片已满额完成');
+              }
+              if (!streamCompleter.isCompleted) streamCompleter.complete();
+            }
+          },
+          onError: (Object err, StackTrace st) {
+            if (driftTriggered || currentPos > chunkEnd) {
+              if (!streamCompleter.isCompleted) streamCompleter.complete();
+              return;
+            }
+            if (!streamCompleter.isCompleted) {
+              streamCompleter.completeError(err, st);
+            }
+          },
+          onDone: () {
+            if (!streamCompleter.isCompleted) streamCompleter.complete();
+          },
+          cancelOnError: true,
+        );
+
+        await streamCompleter.future;
+        await sub.cancel();
+        await writeQueue;
+
+        if (currentPos > chunkEnd) {
+          return;
         }
+        if (driftTriggered) {
+          debugPrint(
+            '[VersionCheckService] 分片 #$chunkIndex 从 $url 漂移续传 (已完成至偏移 $currentPos)',
+          );
+          continue;
+        }
+        // 流提前结束但未满 chunkEnd
+        urlPenalty[url] = (urlPenalty[url] ?? 0) + 1;
+        lastFailedUrl = url;
+      } catch (e) {
+        if (token.isCancelled) rethrow;
+        if (protocol200Violated) continue;
+        if (currentPos > chunkEnd) return;
+        lastError = e;
+        urlPenalty[url] = (urlPenalty[url] ?? 0) + 1;
+        lastFailedUrl = url;
+        debugPrint('[VersionCheckService] 分片 #$chunkIndex 节点 $url 失败: $e');
+      } finally {
+        attemptFinished = true;
+        watchTimer?.cancel();
+        await sub?.cancel();
+        try {
+          await writeQueue;
+        } catch (_) {}
+      }
+    }
+
+    if (candidates.every(known200OnlyUrls.contains)) {
+      throw const _RangeUnsupportedFallbackException('全部候选均不支持 206 Range');
+    }
+    throw Exception(
+      '分片 #$chunkIndex 下载失败 ($currentPos/$chunkEnd): ${lastError ?? '未知错误'}',
+    );
+  }
+
+  Future<({File? savedFile, String? lastVerifyError})>
+      _downloadSingleStreamWithFallback({
+    required List<String> candidates,
+    required PlatformUpdateInfo? platformInfo,
+    required String expectedSha,
+    required File partFile,
+    required File saveFile,
+    required File metaFile,
+    required CancelToken token,
+    required void Function(double progress, [String? speedText]) onProgress,
+  }) async {
+    String? lastVerifyError;
+    for (final url in candidates) {
+      if (token.isCancelled) {
+        throw DioException.requestCancelled(
+          requestOptions: RequestOptions(path: url),
+          reason: '下载已取消',
+        );
       }
 
-      throw Exception(
-        lastVerifyError ?? '所有下载节点均不可用，请检查网络后重试',
+      final attemptToken = CancelToken();
+      var isAttemptFinished = false;
+      var windowStartAt = DateTime.now();
+      var windowStartBytes = 0;
+      var latestBytes = 0;
+
+      unawaited(token.whenCancel.then((_) {
+        if (!isAttemptFinished && !attemptToken.isCancelled) {
+          attemptToken.cancel('下载已取消');
+        }
+      }));
+
+      final checkIntervalMs =
+          (lowSpeedTimeoutForTest.inMilliseconds ~/ 2).clamp(20, 2000);
+      final slowWatchTimer = Timer.periodic(
+        Duration(milliseconds: checkIntervalMs),
+        (timer) {
+          if (isAttemptFinished) {
+            timer.cancel();
+            return;
+          }
+          if (token.isCancelled) {
+            if (!attemptToken.isCancelled) {
+              attemptToken.cancel('下载已取消');
+            }
+            timer.cancel();
+            return;
+          }
+          final now = DateTime.now();
+          final elapsed = now.difference(windowStartAt);
+          if (elapsed >= lowSpeedTimeoutForTest) {
+            final bytesInWindow = latestBytes - windowStartBytes;
+            final elapsedSec = elapsed.inMilliseconds / 1000.0;
+            final speedBps = elapsedSec > 0 ? bytesInWindow / elapsedSec : 0.0;
+            if (speedBps < minDownloadBytesPerSecForTest) {
+              debugPrint(
+                '[VersionCheckService] 节点 $url 持续低速 (${speedBps.toStringAsFixed(0)} B/s)，切换下一镜像',
+              );
+              if (!attemptToken.isCancelled) {
+                attemptToken.cancel('持续低速超时，切换下一镜像');
+              }
+              timer.cancel();
+              return;
+            }
+            windowStartAt = now;
+            windowStartBytes = latestBytes;
+          }
+        },
       );
-    } finally {
-      activeDownload.value = null;
+
+      try {
+        await _safeDeletePartArtifacts(partFile, metaFile);
+        var lastReceived = 0;
+        var lastTimestamp = DateTime.now().millisecondsSinceEpoch;
+        var currentSpeedBytesPerSec = 0.0;
+        var maxReportedProgress = 0.0;
+
+        final response = await _dio.download(
+          url,
+          partFile.path,
+          cancelToken: attemptToken,
+          options: Options(
+            receiveTimeout: const Duration(seconds: 90),
+            sendTimeout: const Duration(seconds: 20),
+          ),
+          onReceiveProgress: (received, total) {
+            latestBytes = received;
+            final now = DateTime.now().millisecondsSinceEpoch;
+            final deltaMs = now - lastTimestamp;
+            if (deltaMs >= 250) {
+              final bytesDelta = received - lastReceived;
+              currentSpeedBytesPerSec = bytesDelta / (deltaMs / 1000.0);
+              lastReceived = received;
+              lastTimestamp = now;
+            }
+
+            final effectiveTotal = total > 0
+                ? total
+                : (platformInfo?.fileSize ?? 0);
+            final double rawProgress = effectiveTotal > 0
+                ? (received / effectiveTotal).clamp(0.0, total > 0 ? 0.999 : 0.99)
+                : 0.0;
+            final progress =
+                rawProgress >= maxReportedProgress ? rawProgress : maxReportedProgress;
+            maxReportedProgress = progress;
+
+            final speedLabel = _formatSpeedLabel(
+              currentSpeedBytesPerSec,
+              receivedBytes: received,
+              totalBytes: effectiveTotal,
+            );
+
+            activeDownload.value = activeDownload.value?.copyWith(
+              progress: progress,
+              speedText: speedLabel,
+            );
+            onProgress(progress, speedLabel);
+          },
+        );
+
+        final sc = response.statusCode ?? 0;
+        if ((sc == 200 || sc == 206) && await partFile.exists()) {
+          final reason = await verifyDownloadedFile(
+            partFile,
+            platformInfo,
+            expectedSha256: expectedSha,
+          );
+          if (reason != null) {
+            lastVerifyError = reason;
+            debugPrint('[VersionCheckService] 文件校验未通过($reason)，尝试备选节点');
+            await _safeDeletePartArtifacts(partFile, metaFile);
+            continue;
+          }
+          await _commitVerifiedPartFile(
+            partFile: partFile,
+            saveFile: saveFile,
+            metaFile: metaFile,
+          );
+          onProgress(1.0, null);
+          return (savedFile: saveFile, lastVerifyError: null);
+        }
+      } catch (e) {
+        if (token.isCancelled) rethrow;
+        debugPrint('[VersionCheckService] 节点 $url 下载失败: $e');
+        await _safeDeletePartArtifacts(partFile, metaFile);
+      } finally {
+        isAttemptFinished = true;
+        slowWatchTimer.cancel();
+      }
     }
+    return (savedFile: null, lastVerifyError: lastVerifyError);
+  }
+
+  Future<void> _commitVerifiedPartFile({
+    required File partFile,
+    required File saveFile,
+    required File metaFile,
+  }) async {
+    if (await saveFile.exists()) {
+      await saveFile.delete();
+    }
+    await partFile.rename(saveFile.path);
+    if (await metaFile.exists()) {
+      try {
+        await metaFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  Future<void> _safeDeletePartArtifacts(File partFile, File metaFile) async {
+    if (await partFile.exists()) {
+      try {
+        await partFile.delete();
+      } catch (_) {}
+    }
+    if (await metaFile.exists()) {
+      try {
+        await metaFile.delete();
+      } catch (_) {}
+    }
+  }
+
+  String _formatBytesText(int bytes) {
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    }
+    return '$bytes B';
   }
 
   String? _formatSpeedLabel(
     double bytesPerSec, {
     required int receivedBytes,
-    required bool unknownTotal,
+    int totalBytes = 0,
   }) {
     String? rate;
     if (bytesPerSec >= 1024 * 1024) {
@@ -976,27 +2117,36 @@ class VersionCheckService {
       rate = '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
     }
 
-    if (unknownTotal) {
-      final downloadedMb = (receivedBytes / (1024 * 1024)).toStringAsFixed(1);
-      return rate != null ? '已下 $downloadedMb MB · $rate' : '已下 $downloadedMb MB';
+    if (totalBytes > 0) {
+      final useMb = totalBytes >= 1024 * 1024;
+      final recvStr = useMb
+          ? '${(receivedBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+          : _formatBytesText(receivedBytes);
+      final totalStr = useMb
+          ? '${(totalBytes / (1024 * 1024)).toStringAsFixed(1)} MB'
+          : _formatBytesText(totalBytes);
+      return rate != null ? '$recvStr / $totalStr · $rate' : '$recvStr / $totalStr';
     }
-    return rate;
+
+    final downloadedMb = (receivedBytes / (1024 * 1024)).toStringAsFixed(1);
+    return rate != null ? '已下 $downloadedMb MB · $rate' : '已下 $downloadedMb MB';
   }
 
   /// 流式 SHA256 文件完整性与安全校验（避免 readAsBytes 引发 OOM）
   @visibleForTesting
   Future<String?> verifyDownloadedFile(
     File file,
-    PlatformUpdateInfo? info,
-  ) async {
+    PlatformUpdateInfo? info, {
+    String? expectedSha256,
+  }) async {
     if (!await file.exists()) return '文件不存在';
     final len = await file.length();
     if (len < minInstallerBytesForTest) {
       return '文件过小($len B)';
     }
 
-    final expectedSha = info?.sha256?.trim().toLowerCase();
-    if (expectedSha == null || expectedSha.isEmpty) {
+    final rawSha = (expectedSha256 ?? info?.sha256)?.trim().toLowerCase();
+    if (rawSha == null || rawSha.isEmpty) {
       if (allowEmptySha256ForTest) {
         return null;
       }
@@ -1006,8 +2156,8 @@ class VersionCheckService {
     // 流式分块计算 SHA256 摘要，避免几十 MB 安装包全量读入内存导致 OOM
     final digest = await sha256.bind(file.openRead()).first;
     final actualSha = digest.toString().toLowerCase();
-    if (actualSha != expectedSha) {
-      return 'SHA256 不一致: 期望 $expectedSha, 实际 $actualSha';
+    if (actualSha != rawSha) {
+      return 'SHA256 不一致: 期望 $rawSha, 实际 $actualSha';
     }
     return null;
   }
@@ -1025,7 +2175,7 @@ class VersionCheckService {
         downloadUrl:
             'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Android-arm64.apk',
         backupUrl:
-            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Android-arm64.apk',
+            'https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Android-arm64.apk',
         fileSize: 20938241,
         installMode: 'in_app_download',
       ),
@@ -1033,7 +2183,7 @@ class VersionCheckService {
         downloadUrl:
             'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Windows-x64-Setup.exe',
         backupUrl:
-            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Windows-x64-Setup.exe',
+            'https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-Windows-x64-Setup.exe',
         fileSize: 42100000,
         installMode: 'in_app_download',
       ),
@@ -1041,10 +2191,45 @@ class VersionCheckService {
         downloadUrl:
             'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-macOS.dmg',
         backupUrl:
-            'https://gh-proxy.com/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-macOS.dmg',
+            'https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.6/Mellow-Music-macOS.dmg',
         fileSize: 38200000,
         installMode: 'in_app_download',
       ),
     },
   );
+}
+
+class _ProbeCandidateMetrics {
+  final String url;
+  final int bytesReceived;
+  final int elapsedMs;
+  final double throughputBps;
+  final bool supportsRange206;
+  final int? totalBytes;
+
+  const _ProbeCandidateMetrics({
+    required this.url,
+    required this.bytesReceived,
+    required this.elapsedMs,
+    required this.throughputBps,
+    required this.supportsRange206,
+    required this.totalBytes,
+  });
+}
+
+class _CandidateProbeReport {
+  final List<String> sortedUrls;
+  final List<String> succeededUrls;
+  final Map<String, _ProbeCandidateMetrics> metrics;
+
+  const _CandidateProbeReport({
+    required this.sortedUrls,
+    required this.succeededUrls,
+    required this.metrics,
+  });
+}
+
+class _RangeUnsupportedFallbackException implements Exception {
+  final String reason;
+  const _RangeUnsupportedFallbackException(this.reason);
 }

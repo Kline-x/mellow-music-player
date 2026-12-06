@@ -46,6 +46,12 @@ class _UpdateDialogState extends State<UpdateDialog>
   bool _awaitingInstallPermissionResume = false;
   bool _isResumingAfterPermission = false;
   bool _isMacDmgOpened = false;
+  bool _isResolvingBrowserUrl = false;
+  DateTime? _lastProgressUiAt;
+  DateTime? _speedSampleAt;
+  int _speedSampleBytes = 0;
+  double _smoothedBytesPerSec = 0.0;
+  String? _transferMetricsText;
 
   @override
   void initState() {
@@ -58,8 +64,20 @@ class _UpdateDialogState extends State<UpdateDialog>
       _cancelToken = running.cancelToken;
       _isProcessing = true;
       _progress = running.progress;
-      _statusText = _formatProgressText(running.progress, running.speedText);
+      _statusText = _formatProgressText();
+      _transferMetricsText = _buildTransferMetrics(
+        running.progress,
+        running.speedText,
+        DateTime.now(),
+      );
       _versionService.activeDownload.addListener(_onBackgroundProgress);
+    } else {
+      final lastErr = _versionService.lastDownloadError;
+      if (_versionService.lastDownloadVersionCode == widget.info.versionCode &&
+          lastErr is PlatformException &&
+          lastErr.code == 'INSTALL_PERMISSION_REQUIRED') {
+        _assignInstallPermissionRequiredState(lastErr);
+      }
     }
   }
 
@@ -77,11 +95,104 @@ class _UpdateDialogState extends State<UpdateDialog>
     }
   }
 
-  String _formatProgressText(double progress, String? speedText) {
-    final pct = (progress * 100).toStringAsFixed(1);
-    final speed =
-        (speedText != null && speedText.isNotEmpty) ? ' · $speedText' : '';
-    return '正在高速下载升级包... $pct%$speed';
+  String _formatProgressText() => '正在高速下载升级包...';
+
+  String _formatTransferSize(int bytes) {
+    if (bytes < 1024 * 1024) {
+      return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    }
+    return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+  }
+
+  String? _formatTransferRate(double bytesPerSec) {
+    if (bytesPerSec >= 1024 * 1024) {
+      return '${(bytesPerSec / (1024 * 1024)).toStringAsFixed(1)} MB/s';
+    }
+    if (bytesPerSec >= 1024) {
+      return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+    }
+    if (bytesPerSec > 0) {
+      return '${bytesPerSec.toStringAsFixed(0)} B/s';
+    }
+    return null;
+  }
+
+  String? _buildTransferMetrics(
+    double progress,
+    String? externalSpeedText,
+    DateTime now,
+  ) {
+    final trimmedSpeed = externalSpeedText?.trim();
+    if (trimmedSpeed != null &&
+        trimmedSpeed.isNotEmpty &&
+        trimmedSpeed.contains('/s') &&
+        trimmedSpeed.contains(' / ')) {
+      return trimmedSpeed;
+    }
+
+    final totalBytes =
+        _versionService.resolvePlatformInfo(widget.info)?.fileSize ?? 0;
+    if (totalBytes <= 0) {
+      return (trimmedSpeed != null && trimmedSpeed.isNotEmpty)
+          ? trimmedSpeed
+          : null;
+    }
+
+    final downloadedBytes = (progress.clamp(0.0, 1.0) * totalBytes).round();
+    if (_speedSampleAt == null) {
+      _speedSampleAt = now;
+      _speedSampleBytes = downloadedBytes;
+    } else {
+      final deltaMs = now.difference(_speedSampleAt!).inMilliseconds;
+      if (deltaMs >= 300 && downloadedBytes > _speedSampleBytes) {
+        final instantBps =
+            (downloadedBytes - _speedSampleBytes) / (deltaMs / 1000.0);
+        _smoothedBytesPerSec = _smoothedBytesPerSec > 0
+            ? _smoothedBytesPerSec * 0.55 + instantBps * 0.45
+            : instantBps;
+        _speedSampleAt = now;
+        _speedSampleBytes = downloadedBytes;
+      }
+    }
+
+    String? ratePart;
+    if (trimmedSpeed != null &&
+        trimmedSpeed.isNotEmpty &&
+        trimmedSpeed.contains('/s')) {
+      ratePart = trimmedSpeed;
+    } else {
+      ratePart = _formatTransferRate(_smoothedBytesPerSec);
+    }
+
+    final sizePart =
+        '${_formatTransferSize(downloadedBytes)} / ${_formatTransferSize(totalBytes)}';
+    return ratePart != null ? '$sizePart · $ratePart' : sizePart;
+  }
+
+  void _applyThrottledProgress(double progress, String? speedText) {
+    if (!mounted) return;
+    final now = DateTime.now();
+    final isFirst = _lastProgressUiAt == null;
+    final isDone = progress >= 1.0;
+    final elapsedMs = _lastProgressUiAt == null
+        ? 80
+        : now.difference(_lastProgressUiAt!).inMilliseconds;
+    if (!isFirst && !isDone && elapsedMs < 80) {
+      return;
+    }
+    _lastProgressUiAt = now;
+    final metrics = isDone
+        ? null
+        : _buildTransferMetrics(progress, speedText, now);
+    setState(() {
+      _progress = progress;
+      _transferMetricsText = metrics;
+      if (isDone) {
+        _statusText = '校验通过，正在唤起系统安装器...';
+      } else {
+        _statusText = _formatProgressText();
+      }
+    });
   }
 
   String _formatErrorSummary(Object error) {
@@ -108,23 +219,95 @@ class _UpdateDialogState extends State<UpdateDialog>
     return cleaned.isNotEmpty ? cleaned : '下载或安装失败，请使用浏览器下载';
   }
 
+  void _assignInstallPermissionRequiredState(PlatformException error) {
+    _isProcessing = false;
+    _isFinished = false;
+    _isResumingAfterPermission = false;
+    _hasError = true;
+    _movedToBackground = false;
+    _transferMetricsText = null;
+    _awaitingInstallPermissionResume = true;
+    _progress = 1.0;
+    _statusText = '需要开启“允许安装未知应用”权限';
+    _errorDetail = (error.message != null && error.message!.trim().isNotEmpty)
+        ? '${error.message!.trim()}（授权后切回润音将自动继续安装）'
+        : '请在系统设置开启允许安装未知来源应用，返回应用后将自动继续安装';
+  }
+
+  void _applyFailureState(Object error) {
+    if (error is PlatformException &&
+        error.code == 'INSTALL_PERMISSION_REQUIRED') {
+      setState(() {
+        _assignInstallPermissionRequiredState(error);
+      });
+      return;
+    }
+    final summary = _formatErrorSummary(error);
+    setState(() {
+      _isProcessing = false;
+      _isFinished = false;
+      _isResumingAfterPermission = false;
+      _awaitingInstallPermissionResume = false;
+      _hasError = true;
+      _movedToBackground = false;
+      _transferMetricsText = null;
+      _statusText = summary;
+      _errorDetail = summary;
+    });
+  }
+
   void _onBackgroundProgress() {
     if (!mounted) return;
     final running = _versionService.activeDownload.value;
-    setState(() {
-      if (running == null) {
+    if (running == null) {
+      _versionService.activeDownload.removeListener(_onBackgroundProgress);
+      final service = VersionCheckService.instance;
+      final lastCancelled = service.lastDownloadCancelled;
+      final lastError = service.lastDownloadError;
+
+      if (lastCancelled) {
+        setState(() {
+          _isProcessing = false;
+          _isFinished = false;
+          _hasError = false;
+          _movedToBackground = false;
+          _errorDetail = null;
+          _transferMetricsText = null;
+          _progress = 0.0;
+          _statusText = '准备就绪';
+        });
+        return;
+      }
+
+      if (lastError != null) {
+        _applyFailureState(lastError);
+        return;
+      }
+
+      service.clearLastDownloadError();
+      final isMac = _versionService.isMacOsPlatform;
+      final isBrowser = _versionService.isIosPlatform ||
+          _versionService.resolvePlatformInfo(widget.info)?.installMode ==
+              'browser';
+      setState(() {
         _isProcessing = false;
         _progress = 1.0;
         _isFinished = true;
-        _isMacDmgOpened = _versionService.isMacOsPlatform;
-        _statusText = _isMacDmgOpened
-            ? '下载完成，已打开安装包磁盘映像 (.dmg)'
-            : '下载完成，已唤起安装程序';
-      } else {
-        _progress = running.progress;
-        _statusText = _formatProgressText(running.progress, running.speedText);
-      }
-    });
+        _hasError = false;
+        _errorDetail = null;
+        _transferMetricsText = null;
+        _isMacDmgOpened = isMac;
+        if (isMac) {
+          _statusText = '下载完成，已打开安装包磁盘映像 (.dmg)';
+        } else if (isBrowser) {
+          _statusText = '已为您在浏览器打开下载页面';
+        } else {
+          _statusText = '下载完成，已唤起安装程序';
+        }
+      });
+      return;
+    }
+    _applyThrottledProgress(running.progress, running.speedText);
   }
 
   @override
@@ -151,13 +334,31 @@ class _UpdateDialogState extends State<UpdateDialog>
   }
 
   Future<void> _openInBrowser() async {
-    final ok = await _versionService.openReleaseInBrowser(info: widget.info);
-    if (!mounted) return;
-    if (!ok) {
-      setState(() {
-        _hasError = true;
-        _errorDetail = '未能自动拉起系统浏览器，请手动访问 GitHub Releases 页面下载';
-      });
+    if (_isResolvingBrowserUrl) return;
+    setState(() => _isResolvingBrowserUrl = true);
+    try {
+      String? fastestUrl;
+      try {
+        fastestUrl = await VersionCheckService.instance
+            .resolveFastestBrowserDownloadUrl(widget.info);
+      } catch (_) {
+        fastestUrl = null;
+      }
+      final ok = await _versionService.openReleaseInBrowser(
+        info: widget.info,
+        url: fastestUrl,
+      );
+      if (!mounted) return;
+      if (!ok) {
+        setState(() {
+          _hasError = true;
+          _errorDetail = '未能自动拉起系统浏览器，请手动访问 GitHub Releases 页面下载';
+        });
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isResolvingBrowserUrl = false);
+      }
     }
   }
 
@@ -166,13 +367,20 @@ class _UpdateDialogState extends State<UpdateDialog>
   }
 
   Future<void> _startUpdate({bool isAutoResume = false}) async {
+    _versionService.activeDownload.removeListener(_onBackgroundProgress);
+    _movedToBackground = false;
     _cancelToken = CancelToken();
+    _lastProgressUiAt = null;
+    _speedSampleAt = null;
+    _speedSampleBytes = 0;
+    _smoothedBytesPerSec = 0.0;
     setState(() {
       _isProcessing = true;
       _hasError = false;
       _isFinished = false;
       _isMacDmgOpened = false;
       _errorDetail = null;
+      _transferMetricsText = null;
       _progress = isAutoResume ? 0.98 : 0.0;
       _statusText = isAutoResume
           ? '检测到已返回应用，正在自动校验并继续安装...'
@@ -183,23 +391,16 @@ class _UpdateDialogState extends State<UpdateDialog>
       await _versionService.executePlatformUpdate(
         widget.info,
         cancelToken: _cancelToken,
-        onProgress: (progress, [speedText]) {
-          if (!mounted) return;
-          setState(() {
-            _progress = progress;
-            if (progress >= 1.0) {
-              _statusText = '校验通过，正在唤起系统安装器...';
-            } else {
-              _statusText = _formatProgressText(progress, speedText);
-            }
-          });
-        },
+        onProgress: (progress, [speedText]) =>
+            _applyThrottledProgress(progress, speedText),
       );
 
       if (mounted) {
+        _versionService.clearLastDownloadError();
         final isMac = _versionService.isMacOsPlatform;
         final isBrowser = _versionService.isIosPlatform ||
-            widget.info.currentPlatformInfo?.installMode == 'browser';
+            _versionService.resolvePlatformInfo(widget.info)?.installMode ==
+                'browser';
         setState(() {
           _isProcessing = false;
           _isResumingAfterPermission = false;
@@ -219,29 +420,7 @@ class _UpdateDialogState extends State<UpdateDialog>
     } catch (e) {
       if (_cancelToken?.isCancelled == true) return;
       if (!mounted) return;
-      if (e is PlatformException && e.code == 'INSTALL_PERMISSION_REQUIRED') {
-        setState(() {
-          _isProcessing = false;
-          _isResumingAfterPermission = false;
-          _hasError = true;
-          _awaitingInstallPermissionResume = true;
-          _progress = 1.0;
-          _statusText = '需要开启“允许安装未知应用”权限';
-          _errorDetail = (e.message != null && e.message!.trim().isNotEmpty)
-              ? '${e.message!.trim()}（授权后切回润音将自动继续安装）'
-              : '请在系统设置开启允许安装未知来源应用，返回应用后将自动继续安装';
-        });
-        return;
-      }
-      final summary = _formatErrorSummary(e);
-      setState(() {
-        _isProcessing = false;
-        _isResumingAfterPermission = false;
-        _awaitingInstallPermissionResume = false;
-        _hasError = true;
-        _statusText = summary;
-        _errorDetail = summary;
-      });
+      _applyFailureState(e);
     }
   }
 
@@ -465,6 +644,39 @@ class _UpdateDialogState extends State<UpdateDialog>
                                 ),
                               ),
                             ),
+                            if (_isProcessing &&
+                                !_isFinished &&
+                                !_hasError &&
+                                _transferMetricsText != null) ...[
+                              const SizedBox(height: 6),
+                              Row(
+                                children: [
+                                  Icon(
+                                    Icons.speed_rounded,
+                                    size: 13,
+                                    color: theme.accentColor
+                                        .withValues(alpha: 0.85),
+                                  ),
+                                  const SizedBox(width: 5),
+                                  Expanded(
+                                    child: Text(
+                                      _transferMetricsText!,
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: TextStyle(
+                                        fontSize: 11.5,
+                                        fontWeight: FontWeight.w500,
+                                        color:
+                                            MellowColors.textSecondary(isDark),
+                                        fontFeatures: const [
+                                          FontFeature.tabularFigures()
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
                           ],
                         ),
                         const SizedBox(height: 16),

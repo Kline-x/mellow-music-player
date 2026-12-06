@@ -110,9 +110,11 @@ void main() {
 
       // 断言生成了存活的高速镜像代理节点，且原链接排在候选队列首位
       expect(candidates.first, originalUrl);
+      expect(candidates.any((u) => u.contains('edgeone.gh-proxy.org')), isTrue);
+      expect(candidates.any((u) => u.contains('cdn.gh-proxy.org')), isTrue);
       expect(candidates.any((u) => u.contains('gh-proxy.com')), isTrue);
       expect(candidates.any((u) => u.contains('gh-proxy.org')), isTrue);
-      expect(candidates.any((u) => u.contains('hk.gh-proxy.org')), isTrue);
+      expect(candidates.any((u) => u.contains('hk.gh-proxy.org')), isFalse);
       expect(candidates.contains(originalUrl), isTrue);
 
       // 校验版本清单解析

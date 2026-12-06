@@ -132,13 +132,17 @@ void main() {
       );
     });
 
-    test('1. manifestEndpoints 首选 releases/latest 清单，gitHubProxyMirrors 仅含实测存活镜像', () {
+    test('1. manifestEndpoints 首选 releases/latest 清单，gitHubProxyMirrors 仅含最新 6 个稳定加速镜像',
+        () {
       expect(
         VersionCheckService.gitHubProxyMirrors,
         const [
-          'https://gh-proxy.com/',
+          'https://edgeone.gh-proxy.org/',
+          'https://cdn.gh-proxy.org/',
           'https://gh-proxy.org/',
-          'https://hk.gh-proxy.org/',
+          'https://cors.isteed.cc/',
+          'https://gh.chjina.com/',
+          'https://gh-proxy.com/',
         ],
       );
 
@@ -147,21 +151,23 @@ void main() {
         endpoints.first,
         'https://github.com/Kline-x/mellow-music-player/releases/latest/download/version_manifest.json',
       );
-      expect(endpoints[1], startsWith('https://gh-proxy.com/'));
-      expect(endpoints[2], startsWith('https://gh-proxy.org/'));
-      expect(endpoints[3], startsWith('https://hk.gh-proxy.org/'));
+      expect(endpoints[1], startsWith('https://edgeone.gh-proxy.org/'));
+      expect(endpoints[2], startsWith('https://cdn.gh-proxy.org/'));
+      expect(endpoints[3], startsWith('https://gh-proxy.org/'));
+      expect(endpoints.any((e) => e.contains('hk.gh-proxy.org')), isFalse);
       expect(endpoints.any((e) => e.contains('ghproxy.net')), isFalse);
       expect(endpoints.any((e) => e.contains('ghfast.top')), isFalse);
 
-      // 能正确剥离旧镜像前缀并生成直连优先列表
+      // 能正确剥离旧镜像前缀并生成直连优先列表（含已淘汰的 hk.gh-proxy.org）
       const legacyUrl =
-          'https://gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe';
+          'https://hk.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe';
       final urls = VersionCheckService.buildAcceleratedDownloadUrls(legacyUrl);
       expect(
         urls.first,
         'https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.5/Mellow-Music-Windows-x64-Setup.exe',
       );
-      expect(urls.length, 4);
+      expect(urls.length, 1 + VersionCheckService.gitHubProxyMirrors.length);
+      expect(urls.any((u) => u.contains('hk.gh-proxy.org')), isFalse);
     });
 
     test('2. checkLatestVersion 自动跳过空 sha256 占位草稿端点并在全草稿时不裸报错', () async {
@@ -373,8 +379,15 @@ void main() {
       var downloadCount = 0;
       service.customDio = Dio()
         ..httpClientAdapter = _RoutingDioAdapter((options) async {
-          if (options.headers['Range'] == 'bytes=0-0') {
-            return ResponseBody.fromBytes(payload.sublist(0, 1), 206);
+          if (options.headers['Range'] == 'bytes=0-262143') {
+            return ResponseBody.fromBytes(
+              payload,
+              206,
+              headers: {
+                'content-range': ['bytes 0-${payload.length - 1}/${payload.length}'],
+                Headers.contentLengthHeader: [payload.length.toString()],
+              },
+            );
           }
           downloadCount++;
           return ResponseBody.fromBytes(
@@ -421,10 +434,17 @@ void main() {
       await tester.tap(find.text('打开更新'));
       await tester.pumpAndSettle();
 
-      // 常驻浏览器下载按钮可见
+      // 常驻浏览器下载按钮可见（点击后会经过测速优选再调用 openUrl）
       expect(find.text('浏览器下载'), findsOneWidget);
       await tester.tap(find.text('浏览器下载'));
-      await tester.pump();
+      final openUrlDeadline = DateTime.now().add(const Duration(seconds: 5));
+      while (DateTime.now().isBefore(openUrlDeadline) &&
+          !windowCalls.any((c) => c.method == 'openUrl')) {
+        await tester.runAsync(
+          () => Future<void>.delayed(const Duration(milliseconds: 25)),
+        );
+        await tester.pump(const Duration(milliseconds: 50));
+      }
       expect(windowCalls.any((c) => c.method == 'openUrl'), isTrue);
 
       // 点击立即更新 -> 下载一次 -> 触发 INSTALL_PERMISSION_REQUIRED
@@ -463,8 +483,15 @@ void main() {
       final validSha = sha256.convert(payload).toString();
       service.customDio = Dio()
         ..httpClientAdapter = _RoutingDioAdapter((options) async {
-          if (options.headers['Range'] == 'bytes=0-0') {
-            return ResponseBody.fromBytes(payload.sublist(0, 1), 206);
+          if (options.headers['Range'] == 'bytes=0-262143') {
+            return ResponseBody.fromBytes(
+              payload,
+              206,
+              headers: {
+                'content-range': ['bytes 0-${payload.length - 1}/${payload.length}'],
+                Headers.contentLengthHeader: [payload.length.toString()],
+              },
+            );
           }
           return ResponseBody.fromBytes(
             payload,
@@ -567,7 +594,7 @@ void main() {
         final entry = platforms[pKey] as Map<String, dynamic>;
         expect(
           entry['backupUrl']?.toString(),
-          startsWith('https://gh-proxy.com/'),
+          startsWith('https://edgeone.gh-proxy.org/'),
         );
       }
 
@@ -575,6 +602,7 @@ void main() {
           File('../.github/workflows/release.yml').readAsStringSync();
       expect(releaseYml, contains("'ios': ('Mellow-Music-iOS.ipa'"));
       expect(releaseYml, contains("manifest['publishDate']"));
+      expect(releaseYml, contains("mirror_prefix = 'https://edgeone.gh-proxy.org/'"));
 
       final issText = File('windows/installer.iss').readAsStringSync();
       expect(issText, contains('PrivilegesRequiredOverridesAllowed=dialog'));

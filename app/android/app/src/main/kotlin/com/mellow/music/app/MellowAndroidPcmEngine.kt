@@ -717,7 +717,9 @@ class MellowAndroidPcmEngine(
                 if (pendingSeekUs >= 0L) {
                     return pendingSeekUs
                 }
-                if (!paused) {
+                // 首帧音频尚未送达（尚未触发 listener.onPrepared）时，绝不因 paused == true 阻塞在解码前，
+                // 确保解码器先完成首帧解码、建好 AudioTrack 并回调 onPrepared，再于 writeSamplesToTrack 内安全暂停
+                if (!paused || !hasDeliveredAudio) {
                     return -1L
                 }
                 try {

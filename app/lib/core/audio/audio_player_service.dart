@@ -33,6 +33,8 @@ class AudioPlayerService extends ChangeNotifier {
   static const String _prefsQueueSnapshotKey = 'mellow_last_queue_snapshot_v1';
   static const int _maxPersistedQueueTracks = 80;
   static const Duration _positionNotifyThrottle = Duration(milliseconds: 100);
+  static const MethodChannel _androidAudioChannel =
+      MethodChannel('com.kline.mellow_music/android_audio');
 
   final AudioPlayerBackend _backend;
   StreamSubscription<Duration>? _positionSub;
@@ -107,8 +109,25 @@ class AudioPlayerService extends ChangeNotifier {
       LxSourceEngine.instance.preferredQuality;
   String _observedActiveSourceId = LxSourceEngine.instance.activeSourceId;
   bool _notifPermPromptScheduled = false;
+  bool _globalIslandOverlayEnabled = false;
+  bool _isVivoFamilyDevice = false;
+  bool _hasOverlayPermission = false;
+  bool _isUpdatingGlobalIsland = false;
+  int _globalIslandOpId = 0;
+  int _globalIslandRefreshId = 0;
   bool _isDisposed = false;
   bool get isDisposed => _isDisposed;
+
+  bool get globalIslandOverlayEnabled => _globalIslandOverlayEnabled;
+  bool get isVivoFamilyDevice => _isVivoFamilyDevice;
+  bool get hasOverlayPermission => _hasOverlayPermission;
+
+  bool get _isAndroidGlobalIslandSupported {
+    if (kIsWeb) return false;
+    if (Platform.isAndroid) return true;
+    return isRunningInTest &&
+        debugDefaultTargetPlatformOverride == TargetPlatform.android;
+  }
 
   /// 当前曲目是否正在异步加载歌词中
   bool get isLoadingLyrics => _isLoadingLyrics;
@@ -375,6 +394,162 @@ class AudioPlayerService extends ChangeNotifier {
       },
     );
     WindowsTrayService.instance.init();
+    unawaited(refreshGlobalIslandStatus());
+  }
+
+  void _updateGlobalIslandFields({
+    bool? enabled,
+    bool? isVivoFamily,
+    bool? hasPermission,
+  }) {
+    if (_isDisposed) return;
+    final nextEnabled = enabled ?? _globalIslandOverlayEnabled;
+    final nextVivo = isVivoFamily ?? _isVivoFamilyDevice;
+    final nextPerm = hasPermission ?? _hasOverlayPermission;
+    if (nextEnabled == _globalIslandOverlayEnabled &&
+        nextVivo == _isVivoFamilyDevice &&
+        nextPerm == _hasOverlayPermission) {
+      return;
+    }
+    _globalIslandOverlayEnabled = nextEnabled;
+    _isVivoFamilyDevice = nextVivo;
+    _hasOverlayPermission = nextPerm;
+    notifyListeners();
+  }
+
+  /// 刷新并同步 Android 跨应用全局悬浮原子岛状态与权限（非 Android 平台安全空操作）
+  Future<void> refreshGlobalIslandStatus() async {
+    if (_isDisposed ||
+        !_isAndroidGlobalIslandSupported ||
+        _isUpdatingGlobalIsland) {
+      return;
+    }
+    final refreshId = ++_globalIslandRefreshId;
+    final startOpId = _globalIslandOpId;
+    try {
+      final info = await _androidAudioChannel
+          .invokeMapMethod<String, dynamic>('getGlobalIslandInfo');
+      if (_isDisposed ||
+          _isUpdatingGlobalIsland ||
+          refreshId != _globalIslandRefreshId ||
+          startOpId != _globalIslandOpId ||
+          info == null) {
+        return;
+      }
+
+      final isVivo = info['isVivoFamily'] == true;
+      final canDraw = info['canDrawOverlays'] == true;
+      final nativeEnabled = info['enabled'] == true;
+      final persisted =
+          StorageService.instance.getGlobalIslandOverlayEnabled();
+
+      late final bool targetEnabled;
+      if (persisted == true) {
+        targetEnabled = canDraw;
+      } else if (persisted == false) {
+        targetEnabled = false;
+      } else {
+        // 首次升级未手动设置：仅 vivo/iQOO 且已授悬浮窗权限时默认自动开启，避免与其他品牌原生岛叠影
+        targetEnabled = isVivo && canDraw;
+      }
+
+      bool effectiveEnabled = targetEnabled;
+      if (persisted != null || targetEnabled || nativeEnabled) {
+        final syncOk = await _androidAudioChannel.invokeMethod<bool>(
+          'setGlobalIslandEnabled',
+          <String, dynamic>{'enabled': targetEnabled},
+        );
+        if (_isDisposed ||
+            _isUpdatingGlobalIsland ||
+            refreshId != _globalIslandRefreshId ||
+            startOpId != _globalIslandOpId) {
+          return;
+        }
+        if (targetEnabled && syncOk == false) {
+          effectiveEnabled = false;
+        }
+      }
+
+      _updateGlobalIslandFields(
+        enabled: effectiveEnabled,
+        isVivoFamily: isVivo,
+        hasPermission: canDraw,
+      );
+    } catch (_) {
+      // 兼容尚未挂载原生通道的无头测试或低版本运行环境
+    }
+  }
+
+  /// 设置并持久化 Android 跨应用全局悬浮原子岛开关（开启且未授权时按需请求悬浮窗权限）
+  Future<bool> setGlobalIslandOverlayEnabled(
+    bool enabled, {
+    bool requestPermissionIfNeeded = true,
+  }) async {
+    if (_isDisposed || !_isAndroidGlobalIslandSupported) return false;
+    final opId = ++_globalIslandOpId;
+    _isUpdatingGlobalIsland = true;
+
+    try {
+      if (!enabled) {
+        await StorageService.instance.saveGlobalIslandOverlayEnabled(false);
+        try {
+          await _androidAudioChannel.invokeMethod<bool>(
+            'setGlobalIslandEnabled',
+            <String, dynamic>{'enabled': false},
+          );
+        } on MissingPluginException {
+          // 兼容无原生插件的单测环境
+        }
+        if (_isDisposed || opId != _globalIslandOpId) return false;
+        _updateGlobalIslandFields(enabled: false);
+        return true;
+      }
+
+      bool canDraw =
+          await _androidAudioChannel.invokeMethod<bool>('canDrawOverlays') ??
+              false;
+      if (_isDisposed || opId != _globalIslandOpId) return false;
+
+      if (!canDraw && requestPermissionIfNeeded) {
+        canDraw = await _androidAudioChannel
+                .invokeMethod<bool>('requestOverlayPermission') ??
+            false;
+        if (_isDisposed || opId != _globalIslandOpId) return false;
+      }
+
+      if (!canDraw) {
+        _updateGlobalIslandFields(
+          enabled: false,
+          hasPermission: false,
+        );
+        return false;
+      }
+
+      final nativeApplied = await _androidAudioChannel.invokeMethod<bool>(
+        'setGlobalIslandEnabled',
+        <String, dynamic>{'enabled': true},
+      );
+      if (_isDisposed || opId != _globalIslandOpId) return false;
+
+      final success = nativeApplied ?? true;
+      if (success) {
+        await StorageService.instance.saveGlobalIslandOverlayEnabled(true);
+      }
+      _updateGlobalIslandFields(
+        enabled: success,
+        hasPermission: canDraw,
+      );
+      return success;
+    } on MissingPluginException {
+      return false;
+    } catch (e) {
+      debugPrint('[AudioPlayerService] 切换全局悬浮原子岛开关异常: $e');
+      return false;
+    } finally {
+      if (opId == _globalIslandOpId) {
+        _isUpdatingGlobalIsland = false;
+      }
+    }
   }
 
   void _clearQueuedOnlineAudioUrls({int? preserveIndex}) {
@@ -1285,7 +1460,7 @@ class AudioPlayerService extends ChangeNotifier {
       _notifPermPromptScheduled = true;
       unawaited(StorageService.instance.markPromptedNotificationPermission());
       unawaited(
-        const MethodChannel('com.kline.mellow_music/android_audio')
+        _androidAudioChannel
             .invokeMethod<dynamic>('requestNotificationPermission')
             .catchError((Object _) => null),
       );
@@ -3277,6 +3452,9 @@ class AudioPlayerService extends ChangeNotifier {
   void dispose() {
     if (_isDisposed) return;
     _isDisposed = true;
+    _globalIslandOpId++;
+    _globalIslandRefreshId++;
+    _isUpdatingGlobalIsland = false;
     _updateLoadingState(() {
       _playSessionId++;
       _transitioningSessionId = null;

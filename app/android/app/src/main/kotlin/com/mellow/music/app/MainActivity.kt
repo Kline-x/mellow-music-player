@@ -26,6 +26,7 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
@@ -40,6 +41,9 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         private const val REQ_NOTIFICATION_PERMISSION = 4002
         private const val REQ_OVERLAY_PERMISSION = 4003
         private const val REQ_PICK_MUSIC_DIRECTORY = 4004
+
+        private const val NATIVE_ISLAND_PREFS = "mellow_native_island_prefs"
+        private const val KEY_GLOBAL_ISLAND_ENABLED = "global_island_enabled"
     }
 
     private var androidAudioChannel: MethodChannel? = null
@@ -47,6 +51,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
     private var lxJsSandbox: MellowLxJsSandbox? = null
     private var playbackService: MellowPlaybackService? = null
     private var isServiceBound: Boolean = false
+    private var isActivityForeground: Boolean = false
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val mediaStoreExecutor = Executors.newSingleThreadExecutor()
@@ -64,6 +69,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
             isServiceBound = true
             playbackService = service
             service.setCallback(this@MainActivity)
+            service.setAppInForeground(isActivityForeground)
 
             val actions = pendingServiceActions.toList()
             pendingServiceActions.clear()
@@ -73,7 +79,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
-            playbackService?.setCallback(null)
+            playbackService?.clearCallback(this@MainActivity)
             playbackService = null
             isServiceBound = false
         }
@@ -89,7 +95,31 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         bindPlaybackServiceIfNeeded()
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityForeground = true
+        (playbackService ?: MellowPlaybackService.activeInstance)?.setAppInForeground(true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isActivityForeground = true
+        (playbackService ?: MellowPlaybackService.activeInstance)?.setAppInForeground(true)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (!isChangingConfigurations) {
+            isActivityForeground = false
+            (playbackService ?: MellowPlaybackService.activeInstance)?.setAppInForeground(false)
+        }
+    }
+
     override fun onDestroy() {
+        if (!isChangingConfigurations) {
+            isActivityForeground = false
+            playbackService?.setAppInForeground(false)
+        }
         pendingAudioPermResult = null
         pendingNotificationPermResult = null
         pendingOverlayPermResult = null
@@ -98,7 +128,7 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
         mediaStoreExecutor.shutdownNow()
         lxJsSandbox?.disposeAll()
         lxJsSandbox = null
-        playbackService?.setCallback(null)
+        playbackService?.clearCallback(this@MainActivity)
         if (isServiceBound) {
             try {
                 unbindService(serviceConnection)
@@ -464,6 +494,42 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
                     "openNotificationSettings" -> {
                         result.success(openAppNotificationSettings())
                     }
+                    "getGlobalIslandInfo" -> {
+                        val svc = playbackService ?: MellowPlaybackService.activeInstance
+                        val prefs = getSharedPreferences(NATIVE_ISLAND_PREFS, Context.MODE_PRIVATE)
+                        val enabled = svc?.isGlobalIslandEnabled()
+                            ?: prefs.getBoolean(KEY_GLOBAL_ISLAND_ENABLED, false)
+                        val visible = svc?.isGlobalIslandVisible() ?: false
+                        result.success(
+                            mapOf(
+                                "manufacturer" to (Build.MANUFACTURER ?: ""),
+                                "brand" to (Build.BRAND ?: ""),
+                                "isVivoFamily" to isVivoOrIqooDevice(),
+                                "canDrawOverlays" to checkOverlayPermission(),
+                                "enabled" to enabled,
+                                "visible" to visible
+                            )
+                        )
+                    }
+                    "canDrawOverlays" -> {
+                        result.success(checkOverlayPermission())
+                    }
+                    "requestOverlayPermission" -> {
+                        handleRequestOverlayPermission(result)
+                    }
+                    "setGlobalIslandEnabled" -> {
+                        val enabled = call.argument<Boolean>("enabled") ?: false
+                        if (enabled && !checkOverlayPermission()) {
+                            result.success(false)
+                        } else {
+                            getSharedPreferences(NATIVE_ISLAND_PREFS, Context.MODE_PRIVATE)
+                                .edit()
+                                .putBoolean(KEY_GLOBAL_ISLAND_ENABLED, enabled)
+                                .apply()
+                            withPlaybackService { it.setGlobalIslandEnabled(enabled) }
+                            result.success(true)
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -638,7 +704,9 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
             REQ_OVERLAY_PERMISSION -> {
                 val res = pendingOverlayPermResult
                 pendingOverlayPermResult = null
-                res?.success(checkOverlayPermission())
+                val granted = checkOverlayPermission()
+                (playbackService ?: MellowPlaybackService.activeInstance)?.syncGlobalIslandVisibility()
+                res?.success(granted)
             }
             REQ_PICK_MUSIC_DIRECTORY -> {
                 val res = pendingPickDirResult
@@ -774,6 +842,28 @@ class MainActivity : FlutterActivity(), MellowPlaybackService.ServiceCallback {
             return emptyList()
         }
         return items
+    }
+
+    private fun isVivoOrIqooDevice(): Boolean {
+        val manufacturer = Build.MANUFACTURER?.lowercase(Locale.ROOT) ?: ""
+        val brand = Build.BRAND?.lowercase(Locale.ROOT) ?: ""
+        if (manufacturer.contains("vivo") || manufacturer.contains("iqoo") ||
+            brand.contains("vivo") || brand.contains("iqoo")
+        ) {
+            return true
+        }
+        return !readSystemProperty("ro.vivo.os.version").isNullOrBlank()
+    }
+
+    @Suppress("PrivateApi")
+    private fun readSystemProperty(key: String): String? {
+        return try {
+            val spClass = Class.forName("android.os.SystemProperties")
+            val getMethod = spClass.getMethod("get", String::class.java, String::class.java)
+            (getMethod.invoke(null, key, "") as? String)?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: Throwable) {
+            null
+        }
     }
 
     private fun openAppNotificationSettings(): Boolean {

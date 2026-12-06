@@ -152,6 +152,8 @@ class StorageService {
   static const _keyDeviceId = 'mellow_device_id_v1';
   static const _keyPairedDeviceKeys = 'mellow_lan_paired_device_keys_v1';
   static const String _promptedNotifPermKey = 'mellow_prompted_notif_perm_v1';
+  static const _keyGlobalIslandOverlayEnabled =
+      'mellow_global_island_overlay_enabled';
 
   // --- 本机稳定设备标识与局域网已配对设备密钥表 ---
 
@@ -537,6 +539,15 @@ class StorageService {
   /// 标记已自动触发过 Android 通知权限首次引导请求
   Future<void> markPromptedNotificationPermission() async {
     await _prefs?.setBool(_promptedNotifPermKey, true);
+  }
+
+  /// 读取跨应用全局悬浮原子岛开关持久化值（null 代表尚未由用户显式设置）
+  bool? getGlobalIslandOverlayEnabled() =>
+      _prefs?.getBool(_keyGlobalIslandOverlayEnabled);
+
+  /// 持久化跨应用全局悬浮原子岛开关状态
+  Future<void> saveGlobalIslandOverlayEnabled(bool enabled) async {
+    await _prefs?.setBool(_keyGlobalIslandOverlayEnabled, enabled);
   }
 
   // --- 主题偏好 ---

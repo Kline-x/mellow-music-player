@@ -33,6 +33,7 @@ class _MobileSystemIslandStatusCardState
 
   bool _checking = false;
   bool? _hasNotificationPermission;
+  bool _togglingGlobalIsland = false;
 
   bool get _isAndroid =>
       !kIsWeb && defaultTargetPlatform == TargetPlatform.android;
@@ -41,6 +42,14 @@ class _MobileSystemIslandStatusCardState
       !kIsWeb &&
       (defaultTargetPlatform == TargetPlatform.iOS ||
           defaultTargetPlatform == TargetPlatform.macOS);
+
+  AudioPlayerService? _tryReadPlayer(BuildContext context) {
+    try {
+      return context.read<AudioPlayerService>();
+    } on ProviderNotFoundException {
+      return null;
+    }
+  }
 
   @override
   void initState() {
@@ -73,6 +82,14 @@ class _MobileSystemIslandStatusCardState
           .invokeMethod<bool>('hasNotificationPermission');
     } catch (_) {
       granted = null;
+    }
+    if (mounted) {
+      final player = _tryReadPlayer(context);
+      if (player != null) {
+        try {
+          await player.refreshGlobalIslandStatus();
+        } catch (_) {}
+      }
     }
     if (mounted) {
       setState(() {
@@ -122,15 +139,14 @@ class _MobileSystemIslandStatusCardState
       title: '系统灵动岛 / 原子岛开启指南',
       icon: Icons.help_outline_rounded,
       body: '1. vivo / iQOO（OriginOS 原子岛）：\n'
-          '• 打开「设置 -> 通知与状态栏 -> 原子岛 -> 开启原子随身听」，并确保本应用通知权限已开启；\n'
-          '• 说明：老版本 OriginOS 4 系统受内置包名白名单限制，锁屏与控制中心可正常控歌，状态栏可开启上方「应用内灵动岛胶囊」作为兜底。\n\n'
+          '• 直接开启本卡片内的「跨应用全局悬浮原子岛（实时歌词胶囊）」开关并授予悬浮窗权限，即可免 Root 突破系统白名单限制，在桌面、微信等任意应用顶部实时弹出黑曜歌词胶囊（收起态直接滚动显示当前实时歌词，前奏/无词自动回退歌名，轻触展开完整播控大卡，切回润音前台自动隐身防重影）；\n'
+          '• 原生系统补充：也可打开「设置 -> 通知与状态栏 -> 原子岛 -> 开启原子随身听」并保持通知权限开启，锁屏与控制中心可正常控歌。\n\n'
           '2. OPPO / 一加 / 真我（ColorOS 流体云）：\n'
-          '• 打开「设置 -> 通知与状态栏 -> 流体云」，开启媒体开关，并允许应用通知与后台运行。\n\n'
+          '• 打开「设置 -> 通知与状态栏 -> 流体云」，开启媒体开关，并允许应用通知与后台运行（原生流体云生效机型全局胶囊默认关闭防双岛重叠，如需顶部胶囊看词可手动开启）。\n\n'
           '3. 荣耀（MagicOS 灵动胶囊）：\n'
           '• 打开「设置 -> 通知和状态栏 -> 灵动胶囊」，开启媒体胶囊与通知权限。\n\n'
           '4. 小米 / Redmi（HyperOS 超级岛）：\n'
-          '• 打开「设置 -> 通知与状态栏 -> 焦点通知 / 超级岛」，开启焦点通知权限；\n'
-          '• 建议将润音省电策略设为无限制（高电量后台保活），退后台即可触发超级岛。\n\n'
+          '• 打开「设置 -> 通知与状态栏 -> 焦点通知 / 超级岛」，开启焦点通知权限；建议将润音省电策略设为无限制（高电量后台保活），退后台即可触发超级岛（原生超级岛生效机型全局胶囊默认关闭防双岛重叠，如需顶部胶囊看词也可手动开启）。\n\n'
           '5. iPhone（iOS 灵动岛）：\n'
           '• 锁屏或退后台自动接入系统灵动岛与控制中心，支持轻按/长按展开控制。',
       secondaryActionText: _isAndroid ? '前往系统设置' : null,
@@ -138,14 +154,77 @@ class _MobileSystemIslandStatusCardState
     );
   }
 
+  Future<void> _toggleGlobalIslandOverlay(
+    AudioPlayerService? player,
+    bool value,
+  ) async {
+    if (_togglingGlobalIsland) return;
+    if (player == null) {
+      showMellowToast(
+        context,
+        '请在播放服务初始化完成后切换全局悬浮原子岛',
+        icon: Icons.info_outline_rounded,
+      );
+      return;
+    }
+    setState(() => _togglingGlobalIsland = true);
+    bool ok = false;
+    try {
+      ok = await player.setGlobalIslandOverlayEnabled(value);
+    } catch (e) {
+      debugPrint('切换跨应用全局悬浮原子岛异常: $e');
+      ok = false;
+    } finally {
+      if (mounted) {
+        setState(() => _togglingGlobalIsland = false);
+      }
+    }
+    if (!mounted) return;
+    if (value && !ok) {
+      showMellowToast(
+        context,
+        player.hasOverlayPermission
+            ? '跨应用全局悬浮原子岛开启失败，请重试或检查后台弹出权限'
+            : '尚未授予「在其他应用上层显示」悬浮窗权限，请在系统设置开启后返回润音',
+        icon: Icons.layers_outlined,
+      );
+    } else if (value && ok) {
+      showMellowToast(
+        context,
+        '已开启跨应用全局悬浮原子岛，切至桌面或其他应用自动悬浮',
+        icon: Icons.check_circle_rounded,
+      );
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = context.watch<ThemeProvider>();
+    final player = _tryReadPlayer(context);
+    if (player == null) {
+      return _buildCard(context, theme, null);
+    }
+    return ListenableBuilder(
+      listenable: player,
+      builder: (context, _) => _buildCard(context, theme, player),
+    );
+  }
+
+  Widget _buildCard(
+    BuildContext context,
+    ThemeProvider theme,
+    AudioPlayerService? player,
+  ) {
     final bool granted = _hasNotificationPermission == true;
     final bool isPermissionMissing =
         _isAndroid && !_checking && _hasNotificationPermission == false;
     final Color warningOrange =
         theme.isDarkMode ? const Color(0xFFFB923C) : const Color(0xFFEA580C);
+
+    final bool isVivoFamily = player?.isVivoFamilyDevice ?? false;
+    final bool globalOverlayEnabled =
+        player?.globalIslandOverlayEnabled ?? false;
+    final bool hasOverlayPerm = player?.hasOverlayPermission ?? false;
 
     final String statusTitle;
     final String statusDesc;
@@ -270,6 +349,7 @@ class _MobileSystemIslandStatusCardState
                 ),
               if (_isAndroid)
                 SoftButton(
+                  key: const Key('system_island_recheck_btn'),
                   label: '重新检测',
                   icon: Icons.refresh_rounded,
                   isPill: true,
@@ -287,6 +367,117 @@ class _MobileSystemIslandStatusCardState
               ),
             ],
           ),
+          if (_isAndroid) ...[
+            const SizedBox(height: 12),
+            Container(
+              key: const Key('global_island_overlay_switch_row'),
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              decoration: BoxDecoration(
+                color: (isVivoFamily || globalOverlayEnabled)
+                    ? theme.accentColor
+                        .withValues(alpha: theme.isDarkMode ? 0.1 : 0.06)
+                    : theme.canvasColor
+                        .withValues(alpha: theme.isDarkMode ? 0.45 : 0.65),
+                borderRadius: MellowRadii.borderR12,
+                border: Border.all(
+                  color: (isVivoFamily || globalOverlayEnabled)
+                      ? theme.accentColor.withValues(alpha: 0.32)
+                      : theme.borderColor.withValues(alpha: 0.45),
+                  width: 0.85,
+                ),
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(7),
+                    decoration: BoxDecoration(
+                      color: theme.accentColor.withValues(alpha: 0.14),
+                      borderRadius: BorderRadius.circular(9),
+                    ),
+                    child: Icon(
+                      Icons.picture_in_picture_alt_rounded,
+                      color: theme.accentColor,
+                      size: 18,
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 4,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            Text(
+                              '跨应用全局悬浮原子岛（实时歌词胶囊）',
+                              style: TextStyle(
+                                fontWeight: FontWeight.bold,
+                                fontSize: 13,
+                                color: theme.textPrimary,
+                              ),
+                            ),
+                            if (isVivoFamily)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                    horizontal: 6, vertical: 1.5),
+                                decoration: BoxDecoration(
+                                  color: theme.accentColor,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: const Text(
+                                  'vivo / iQOO 专享推荐',
+                                  style: TextStyle(
+                                    fontSize: 9.5,
+                                    fontWeight: FontWeight.bold,
+                                    color: Colors.white,
+                                    height: 1.15,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          isVivoFamily
+                              ? '突破系统包名白名单限制，退回桌面或切换微信时在顶部自动弹出『实时歌词胶囊岛』，轻触展开完整播控大卡（前台自动隐身不重影）'
+                              : '退回桌面或其他应用时在顶部悬浮展示『实时歌词胶囊岛』（小米超级岛/流体云等原生岛已生效机型默认关闭防双岛重叠，如需顶部胶囊看词可手动开启）',
+                          maxLines: 4,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            fontSize: 11,
+                            height: 1.35,
+                            color: theme.textMuted,
+                          ),
+                        ),
+                        if (player != null && !hasOverlayPerm) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            '开启需授予「在其他应用上层显示」悬浮窗权限',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.w500,
+                              color: warningOrange,
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 6),
+                  Switch(
+                    key: const Key('global_island_overlay_switch'),
+                    value: globalOverlayEnabled,
+                    onChanged: _togglingGlobalIsland
+                        ? null
+                        : (val) => _toggleGlobalIslandOverlay(player, val),
+                  ),
+                ],
+              ),
+            ),
+          ],
         ],
       ),
     );

@@ -387,7 +387,7 @@ jobs:
           manifest.pop('_sha256Policy', None)
 
           repo_base = f'https://github.com/Kline-x/mellow-music-player/releases/download/{release_tag}'
-          mirror_prefix = 'https://gh-proxy.com/'
+          mirror_prefix = 'https://edgeone.gh-proxy.org/'
           asset_map = {
               'windows': ('Mellow-Music-Windows-x64-Setup.exe', 'in_app_download'),
               'macos': ('Mellow-Music-macOS.dmg', 'in_app_download'),
