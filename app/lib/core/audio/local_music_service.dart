@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:math' as math;
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
@@ -276,12 +278,14 @@ class _AudioHeaderMetadata {
   final String? title;
   final String? artist;
   final String? album;
+  final List<LyricLine> lyrics;
 
   const _AudioHeaderMetadata({
     this.duration = Duration.zero,
     this.title,
     this.artist,
     this.album,
+    this.lyrics = const [],
   });
 }
 
@@ -478,12 +482,53 @@ class LocalMusicService extends ChangeNotifier {
     return ok;
   }
 
-  /// 从持久化中读取本地曲库
+  /// 占位歌手集合（用于过滤无效元数据并触发在线歌词仅按歌名降级检索）
+  static const Set<String> _placeholderArtists = {
+    '本地音乐',
+    '本地音乐人',
+    '未知歌手',
+    '未知艺术家',
+    '未知音频',
+    '<unknown>',
+    'unknown',
+    '群星',
+    'various artists',
+  };
+
+  /// 旧版默认 2 行提示假歌词特征文本
+  static const String _legacyPlaceholderLyricMarker =
+      '本地音频文件，支持同目录同名 .lrc 歌词自动加载';
+
+  /// 判断歌手名是否属于无效占位文本或纯数字
+  static bool isPlaceholderArtist(String? artist) {
+    if (artist == null) return true;
+    final normalized = artist.trim().toLowerCase();
+    if (normalized.isEmpty) return true;
+    if (_placeholderArtists.contains(normalized)) return true;
+    if (RegExp(r'^\d+$').hasMatch(normalized)) return true;
+    return false;
+  }
+
+  /// 判断歌词列表是否包含旧版 2 行默认假占位歌词
+  static bool hasLegacyPlaceholderLyrics(List<LyricLine> lyrics) {
+    if (lyrics.isEmpty) return false;
+    return lyrics.any((l) => l.text.contains(_legacyPlaceholderLyricMarker));
+  }
+
+  /// 从持久化中读取本地曲库（自动清洗历史 2 行假占位歌词并异步回写存储）
   void loadFromStorage() {
     final savedTracks = StorageService.instance.getLocalTracks();
+    bool needsPersistCleaned = false;
     if (savedTracks != null) {
       _localTracks.clear();
-      _localTracks.addAll(savedTracks);
+      for (final track in savedTracks) {
+        if (hasLegacyPlaceholderLyrics(track.lyrics)) {
+          _localTracks.add(track.copyWith(lyrics: const []));
+          needsPersistCleaned = true;
+        } else {
+          _localTracks.add(track);
+        }
+      }
     }
 
     final savedDirs = StorageService.instance.getLocalDirectories();
@@ -491,7 +536,45 @@ class LocalMusicService extends ChangeNotifier {
       _scannedDirectories.clear();
       _scannedDirectories.addAll(savedDirs);
     }
+    if (needsPersistCleaned) {
+      unawaited(StorageService.instance.saveLocalTracks(_localTracks));
+    }
     notifyListeners();
+  }
+
+  /// 回写并持久化指定本地曲目的最新歌词
+  Future<bool> updateTrackLyrics(
+    String trackId,
+    List<LyricLine> lyrics,
+  ) async {
+    if (trackId.trim().isEmpty || lyrics.isEmpty) return false;
+    final idx = _localTracks.indexWhere((t) => t.id == trackId);
+    if (idx == -1) return false;
+    _localTracks[idx] = _localTracks[idx].copyWith(
+      lyrics: List<LyricLine>.unmodifiable(lyrics),
+    );
+    await StorageService.instance.saveLocalTracks(_localTracks);
+    notifyListeners();
+    return true;
+  }
+
+  /// 从本地音频文件提取歌词：优先读取同级 `.lrc`（大小写不敏感），未命中则读取文件头内嵌歌词
+  Future<List<LyricLine>> extractLocalLyricsFromFile(File audioFile) async {
+    if (kIsWeb) return const [];
+    try {
+      if (!await audioFile.exists()) return const [];
+      final siblingLrc = await _readSiblingLrcFile(audioFile);
+      if (siblingLrc.isNotEmpty) {
+        return List<LyricLine>.unmodifiable(siblingLrc);
+      }
+      final headerMeta = await _readAudioHeaderMetadata(audioFile);
+      if (headerMeta.lyrics.isNotEmpty) {
+        return List<LyricLine>.unmodifiable(headerMeta.lyrics);
+      }
+    } catch (_) {
+      // 文件不可读或损坏时静默降级返回空列表
+    }
+    return const [];
   }
 
   static const int minValidAudioFileBytes = 64 * 1024;
@@ -677,9 +760,11 @@ class LocalMusicService extends ChangeNotifier {
 
             final title = rawTitle.isNotEmpty ? rawTitle : fallbackMeta.title;
             final artist =
-                rawArtist.isNotEmpty ? rawArtist : fallbackMeta.artist;
+                (rawArtist.isNotEmpty && !isPlaceholderArtist(rawArtist))
+                    ? rawArtist
+                    : fallbackMeta.artist;
             final album = rawAlbum.isNotEmpty ? rawAlbum : fallbackMeta.album;
-            final lrcLyrics = await _readSiblingLrcFile(File(path));
+            final lrcLyrics = await extractLocalLyricsFromFile(File(path));
 
             final track = Track(
               id: buildStableTrackId(path),
@@ -692,8 +777,8 @@ class LocalMusicService extends ChangeNotifier {
               localPath: path,
               audioUrl: null,
               lyrics: lrcLyrics.isNotEmpty
-                  ? lrcLyrics
-                  : _defaultLocalLyrics(title, artist),
+                  ? List<LyricLine>.unmodifiable(lrcLyrics)
+                  : const [],
             );
 
             final folderPath = normalizeTrackPath(p.dirname(path));
@@ -952,11 +1037,11 @@ class LocalMusicService extends ChangeNotifier {
       source: 'local',
       localPath: file.path,
       audioUrl: null,
-      lyrics: _defaultLocalLyrics(parsed.title, parsed.artist),
+      lyrics: const [],
     );
   }
 
-  /// 异步解析音频基础头信息（时长 / ID3 / FLAC STREAMINFO）与同级 `.lrc` 歌词文件
+  /// 异步解析音频基础头信息（时长 / ID3 / FLAC / M4A 标签与内嵌歌词）与同级 `.lrc` 歌词文件
   Future<Track> parseAudioFileAsync(File file) async {
     final parsed = _parseFileNameAndAlbum(file.path);
     final id = buildStableTrackId(file.path);
@@ -966,12 +1051,16 @@ class LocalMusicService extends ChangeNotifier {
     final title = (headerMeta.title != null && headerMeta.title!.isNotEmpty)
         ? headerMeta.title!
         : parsed.title;
-    final artist = (headerMeta.artist != null && headerMeta.artist!.isNotEmpty)
+    final artist = (headerMeta.artist != null &&
+            headerMeta.artist!.isNotEmpty &&
+            !isPlaceholderArtist(headerMeta.artist))
         ? headerMeta.artist!
         : parsed.artist;
     final album = (headerMeta.album != null && headerMeta.album!.isNotEmpty)
         ? headerMeta.album!
         : parsed.album;
+    final resolvedLyrics =
+        lrcLyrics.isNotEmpty ? lrcLyrics : headerMeta.lyrics;
 
     return Track(
       id: id,
@@ -983,74 +1072,219 @@ class LocalMusicService extends ChangeNotifier {
       source: 'local',
       localPath: file.path,
       audioUrl: null,
-      lyrics: lrcLyrics.isNotEmpty
-          ? lrcLyrics
-          : _defaultLocalLyrics(title, artist),
+      lyrics: resolvedLyrics.isNotEmpty
+          ? List<LyricLine>.unmodifiable(resolvedLyrics)
+          : const [],
     );
   }
+
+  static final RegExp _leadingTrackNumberPattern = RegExp(
+    r'^(?:\[\d{1,3}\]\s*|\(\d{1,3}\)\s*|【\d{1,3}】\s*|\d{1,3}\s*[\.、]\s*|\d{1,3}\s+-\s+|\d{1,2}\s*[-_]\s*)',
+  );
+  static final RegExp _letterOrCjkPattern = RegExp(
+    r'[a-zA-Z\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]',
+  );
+  static final RegExp _digitsOnlyPattern = RegExp(r'^\d+$');
 
   ({String title, String artist, String album}) _parseFileNameAndAlbum(
     String filePath,
   ) {
-    final filenameWithoutExt = p.basenameWithoutExtension(filePath);
+    final filenameWithoutExt = p.basenameWithoutExtension(filePath).trim();
     final ext = p.extension(filePath).replaceAll('.', '').toUpperCase();
 
-    String artist = '本地音乐';
-    String title = filenameWithoutExt;
+    var cleanName = filenameWithoutExt;
+    final numberMatch = _leadingTrackNumberPattern.firstMatch(cleanName);
+    if (numberMatch != null) {
+      final candidate = cleanName.substring(numberMatch.end).trim();
+      // 若剥离前导曲目号后为空（如 `1997.mp3` 或 `01.mp3`），保留原文件名避免误伤
+      if (candidate.isNotEmpty) {
+        cleanName = candidate;
+      }
+    }
 
-    // 智能切分 "歌手 - 歌曲名" 或 "歌手_歌曲名"
-    if (filenameWithoutExt.contains(' - ')) {
-      final parts = filenameWithoutExt.split(' - ');
+    String artist = '本地音乐';
+    String title = cleanName;
+
+    // 依次支持 ' - ' -> '_' -> 紧凑单个 '-'（左右均含中文或字母且左侧非纯数字）
+    if (cleanName.contains(' - ')) {
+      final parts = cleanName.split(' - ');
       if (parts.length >= 2) {
         artist = parts[0].trim();
         title = parts.sublist(1).join(' - ').trim();
       }
-    } else if (filenameWithoutExt.contains('_')) {
-      final parts = filenameWithoutExt.split('_');
+    } else if (cleanName.contains('_')) {
+      final parts = cleanName.split('_');
       if (parts.length >= 2) {
         artist = parts[0].trim();
         title = parts.sublist(1).join('_').trim();
+      }
+    } else {
+      final firstDash = cleanName.indexOf('-');
+      final lastDash = cleanName.lastIndexOf('-');
+      if (firstDash > 0 &&
+          firstDash == lastDash &&
+          firstDash < cleanName.length - 1) {
+        final left = cleanName.substring(0, firstDash).trim();
+        final right = cleanName.substring(firstDash + 1).trim();
+        if (left.isNotEmpty &&
+            right.isNotEmpty &&
+            !_digitsOnlyPattern.hasMatch(left) &&
+            _letterOrCjkPattern.hasMatch(left) &&
+            _letterOrCjkPattern.hasMatch(right)) {
+          artist = left;
+          title = right;
+        }
       }
     }
 
     return (
       title: title.isNotEmpty ? title : '未知音频',
-      artist: artist.isNotEmpty ? artist : '本地音乐人',
+      artist: artist.isNotEmpty ? artist : '本地音乐',
       album: ext.isNotEmpty ? '本地 $ext 离线曲库' : '本地离线曲库',
     );
   }
 
-  List<LyricLine> _defaultLocalLyrics(String title, String artist) => [
-        LyricLine(time: Duration.zero, text: '♪ $title - $artist ♪'),
-        const LyricLine(
-          time: Duration(seconds: 4),
-          text: '本地音频文件，支持同目录同名 .lrc 歌词自动加载',
-        ),
-      ];
+  static const int _maxLrcFileBytes = 1024 * 1024;
+  static const int _maxEmbeddedLyricBytes = 512 * 1024;
+  static const int _maxId3TextFrameBytes = 4096;
+  static const int _maxId3TagScanBytes = 8 * 1024 * 1024;
 
-  /// 异步读取同目录同名 `.lrc` 歌词文件
+  /// 解析原始歌词文本：优先尝试 LRC 时间轴解析；若无时间轴且非空行数 >= 2，按每行 4s 转为滚动行
+  static List<LyricLine> _parseRawLyricText(String raw) {
+    final cleaned = raw.replaceAll('\x00', '').trim();
+    if (cleaned.isEmpty) return const [];
+    final lrcLines = LyricLine.parseLrc(cleaned);
+    if (lrcLines.isNotEmpty) {
+      return List<LyricLine>.unmodifiable(lrcLines);
+    }
+    final nonEmptyLines = cleaned
+        .split(RegExp(r'\r\n|\r|\n'))
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty)
+        .toList();
+    if (nonEmptyLines.length < 2) return const [];
+    return List<LyricLine>.unmodifiable([
+      for (int i = 0; i < nonEmptyLines.length; i++)
+        LyricLine(
+          time: Duration(seconds: i * 4),
+          text: nonEmptyLines[i],
+        ),
+    ]);
+  }
+
+  String _decodeUtf16TextFull(List<int> bytes, {required bool bigEndian}) {
+    var start = 0;
+    var isBigEndian = bigEndian;
+    if (bytes.length >= 2) {
+      if (bytes[0] == 0xFF && bytes[1] == 0xFE) {
+        isBigEndian = false;
+        start = 2;
+      } else if (bytes[0] == 0xFE && bytes[1] == 0xFF) {
+        isBigEndian = true;
+        start = 2;
+      }
+    }
+    final units = <int>[];
+    for (int i = start; i + 1 < bytes.length; i += 2) {
+      final codeUnit = isBigEndian
+          ? ((bytes[i] << 8) | bytes[i + 1])
+          : (bytes[i] | (bytes[i + 1] << 8));
+      if (codeUnit != 0) {
+        units.add(codeUnit);
+      }
+    }
+    return String.fromCharCodes(units);
+  }
+
+  String _decodeLrcBytes(List<int> bytes) {
+    if (bytes.length >= 3 &&
+        bytes[0] == 0xEF &&
+        bytes[1] == 0xBB &&
+        bytes[2] == 0xBF) {
+      return utf8.decode(bytes.sublist(3), allowMalformed: true);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE) {
+      return _decodeUtf16TextFull(bytes.sublist(2), bigEndian: false);
+    }
+    if (bytes.length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF) {
+      return _decodeUtf16TextFull(bytes.sublist(2), bigEndian: true);
+    }
+    try {
+      return utf8.decode(bytes, allowMalformed: false);
+    } catch (_) {
+      return utf8.decode(bytes, allowMalformed: true);
+    }
+  }
+
+  /// 异步读取同目录 `.lrc` 歌词文件（优先 fast-path 同名检查，未命中则列目录忽略大小写与歌名/歌手名匹配）
   Future<List<LyricLine>> _readSiblingLrcFile(File audioFile) async {
     try {
+      final dirPath = p.dirname(audioFile.path);
       final baseName = p.basenameWithoutExtension(audioFile.path);
-      final lrcFile = File(p.join(p.dirname(audioFile.path), '$baseName.lrc'));
-      if (!await lrcFile.exists()) return const [];
-      final len = await lrcFile.length();
-      // 防止异常超大文件误命名 .lrc 占满内存（上限 1MB）
-      if (len <= 0 || len > 1024 * 1024) return const [];
-      final bytes = await lrcFile.readAsBytes();
-      String content;
-      try {
-        content = utf8.decode(bytes);
-      } catch (_) {
-        content = latin1.decode(bytes);
+      File? matchedLrc;
+
+      final fastLower = File(p.join(dirPath, '$baseName.lrc'));
+      if (await fastLower.exists()) {
+        matchedLrc = fastLower;
+      } else {
+        final fastUpper = File(p.join(dirPath, '$baseName.LRC'));
+        if (await fastUpper.exists()) {
+          matchedLrc = fastUpper;
+        }
       }
+
+      if (matchedLrc == null) {
+        final dir = Directory(dirPath);
+        if (await dir.exists()) {
+          final parsed = _parseFileNameAndAlbum(audioFile.path);
+          final targetBaseLower = '${baseName.toLowerCase()}.lrc';
+          final targetArtistTitleLower =
+              (!isPlaceholderArtist(parsed.artist) && parsed.title.isNotEmpty)
+                  ? '${parsed.artist.toLowerCase()} - ${parsed.title.toLowerCase()}.lrc'
+                  : null;
+          final targetTitleLower = parsed.title.isNotEmpty
+              ? '${parsed.title.toLowerCase()}.lrc'
+              : null;
+
+          File? artistTitleMatch;
+          File? titleMatch;
+          await for (final entity in dir
+              .list(followLinks: false)
+              .handleError((Object _) {})) {
+            if (entity is! File) continue;
+            final nameLower = p.basename(entity.path).toLowerCase();
+            if (!nameLower.endsWith('.lrc')) continue;
+            if (nameLower == targetBaseLower) {
+              matchedLrc = entity;
+              break;
+            }
+            if (targetArtistTitleLower != null &&
+                nameLower == targetArtistTitleLower &&
+                artistTitleMatch == null) {
+              artistTitleMatch = entity;
+            } else if (targetTitleLower != null &&
+                nameLower == targetTitleLower &&
+                titleMatch == null) {
+              titleMatch = entity;
+            }
+          }
+          matchedLrc ??= artistTitleMatch ?? titleMatch;
+        }
+      }
+
+      if (matchedLrc == null) return const [];
+      final len = await matchedLrc.length();
+      // 防止异常超大文件误命名 .lrc 占满内存（上限 1MB）
+      if (len <= 0 || len > _maxLrcFileBytes) return const [];
+      final bytes = await matchedLrc.readAsBytes();
+      final content = _decodeLrcBytes(bytes);
       return LyricLine.parseLrc(content);
     } catch (_) {
       return const [];
     }
   }
 
-  /// 轻量读取常见音频格式头部（WAV / FLAC / MP3 CBR+VBR / M4A）计算真实时长与基础标签
+  /// 轻量读取常见音频格式头部（WAV / FLAC / MP3 CBR+VBR / M4A）计算真实时长与基础标签/内嵌歌词
   Future<_AudioHeaderMetadata> _readAudioHeaderMetadata(File file) async {
     RandomAccessFile? raf;
     try {
@@ -1067,7 +1301,7 @@ class LocalMusicService extends ChangeNotifier {
               headBytes[1] == 0x4C &&
               headBytes[2] == 0x61 &&
               headBytes[3] == 0x43)) {
-        return _parseFlacHeader(headBytes);
+        return await _parseFlacHeader(raf, fileLen, headBytes);
       }
 
       if (ext == '.wav' ||
@@ -1095,7 +1329,9 @@ class LocalMusicService extends ChangeNotifier {
     } catch (_) {
       // 损坏或非标准测试占位文件静默降级
     } finally {
-      await raf?.close();
+      try {
+        await raf?.close();
+      } catch (_) {}
     }
     return const _AudioHeaderMetadata();
   }
@@ -1106,54 +1342,68 @@ class LocalMusicService extends ChangeNotifier {
       ((b[o + 2] & 0xFF) << 8) |
       (b[o + 3] & 0xFF);
 
+  static int _readUint32LE(List<int> b, int o) =>
+      (b[o] & 0xFF) |
+      ((b[o + 1] & 0xFF) << 8) |
+      ((b[o + 2] & 0xFF) << 16) |
+      ((b[o + 3] & 0xFF) << 24);
+
+  Future<({String type, int headerLen, int boxSize})?> _readIsoBoxHeader(
+    RandomAccessFile raf,
+    int offset,
+    int parentEnd,
+  ) async {
+    if (offset < 0 || offset + 8 > parentEnd) return null;
+    await raf.setPosition(offset);
+    final toRead = math.min(16, parentEnd - offset);
+    final header = await raf.read(toRead);
+    if (header.length < 8) return null;
+    final rawSize = _readUint32BE(header, 0);
+    final boxType = String.fromCharCodes(header.sublist(4, 8));
+    int boxSize = rawSize;
+    int headerLen = 8;
+    if (rawSize == 1) {
+      if (header.length < 16) return null;
+      final hi = _readUint32BE(header, 8);
+      final lo = _readUint32BE(header, 12);
+      if ((hi & 0x80000000) != 0) return null;
+      boxSize = (hi << 32) | lo;
+      headerLen = 16;
+    } else if (rawSize == 0) {
+      boxSize = parentEnd - offset;
+    }
+    if (boxSize < headerLen || boxSize > parentEnd - offset) return null;
+    return (type: boxType, headerLen: headerLen, boxSize: boxSize);
+  }
+
   Future<_AudioHeaderMetadata> _parseM4aHeader(
     RandomAccessFile raf,
     int fileLen,
   ) async {
+    Duration duration = Duration.zero;
+    String? title;
+    String? artist;
+    String? album;
+    List<LyricLine> lyrics = const [];
+
     int offset = 0;
     int steps = 0;
     while (offset + 8 <= fileLen && steps < 64) {
       steps++;
-      await raf.setPosition(offset);
-      final header = await raf.read(16);
-      if (header.length < 8) break;
-      final rawSize = _readUint32BE(header, 0);
-      final boxType = String.fromCharCodes(header.sublist(4, 8));
-      int boxSize = rawSize;
-      int headerLen = 8;
-      if (rawSize == 1) {
-        if (header.length < 16) break;
-        boxSize = (_readUint32BE(header, 8) << 32) | _readUint32BE(header, 12);
-        headerLen = 16;
-      } else if (rawSize == 0) {
-        boxSize = fileLen - offset;
-      }
-      if (boxSize < headerLen || offset + boxSize > fileLen) break;
+      final box = await _readIsoBoxHeader(raf, offset, fileLen);
+      if (box == null) break;
 
-      if (boxType == 'moov') {
-        var cur = offset + headerLen;
-        final childEnd = offset + boxSize;
+      if (box.type == 'moov') {
+        var cur = offset + box.headerLen;
+        final moovEnd = offset + box.boxSize;
         int innerSteps = 0;
-        while (cur + 8 <= childEnd && innerSteps < 32) {
+        while (cur + 8 <= moovEnd && innerSteps < 64) {
           innerSteps++;
-          await raf.setPosition(cur);
-          final ch = await raf.read(16);
-          if (ch.length < 8) break;
-          final cRawSize = _readUint32BE(ch, 0);
-          final cType = String.fromCharCodes(ch.sublist(4, 8));
-          int cSize = cRawSize;
-          int cHeaderLen = 8;
-          if (cRawSize == 1) {
-            if (ch.length < 16) break;
-            cSize = (_readUint32BE(ch, 8) << 32) | _readUint32BE(ch, 12);
-            cHeaderLen = 16;
-          } else if (cRawSize == 0) {
-            cSize = childEnd - cur;
-          }
-          if (cSize < cHeaderLen || cur + cSize > childEnd) break;
+          final child = await _readIsoBoxHeader(raf, cur, moovEnd);
+          if (child == null) break;
 
-          if (cType == 'mvhd') {
-            await raf.setPosition(cur + cHeaderLen);
+          if (child.type == 'mvhd' && duration == Duration.zero) {
+            await raf.setPosition(cur + child.headerLen);
             final mvhdBody = await raf.read(32);
             if (mvhdBody.isNotEmpty) {
               final version = mvhdBody[0];
@@ -1164,55 +1414,328 @@ class LocalMusicService extends ChangeNotifier {
                 durationUnits = _readUint32BE(mvhdBody, 16);
               } else if (version == 1 && mvhdBody.length >= 32) {
                 timescale = _readUint32BE(mvhdBody, 20);
-                durationUnits =
-                    (_readUint32BE(mvhdBody, 24) << 32) | _readUint32BE(mvhdBody, 28);
+                final hi = _readUint32BE(mvhdBody, 24);
+                final lo = _readUint32BE(mvhdBody, 28);
+                if ((hi & 0x80000000) == 0) {
+                  durationUnits = (hi << 32) | lo;
+                }
               }
-              if (timescale > 0 && durationUnits > 0) {
+              if (timescale > 0 &&
+                  durationUnits > 0 &&
+                  durationUnits < (1 << 48)) {
                 final durationMs = (durationUnits * 1000) ~/ timescale;
-                return _AudioHeaderMetadata(
-                  duration: Duration(milliseconds: durationMs),
-                );
+                duration = Duration(milliseconds: durationMs);
               }
             }
-            return const _AudioHeaderMetadata();
+          } else if (child.type == 'udta') {
+            final metaRes = await _parseM4aUdtaMetadata(
+              raf,
+              cur + child.headerLen,
+              cur + child.boxSize,
+            );
+            title ??= metaRes.title;
+            artist ??= metaRes.artist;
+            album ??= metaRes.album;
+            if (lyrics.isEmpty && metaRes.lyrics.isNotEmpty) {
+              lyrics = metaRes.lyrics;
+            }
+          } else if (child.type == 'meta') {
+            final metaRes = await _parseM4aMetaBox(
+              raf,
+              cur + child.headerLen,
+              cur + child.boxSize,
+            );
+            title ??= metaRes.title;
+            artist ??= metaRes.artist;
+            album ??= metaRes.album;
+            if (lyrics.isEmpty && metaRes.lyrics.isNotEmpty) {
+              lyrics = metaRes.lyrics;
+            }
           }
-          cur += cSize;
+          cur += child.boxSize;
         }
         break;
       }
-      offset += boxSize;
+      offset += box.boxSize;
+    }
+
+    return _AudioHeaderMetadata(
+      duration: duration,
+      title: title,
+      artist: artist,
+      album: album,
+      lyrics: lyrics,
+    );
+  }
+
+  Future<_AudioHeaderMetadata> _parseM4aUdtaMetadata(
+    RandomAccessFile raf,
+    int start,
+    int end,
+  ) async {
+    var cur = start;
+    int steps = 0;
+    while (cur + 8 <= end && steps < 32) {
+      steps++;
+      final child = await _readIsoBoxHeader(raf, cur, end);
+      if (child == null) break;
+      if (child.type == 'meta') {
+        return await _parseM4aMetaBox(
+          raf,
+          cur + child.headerLen,
+          cur + child.boxSize,
+        );
+      }
+      cur += child.boxSize;
     }
     return const _AudioHeaderMetadata();
   }
 
-  _AudioHeaderMetadata _parseFlacHeader(List<int> bytes) {
-    // fLaC (4B) + BlockHeader (4B) + STREAMINFO (34B) = 至少 42 字节
-    if (bytes.length < 42) return const _AudioHeaderMetadata();
-    if (bytes[0] != 0x66 ||
-        bytes[1] != 0x4C ||
-        bytes[2] != 0x61 ||
-        bytes[3] != 0x43) {
+  Future<_AudioHeaderMetadata> _parseM4aMetaBox(
+    RandomAccessFile raf,
+    int metaContentStart,
+    int metaEnd,
+  ) async {
+    if (metaContentStart + 8 > metaEnd) return const _AudioHeaderMetadata();
+    await raf.setPosition(metaContentStart);
+    final probe = await raf.read(8);
+    if (probe.length < 8) return const _AudioHeaderMetadata();
+
+    // 标准 MP4 FullBox 的 meta 头含 4B version/flags，兼容极少数未写这 4B 直接放子盒的文件
+    final directTag = String.fromCharCodes(probe.sublist(4, 8));
+    final hasNoVersionFlags =
+        directTag == 'hdlr' || directTag == 'ilst' || directTag == 'keys';
+    var cur = hasNoVersionFlags ? metaContentStart : metaContentStart + 4;
+
+    int steps = 0;
+    while (cur + 8 <= metaEnd && steps < 32) {
+      steps++;
+      final child = await _readIsoBoxHeader(raf, cur, metaEnd);
+      if (child == null) break;
+      if (child.type == 'ilst') {
+        return await _parseM4aIlstBox(
+          raf,
+          cur + child.headerLen,
+          cur + child.boxSize,
+        );
+      }
+      cur += child.boxSize;
+    }
+    return const _AudioHeaderMetadata();
+  }
+
+  Future<_AudioHeaderMetadata> _parseM4aIlstBox(
+    RandomAccessFile raf,
+    int ilstStart,
+    int ilstEnd,
+  ) async {
+    String? title;
+    String? artist;
+    String? album;
+    List<LyricLine> lyrics = const [];
+
+    var cur = ilstStart;
+    int steps = 0;
+    while (cur + 8 <= ilstEnd && steps < 64) {
+      steps++;
+      final item = await _readIsoBoxHeader(raf, cur, ilstEnd);
+      if (item == null) break;
+
+      final type = item.type;
+      // 跳过封面图片盒 covr 与非目标大盒，防止读取图片造成多余 I/O 与 OOM
+      final isLyricAtom = type == '\u00A9lyr';
+      final isTextAtom =
+          type == '\u00A9nam' || type == '\u00A9ART' || type == '\u00A9alb';
+      final maxItemSize =
+          isLyricAtom ? _maxEmbeddedLyricBytes : _maxId3TextFrameBytes * 4;
+
+      if (type != 'covr' &&
+          (isLyricAtom || isTextAtom) &&
+          item.boxSize <= maxItemSize) {
+        final itemText = await _readM4aIlstItemText(
+          raf,
+          cur + item.headerLen,
+          cur + item.boxSize,
+          maxBodyBytes: maxItemSize,
+        );
+        if (itemText != null && itemText.isNotEmpty) {
+          if (type == '\u00A9nam') {
+            title ??= itemText;
+          } else if (type == '\u00A9ART') {
+            artist ??= itemText;
+          } else if (type == '\u00A9alb') {
+            album ??= itemText;
+          } else if (type == '\u00A9lyr' && lyrics.isEmpty) {
+            lyrics = _parseRawLyricText(itemText);
+          }
+        }
+      }
+      cur += item.boxSize;
+    }
+
+    return _AudioHeaderMetadata(
+      title: title,
+      artist: artist,
+      album: album,
+      lyrics: lyrics,
+    );
+  }
+
+  Future<String?> _readM4aIlstItemText(
+    RandomAccessFile raf,
+    int start,
+    int end, {
+    required int maxBodyBytes,
+  }) async {
+    var cur = start;
+    int steps = 0;
+    while (cur + 8 <= end && steps < 16) {
+      steps++;
+      final dataBox = await _readIsoBoxHeader(raf, cur, end);
+      if (dataBox == null) break;
+      final bodyLen = dataBox.boxSize - dataBox.headerLen;
+      if (dataBox.type == 'data' && bodyLen > 8 && bodyLen <= maxBodyBytes) {
+        await raf.setPosition(cur + dataBox.headerLen);
+        final body = await raf.read(bodyLen);
+        if (body.length > 8) {
+          final dataType = _readUint32BE(body, 0) & 0x00FFFFFF;
+          if (dataType == 0 || dataType == 1 || dataType == 2) {
+            final textBytes = body.sublist(8);
+            final decoded = dataType == 2
+                ? _decodeUtf16TextFull(textBytes, bigEndian: true)
+                : utf8.decode(textBytes, allowMalformed: true);
+            final cleaned = decoded.replaceAll('\x00', '').trim();
+            if (cleaned.isNotEmpty) return cleaned;
+          }
+        }
+      }
+      cur += dataBox.boxSize;
+    }
+    return null;
+  }
+
+  Future<_AudioHeaderMetadata> _parseFlacHeader(
+    RandomAccessFile raf,
+    int fileLen,
+    List<int> headBytes,
+  ) async {
+    if (fileLen < 42 || headBytes.length < 4) {
       return const _AudioHeaderMetadata();
     }
-    final blockType = bytes[4] & 0x7F;
-    if (blockType != 0) return const _AudioHeaderMetadata();
-
-    // STREAMINFO 从第 8 字节起；偏移 +10..+17 共 8 字节包含：
-    // 20-bit sampleRate | 3-bit channels | 5-bit bps | 36-bit totalSamples
-    const s = 8 + 10;
-    final sampleRate =
-        (bytes[s] << 12) | (bytes[s + 1] << 4) | ((bytes[s + 2] >> 4) & 0x0F);
-    final totalSamples = ((bytes[s + 3] & 0x0F) << 32) |
-        (bytes[s + 4] << 24) |
-        (bytes[s + 5] << 16) |
-        (bytes[s + 6] << 8) |
-        bytes[s + 7];
-
-    if (sampleRate <= 0 || totalSamples <= 0) {
+    if (headBytes[0] != 0x66 ||
+        headBytes[1] != 0x4C ||
+        headBytes[2] != 0x61 ||
+        headBytes[3] != 0x43) {
       return const _AudioHeaderMetadata();
     }
-    final durationMs = (totalSamples * 1000) ~/ sampleRate;
-    return _AudioHeaderMetadata(duration: Duration(milliseconds: durationMs));
+
+    Duration duration = Duration.zero;
+    String? title;
+    String? artist;
+    String? album;
+    List<LyricLine> primaryLyrics = const [];
+    List<LyricLine> fallbackLyrics = const [];
+
+    int offset = 4;
+    int blocksRead = 0;
+    bool isLast = false;
+
+    while (!isLast && blocksRead < 16 && offset + 4 <= fileLen) {
+      await raf.setPosition(offset);
+      final bh = await raf.read(4);
+      if (bh.length < 4) break;
+
+      isLast = (bh[0] & 0x80) != 0;
+      final blockType = bh[0] & 0x7F;
+      final blockLen = (bh[1] << 16) | (bh[2] << 8) | bh[3];
+      final bodyStart = offset + 4;
+      if (blockLen < 0 || bodyStart + blockLen > fileLen) break;
+      blocksRead++;
+
+      if (blockType == 0 && blockLen >= 18) {
+        final info = await raf.read(math.min(blockLen, 34));
+        if (info.length >= 18) {
+          // STREAMINFO 偏移 +10..+17 共 8 字节包含：
+          // 20-bit sampleRate | 3-bit channels | 5-bit bps | 36-bit totalSamples
+          const s = 10;
+          final sampleRate = (info[s] << 12) |
+              (info[s + 1] << 4) |
+              ((info[s + 2] >> 4) & 0x0F);
+          final totalSamples = ((info[s + 3] & 0x0F) << 32) |
+              (info[s + 4] << 24) |
+              (info[s + 5] << 16) |
+              (info[s + 6] << 8) |
+              info[s + 7];
+          if (sampleRate > 0 && totalSamples > 0) {
+            duration = Duration(
+              milliseconds: (totalSamples * 1000) ~/ sampleRate,
+            );
+          }
+        }
+      } else if (blockType == 4 &&
+          blockLen > 0 &&
+          blockLen <= _maxEmbeddedLyricBytes) {
+        final commentBytes = await raf.read(blockLen);
+        if (commentBytes.length == blockLen) {
+          var pos = 0;
+          if (pos + 4 <= commentBytes.length) {
+            final vendorLen = _readUint32LE(commentBytes, pos);
+            pos += 4;
+            if (vendorLen >= 0 && pos + vendorLen + 4 <= commentBytes.length) {
+              pos += vendorLen;
+              final commentCount = _readUint32LE(commentBytes, pos);
+              pos += 4;
+              for (int i = 0;
+                  i < commentCount && i < 512 && pos + 4 <= commentBytes.length;
+                  i++) {
+                final itemLen = _readUint32LE(commentBytes, pos);
+                pos += 4;
+                if (itemLen < 0 || pos + itemLen > commentBytes.length) break;
+                final entry = utf8.decode(
+                  commentBytes.sublist(pos, pos + itemLen),
+                  allowMalformed: true,
+                );
+                pos += itemLen;
+
+                final eqIdx = entry.indexOf('=');
+                if (eqIdx <= 0) continue;
+                final key = entry.substring(0, eqIdx).trim().toUpperCase();
+                final val = entry.substring(eqIdx + 1).trim();
+                if (val.isEmpty) continue;
+
+                if (key == 'TITLE') {
+                  title ??= val;
+                } else if (key == 'ARTIST') {
+                  artist ??= val;
+                } else if (key == 'ALBUM') {
+                  album ??= val;
+                } else if (key == 'LYRICS') {
+                  final parsed = _parseRawLyricText(val);
+                  if (parsed.isNotEmpty) {
+                    primaryLyrics = parsed;
+                  }
+                } else if (key == 'UNSYNCEDLYRICS') {
+                  final parsed = _parseRawLyricText(val);
+                  if (parsed.isNotEmpty && fallbackLyrics.isEmpty) {
+                    fallbackLyrics = parsed;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+
+      offset = bodyStart + blockLen;
+    }
+
+    return _AudioHeaderMetadata(
+      duration: duration,
+      title: title,
+      artist: artist,
+      album: album,
+      lyrics: primaryLyrics.isNotEmpty ? primaryLyrics : fallbackLyrics,
+    );
   }
 
   Future<_AudioHeaderMetadata> _parseWavHeader(
@@ -1231,21 +1754,20 @@ class LocalMusicService extends ChangeNotifier {
     int offset = 12;
     int byteRate = 0;
     int dataSize = 0;
-    final scanBytes = fileLen < 8192 ? headBytes : await () async {
-      await raf.setPosition(0);
-      return await raf.read(8192);
-    }();
-
-    int readUint32LE(List<int> b, int o) =>
-        b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24);
+    final scanBytes = fileLen < 8192
+        ? headBytes
+        : await () async {
+            await raf.setPosition(0);
+            return await raf.read(8192);
+          }();
 
     while (offset + 8 <= scanBytes.length) {
       final chunkId = String.fromCharCodes(scanBytes.sublist(offset, offset + 4));
-      final chunkSize = readUint32LE(scanBytes, offset + 4);
+      final chunkSize = _readUint32LE(scanBytes, offset + 4);
       final dataStart = offset + 8;
 
       if (chunkId == 'fmt ' && dataStart + 12 <= scanBytes.length) {
-        byteRate = readUint32LE(scanBytes, dataStart + 8);
+        byteRate = _readUint32LE(scanBytes, dataStart + 8);
       } else if (chunkId == 'data') {
         dataSize = chunkSize;
         break;
@@ -1262,6 +1784,30 @@ class LocalMusicService extends ChangeNotifier {
     return const _AudioHeaderMetadata();
   }
 
+  static bool _isValidId3FrameId(List<int> bytes) {
+    if (bytes.length < 4) return false;
+    for (int i = 0; i < 4; i++) {
+      final c = bytes[i];
+      final isUpper = c >= 0x41 && c <= 0x5A;
+      final isLower = c >= 0x61 && c <= 0x7A;
+      final isDigit = c >= 0x30 && c <= 0x39;
+      if (!isUpper && !isLower && !isDigit) return false;
+    }
+    return true;
+  }
+
+  static List<int> _undoId3Unsynchronisation(List<int> bytes) {
+    final result = <int>[];
+    for (int i = 0; i < bytes.length; i++) {
+      final b = bytes[i];
+      result.add(b);
+      if (b == 0xFF && i + 1 < bytes.length && bytes[i + 1] == 0x00) {
+        i++;
+      }
+    }
+    return result;
+  }
+
   Future<_AudioHeaderMetadata> _parseMp3Header(
     RandomAccessFile raf,
     int fileLen,
@@ -1271,52 +1817,113 @@ class LocalMusicService extends ChangeNotifier {
     String? title;
     String? artist;
     String? album;
+    List<LyricLine> lyrics = const [];
 
     if (headBytes.length >= 10 &&
         headBytes[0] == 0x49 &&
         headBytes[1] == 0x44 &&
         headBytes[2] == 0x33) {
       final majorVer = headBytes[3];
+      final headerFlags = headBytes[5];
       final tagSize = ((headBytes[6] & 0x7F) << 21) |
           ((headBytes[7] & 0x7F) << 14) |
           ((headBytes[8] & 0x7F) << 7) |
           (headBytes[9] & 0x7F);
-      audioOffset = 10 + tagSize;
-
-      // 仅读取头 64KB 内的文本标签（TIT2/TPE1/TALB），防止嵌大图导致多余 I/O
-      final tagReadLen = audioOffset < 65536 ? audioOffset : 65536;
-      List<int> tagBytes = headBytes;
-      if (tagReadLen > headBytes.length) {
-        await raf.setPosition(0);
-        tagBytes = await raf.read(tagReadLen);
-      }
+      final tagEnd = math.min(10 + tagSize, fileLen);
+      final hasFooter = (headerFlags & 0x10) != 0;
+      audioOffset = 10 + tagSize + (hasFooter ? 10 : 0);
 
       if (majorVer == 3 || majorVer == 4) {
         int pos = 10;
-        while (pos + 10 <= tagBytes.length) {
-          final frameId = String.fromCharCodes(tagBytes.sublist(pos, pos + 4));
-          if (frameId.codeUnits.every((c) => c == 0)) break;
-          final frameSize = majorVer == 4
-              ? (((tagBytes[pos + 4] & 0x7F) << 21) |
-                  ((tagBytes[pos + 5] & 0x7F) << 14) |
-                  ((tagBytes[pos + 6] & 0x7F) << 7) |
-                  (tagBytes[pos + 7] & 0x7F))
-              : ((tagBytes[pos + 4] << 24) |
-                  (tagBytes[pos + 5] << 16) |
-                  (tagBytes[pos + 6] << 8) |
-                  tagBytes[pos + 7]);
-          if (frameSize <= 0 || pos + 10 + frameSize > tagBytes.length) break;
-
-          if (frameId == 'TIT2' || frameId == 'TPE1' || frameId == 'TALB') {
-            final text = _decodeId3TextFrame(
-              tagBytes.sublist(pos + 10, pos + 10 + frameSize),
-            );
-            if (text != null && text.isNotEmpty) {
-              if (frameId == 'TIT2') title = text;
-              if (frameId == 'TPE1') artist = text;
-              if (frameId == 'TALB') album = text;
+        if ((headerFlags & 0x40) != 0 && pos + 4 <= tagEnd) {
+          await raf.setPosition(pos);
+          final extLenBytes = await raf.read(4);
+          if (extLenBytes.length == 4) {
+            final extSize = majorVer == 4
+                ? (((extLenBytes[0] & 0x7F) << 21) |
+                    ((extLenBytes[1] & 0x7F) << 14) |
+                    ((extLenBytes[2] & 0x7F) << 7) |
+                    (extLenBytes[3] & 0x7F))
+                : _readUint32BE(extLenBytes, 0);
+            final nextPos = majorVer == 4 ? pos + extSize : pos + 4 + extSize;
+            if (extSize >= 0 && nextPos > pos && nextPos <= tagEnd) {
+              pos = nextPos;
             }
           }
+        }
+
+        final tagLimit = math.min(tagEnd, _maxId3TagScanBytes);
+        final globalUnsync = majorVer == 3 && (headerFlags & 0x80) != 0;
+        int framesRead = 0;
+
+        while (pos + 10 <= tagLimit && framesRead < 64) {
+          await raf.setPosition(pos);
+          final fh = await raf.read(10);
+          if (fh.length < 10) break;
+          if (fh[0] == 0 && fh[1] == 0 && fh[2] == 0 && fh[3] == 0) break;
+          if (!_isValidId3FrameId(fh)) break;
+
+          final frameId = String.fromCharCodes(fh.sublist(0, 4));
+          final frameSize = majorVer == 4
+              ? (((fh[4] & 0x7F) << 21) |
+                  ((fh[5] & 0x7F) << 14) |
+                  ((fh[6] & 0x7F) << 7) |
+                  (fh[7] & 0x7F))
+              : _readUint32BE(fh, 4);
+          if (frameSize <= 0 || pos + 10 + frameSize > tagLimit) break;
+
+          final frameFlags2 = fh[9];
+          framesRead++;
+
+          final isCompressedOrEncrypted = majorVer == 4
+              ? (frameFlags2 & 0x0C) != 0
+              : (frameFlags2 & 0xC0) != 0;
+          final frameUnsync =
+              globalUnsync || (majorVer == 4 && (frameFlags2 & 0x02) != 0);
+
+          if (!isCompressedOrEncrypted) {
+            if ((frameId == 'TIT2' || frameId == 'TPE1' || frameId == 'TALB') &&
+                frameSize <= _maxId3TextFrameBytes) {
+              List<int> payload = await raf.read(frameSize);
+              if (payload.length == frameSize) {
+                if (frameUnsync) {
+                  payload = _undoId3Unsynchronisation(payload);
+                }
+                if (majorVer == 4 &&
+                    (frameFlags2 & 0x01) != 0 &&
+                    payload.length > 4) {
+                  payload = payload.sublist(4);
+                }
+                final text = _decodeId3TextFrame(payload);
+                if (text != null && text.isNotEmpty) {
+                  if (frameId == 'TIT2') title ??= text;
+                  if (frameId == 'TPE1') artist ??= text;
+                  if (frameId == 'TALB') album ??= text;
+                }
+              }
+            } else if (frameId == 'USLT' &&
+                frameSize <= _maxEmbeddedLyricBytes) {
+              List<int> payload = await raf.read(frameSize);
+              if (payload.length == frameSize) {
+                if (frameUnsync) {
+                  payload = _undoId3Unsynchronisation(payload);
+                }
+                final rawLyrics = _decodeId3UsltFrame(
+                  payload,
+                  majorVer: majorVer,
+                  frameFlags2: frameFlags2,
+                );
+                if (rawLyrics != null && rawLyrics.isNotEmpty) {
+                  final parsed = _parseRawLyricText(rawLyrics);
+                  if (parsed.isNotEmpty && lyrics.isEmpty) {
+                    lyrics = parsed;
+                  }
+                }
+              }
+            }
+          }
+
+          // APIC 等大帧或非目标帧不读取体内容，直接推进偏移并在下一轮 setPosition 跳过
           pos += 10 + frameSize;
         }
       }
@@ -1337,6 +1944,7 @@ class LocalMusicService extends ChangeNotifier {
       title: title,
       artist: artist,
       album: album,
+      lyrics: lyrics,
     );
   }
 
@@ -1426,6 +2034,69 @@ class LocalMusicService extends ChangeNotifier {
     return Duration.zero;
   }
 
+  String? _decodeId3UsltFrame(
+    List<int> payload, {
+    required int majorVer,
+    required int frameFlags2,
+  }) {
+    int offset = 0;
+    if (majorVer == 4 && (frameFlags2 & 0x01) != 0) {
+      if (payload.length <= 4) return null;
+      offset += 4;
+    }
+    if (offset + 4 >= payload.length) return null;
+    final encoding = payload[offset];
+    // 跳过 1B encoding + 3B language
+    offset += 4;
+
+    int textStart = -1;
+    if (encoding == 0 || encoding == 3) {
+      for (int i = offset; i < payload.length; i++) {
+        if (payload[i] == 0x00) {
+          textStart = i + 1;
+          break;
+        }
+      }
+    } else if (encoding == 1 || encoding == 2) {
+      for (int i = offset; i + 1 < payload.length; i += 2) {
+        if (payload[i] == 0x00 && payload[i + 1] == 0x00) {
+          textStart = i + 2;
+          break;
+        }
+      }
+    } else {
+      return null;
+    }
+
+    if (textStart < 0 || textStart >= payload.length) return null;
+    final body = payload.sublist(textStart);
+    if (body.isEmpty) return null;
+    try {
+      String raw;
+      if (encoding == 0) {
+        raw = _decodeLatin1OrUtf8(body);
+      } else if (encoding == 3) {
+        raw = utf8.decode(body, allowMalformed: true);
+      } else {
+        raw = _decodeUtf16Bytes(body, bigEndian: encoding == 2);
+      }
+      final cleaned = raw.replaceAll('\x00', '').trim();
+      return cleaned.isEmpty ? null : cleaned;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  String _decodeLatin1OrUtf8(List<int> bytes) {
+    final hasHighByte = bytes.any((b) => b >= 0x80);
+    if (hasHighByte) {
+      try {
+        return utf8.decode(bytes, allowMalformed: false);
+      } catch (_) {}
+    }
+    return latin1.decode(bytes);
+  }
+
   String? _decodeId3TextFrame(List<int> payload) {
     if (payload.isEmpty) return null;
     final encoding = payload[0];
@@ -1434,7 +2105,7 @@ class LocalMusicService extends ChangeNotifier {
     try {
       String raw;
       if (encoding == 0) {
-        raw = latin1.decode(body);
+        raw = _decodeLatin1OrUtf8(body);
       } else if (encoding == 3) {
         raw = utf8.decode(body, allowMalformed: true);
       } else if (encoding == 1 || encoding == 2) {
@@ -1442,7 +2113,13 @@ class LocalMusicService extends ChangeNotifier {
       } else {
         return null;
       }
-      return raw.replaceAll('\x00', '').trim();
+      final parts = raw
+          .split('\x00')
+          .map((s) => s.trim())
+          .where((s) => s.isNotEmpty)
+          .toList();
+      if (parts.isEmpty) return null;
+      return parts.join(' / ');
     } catch (_) {
       return null;
     }

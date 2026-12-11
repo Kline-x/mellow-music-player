@@ -26,7 +26,7 @@ class MobileDailyRecommendPage extends StatelessWidget {
       listenable: DailyRecommendService.instance,
       builder: (context, _) {
         final service = DailyRecommendService.instance;
-        final tracks = service.getDailyRecommendTracks();
+        final tracks = service.getDailyRecommendTracks(limit: 30);
         final greeting = service.getGreeting();
         final dayStr = service.getFormattedDay();
         final weekdayStr = service.getFormattedWeekday();
@@ -54,16 +54,29 @@ class MobileDailyRecommendPage extends StatelessWidget {
             centerTitle: !hasFloatingIsland,
             actions: [
               IconButton(
-                icon: Icon(Icons.refresh_rounded,
-                    color: theme.textPrimary, size: 20),
+                key: const Key('mobile_daily_recommend_refresh_btn'),
+                icon: _MobileRotatingRefreshIcon(
+                  isSpinning: isLoading,
+                  color: theme.textPrimary,
+                  size: 20,
+                ),
                 tooltip: '刷新今日推荐',
-                onPressed: () => service.getDailyRecommendTracksAsync(),
+                onPressed: isLoading
+                    ? null
+                    : () => service.getDailyRecommendTracksAsync(
+                        forceRefresh: true),
               ),
             ],
           ),
-          body: CustomScrollView(
-            physics: const BouncingScrollPhysics(),
-            slivers: [
+          body: RefreshIndicator(
+            color: theme.accentColor,
+            onRefresh: () =>
+                service.getDailyRecommendTracksAsync(forceRefresh: true),
+            child: CustomScrollView(
+              physics: const AlwaysScrollableScrollPhysics(
+                parent: BouncingScrollPhysics(),
+              ),
+              slivers: [
               SliverPadding(
                 padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                 sliver: SliverToBoxAdapter(
@@ -224,7 +237,8 @@ class MobileDailyRecommendPage extends StatelessWidget {
                               icon: Icons.refresh_rounded,
                               isActive: true,
                               isPill: true,
-                              onTap: () => service.getDailyRecommendTracksAsync(),
+                              onTap: () => service.getDailyRecommendTracksAsync(
+                                  forceRefresh: true),
                             ),
                           ],
                         ],
@@ -248,8 +262,74 @@ class MobileDailyRecommendPage extends StatelessWidget {
                 ),
             ],
           ),
+          ),
         );
       },
+    );
+  }
+}
+
+class _MobileRotatingRefreshIcon extends StatefulWidget {
+  final bool isSpinning;
+  final Color color;
+  final double size;
+
+  const _MobileRotatingRefreshIcon({
+    required this.isSpinning,
+    required this.color,
+    required this.size,
+  });
+
+  @override
+  State<_MobileRotatingRefreshIcon> createState() =>
+      _MobileRotatingRefreshIconState();
+}
+
+class _MobileRotatingRefreshIconState extends State<_MobileRotatingRefreshIcon>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 750),
+    );
+    if (widget.isSpinning) {
+      _controller.repeat();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _MobileRotatingRefreshIcon oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.isSpinning && !oldWidget.isSpinning) {
+      _controller.repeat();
+    } else if (!widget.isSpinning && oldWidget.isSpinning) {
+      _controller.animateTo(1.0, duration: const Duration(milliseconds: 180)).then((_) {
+        if (mounted && !widget.isSpinning) {
+          _controller.reset();
+        }
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RotationTransition(
+      turns: _controller,
+      child: Icon(
+        Icons.refresh_rounded,
+        color: widget.color,
+        size: widget.size,
+      ),
     );
   }
 }

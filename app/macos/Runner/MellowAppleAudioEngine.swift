@@ -15,19 +15,46 @@ import FlutterMacOS
 typealias PlatformImage = NSImage
 #endif
 
-// MARK: - RBJ Biquad 实时声学滤波器系数与状态
+// MARK: - 音频路由外放检测与 RBJ Biquad 实时声学滤波器（64-bit 双精度）
+
+#if os(iOS)
+private func isCurrentAppleRouteBuiltInSpeaker() -> Bool {
+    let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+    if outputs.isEmpty {
+        return true
+    }
+    var hasBuiltInSpeaker = false
+    for output in outputs {
+        switch output.portType {
+        case .builtInSpeaker:
+            hasBuiltInSpeaker = true
+        case .headphones, .bluetoothA2DP, .bluetoothLE, .bluetoothHFP,
+             .airPlay, .carAudio, .usbAudio, .HDMI, .lineOut:
+            return false
+        default:
+            break
+        }
+    }
+    return hasBuiltInSpeaker
+}
+#endif
 
 private struct BiquadCoeffs {
-    var b0: Float = 1.0
-    var b1: Float = 0.0
-    var b2: Float = 0.0
-    var a1: Float = 0.0
-    var a2: Float = 0.0
+    var b0: Double = 1.0
+    var b1: Double = 0.0
+    var b2: Double = 0.0
+    var a1: Double = 0.0
+    var a2: Double = 0.0
 
     static let identity = BiquadCoeffs()
 
-    static func peaking(frequency: Double, sampleRate: Double, gainDb: Double, q: Double = 1.41421356) -> BiquadCoeffs {
-        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.45, abs(gainDb) > 0.01 else {
+    static func peaking(
+        frequency: Double,
+        sampleRate: Double,
+        gainDb: Double,
+        q: Double = 1.4142135623730951
+    ) -> BiquadCoeffs {
+        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.46, abs(gainDb) >= 0.05 else {
             return .identity
         }
         let a = pow(10.0, gainDb / 40.0)
@@ -46,16 +73,21 @@ private struct BiquadCoeffs {
         guard abs(a0) > 1e-12 else { return .identity }
         let invA0 = 1.0 / a0
         return BiquadCoeffs(
-            b0: Float(b0 * invA0),
-            b1: Float(b1 * invA0),
-            b2: Float(b2 * invA0),
-            a1: Float(a1 * invA0),
-            a2: Float(a2 * invA0)
+            b0: b0 * invA0,
+            b1: b1 * invA0,
+            b2: b2 * invA0,
+            a1: a1 * invA0,
+            a2: a2 * invA0
         )
     }
 
-    static func lowShelf(frequency: Double, sampleRate: Double, gainDb: Double, slope: Double = 0.85) -> BiquadCoeffs {
-        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.45, abs(gainDb) > 0.01 else {
+    static func lowShelf(
+        frequency: Double,
+        sampleRate: Double,
+        gainDb: Double,
+        slope: Double = 0.85
+    ) -> BiquadCoeffs {
+        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.46, abs(gainDb) > 0.01 else {
             return .identity
         }
         let a = pow(10.0, gainDb / 40.0)
@@ -76,21 +108,87 @@ private struct BiquadCoeffs {
         guard abs(a0) > 1e-12 else { return .identity }
         let invA0 = 1.0 / a0
         return BiquadCoeffs(
-            b0: Float(b0 * invA0),
-            b1: Float(b1 * invA0),
-            b2: Float(b2 * invA0),
-            a1: Float(a1 * invA0),
-            a2: Float(a2 * invA0)
+            b0: b0 * invA0,
+            b1: b1 * invA0,
+            b2: b2 * invA0,
+            a1: a1 * invA0,
+            a2: a2 * invA0
+        )
+    }
+
+    static func highShelf(
+        frequency: Double,
+        sampleRate: Double,
+        gainDb: Double,
+        slope: Double = 0.7071067811865476
+    ) -> BiquadCoeffs {
+        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.46, abs(gainDb) > 0.01 else {
+            return .identity
+        }
+        let a = pow(10.0, gainDb / 40.0)
+        let omega = 2.0 * Double.pi * frequency / sampleRate
+        let sinW = sin(omega)
+        let cosW = cos(omega)
+        let inner = max(0.0, (a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0)
+        let alpha = (sinW / 2.0) * sqrt(inner)
+        let twoSqrtAAlpha = 2.0 * sqrt(a) * alpha
+
+        let b0 = a * ((a + 1.0) + (a - 1.0) * cosW + twoSqrtAAlpha)
+        let b1 = -2.0 * a * ((a - 1.0) + (a + 1.0) * cosW)
+        let b2 = a * ((a + 1.0) + (a - 1.0) * cosW - twoSqrtAAlpha)
+        let a0 = (a + 1.0) - (a - 1.0) * cosW + twoSqrtAAlpha
+        let a1 = 2.0 * ((a - 1.0) - (a + 1.0) * cosW)
+        let a2 = (a + 1.0) - (a - 1.0) * cosW - twoSqrtAAlpha
+
+        guard abs(a0) > 1e-12 else { return .identity }
+        let invA0 = 1.0 / a0
+        return BiquadCoeffs(
+            b0: b0 * invA0,
+            b1: b1 * invA0,
+            b2: b2 * invA0,
+            a1: a1 * invA0,
+            a2: a2 * invA0
+        )
+    }
+
+    static func highPass(
+        frequency: Double,
+        sampleRate: Double,
+        q: Double = 0.7071067811865476
+    ) -> BiquadCoeffs {
+        guard sampleRate > 100.0, frequency > 1.0, frequency < sampleRate * 0.46, q > 0.0 else {
+            return .identity
+        }
+        let omega = 2.0 * Double.pi * frequency / sampleRate
+        let sinW = sin(omega)
+        let cosW = cos(omega)
+        let alpha = sinW / (2.0 * q)
+
+        let b0 = (1.0 + cosW) * 0.5
+        let b1 = -(1.0 + cosW)
+        let b2 = (1.0 + cosW) * 0.5
+        let a0 = 1.0 + alpha
+        let a1 = -2.0 * cosW
+        let a2 = 1.0 - alpha
+
+        guard abs(a0) > 1e-12 else { return .identity }
+        let invA0 = 1.0 / a0
+        return BiquadCoeffs(
+            b0: b0 * invA0,
+            b1: b1 * invA0,
+            b2: b2 * invA0,
+            a1: a1 * invA0,
+            a2: a2 * invA0
         )
     }
 }
 
 private struct BiquadState {
-    var z1: Float = 0.0
-    var z2: Float = 0.0
+    var z1: Double = 0.0
+    var z2: Double = 0.0
 
     @inline(__always)
-    mutating func process(_ x: Float, coeffs: BiquadCoeffs) -> Float {
+    mutating func process(_ x: Double, coeffs: BiquadCoeffs) -> Double {
         let y = coeffs.b0 * x + z1
         z1 = coeffs.b1 * x - coeffs.a1 * y + z2
         z2 = coeffs.b2 * x - coeffs.a2 * y
@@ -100,6 +198,11 @@ private struct BiquadState {
     mutating func reset() {
         z1 = 0.0
         z2 = 0.0
+    }
+
+    mutating func flushDenormal() {
+        if abs(z1) < 1e-18 { z1 = 0.0 }
+        if abs(z2) < 1e-18 { z2 = 0.0 }
     }
 }
 
@@ -115,21 +218,33 @@ private struct ChannelDspChain {
     var b8 = BiquadState()
     var b9 = BiquadState()
     var bass = BiquadState()
+    var air = BiquadState()
+    var hpf = BiquadState()
 
     mutating func reset() {
         b0.reset(); b1.reset(); b2.reset(); b3.reset(); b4.reset()
         b5.reset(); b6.reset(); b7.reset(); b8.reset(); b9.reset()
-        bass.reset()
+        bass.reset(); air.reset(); hpf.reset()
+    }
+
+    mutating func flushDenormals() {
+        b0.flushDenormal(); b1.flushDenormal(); b2.flushDenormal(); b3.flushDenormal(); b4.flushDenormal()
+        b5.flushDenormal(); b6.flushDenormal(); b7.flushDenormal(); b8.flushDenormal(); b9.flushDenormal()
+        bass.flushDenormal(); air.flushDenormal(); hpf.flushDenormal()
     }
 }
 
 private struct DspParameterSnapshot {
     var enabled: Bool = true
+    var isBypassed: Bool = true
     var activeBandMask: UInt16 = 0
     var hasBassBoost: Bool = false
-    var preampLinear: Float = 1.0
-    var stereoWidth: Float = 1.0
-    var midGain: Float = 1.0
+    var hasAirShelf: Bool = false
+    var hasSpeakerHpf: Bool = false
+    var useSpatialMs: Bool = false
+    var preampLinear: Double = 1.0
+    var stereoWidth: Double = 1.0
+    var midGain: Double = 1.0
 
     var c0 = BiquadCoeffs.identity
     var c1 = BiquadCoeffs.identity
@@ -142,6 +257,8 @@ private struct DspParameterSnapshot {
     var c8 = BiquadCoeffs.identity
     var c9 = BiquadCoeffs.identity
     var bassCoeffs = BiquadCoeffs.identity
+    var airCoeffs = BiquadCoeffs.identity
+    var hpfCoeffs = BiquadCoeffs.identity
 }
 
 private final class DspParameterHub {
@@ -159,7 +276,15 @@ private final class DspParameterHub {
     private var bassBoost: Double = 0.0
     private var spatializer: Double = 0.0
     private var sampleRate: Double = 44100.0
+    private var isSpeakerOutput: Bool = false
     private var snapshot = DspParameterSnapshot()
+
+    init() {
+        #if os(iOS)
+        isSpeakerOutput = isCurrentAppleRouteBuiltInSpeaker()
+        #endif
+        rebuildSnapshotLocked()
+    }
 
     deinit {
         lock.deinitialize(count: 1)
@@ -189,6 +314,15 @@ private final class DspParameterHub {
         os_unfair_lock_unlock(lock)
     }
 
+    func updateSpeakerOutput(_ isSpeaker: Bool) {
+        os_unfair_lock_lock(lock)
+        if self.isSpeakerOutput != isSpeaker {
+            self.isSpeakerOutput = isSpeaker
+            rebuildSnapshotLocked()
+        }
+        os_unfair_lock_unlock(lock)
+    }
+
     func tryReadSnapshot(into out: inout DspParameterSnapshot) -> Bool {
         guard os_unfair_lock_trylock(lock) else { return false }
         out = snapshot
@@ -207,59 +341,160 @@ private final class DspParameterHub {
         var s = DspParameterSnapshot()
         s.enabled = enabled
 
+        let sr = max(8000.0, sampleRate)
+        let nyquistSafeLimit = sr * 0.46
+
         var mask: UInt16 = 0
-        for i in 0..<10 {
-            let g = bandGainsDb[i]
-            if abs(g) > 0.05 {
-                mask |= (1 << i)
+        if enabled {
+            for i in 0..<10 {
+                let g = bandGainsDb[i]
+                if abs(g) >= 0.05 && Self.bandFrequencies[i] < nyquistSafeLimit {
+                    mask |= (1 << i)
+                }
             }
         }
+        let hasActiveEq = enabled && (mask != 0 || bassBoost >= 0.01 || spatializer >= 0.01)
+        let speakerProtection = isSpeakerOutput
+
+        if !speakerProtection && !hasActiveEq {
+            s.isBypassed = true
+            s.preampLinear = 1.0
+            s.midGain = 1.0
+            s.stereoWidth = 1.0
+            snapshot = s
+            return
+        }
+
+        s.isBypassed = false
         s.activeBandMask = mask
 
-        let sr = sampleRate
-        s.c0 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[0], sampleRate: sr, gainDb: bandGainsDb[0])
-        s.c1 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[1], sampleRate: sr, gainDb: bandGainsDb[1])
-        s.c2 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[2], sampleRate: sr, gainDb: bandGainsDb[2])
-        s.c3 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[3], sampleRate: sr, gainDb: bandGainsDb[3])
-        s.c4 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[4], sampleRate: sr, gainDb: bandGainsDb[4])
-        s.c5 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[5], sampleRate: sr, gainDb: bandGainsDb[5])
-        s.c6 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[6], sampleRate: sr, gainDb: bandGainsDb[6])
-        s.c7 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[7], sampleRate: sr, gainDb: bandGainsDb[7])
-        s.c8 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[8], sampleRate: sr, gainDb: bandGainsDb[8])
-        s.c9 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[9], sampleRate: sr, gainDb: bandGainsDb[9])
+        var activeStages: [BiquadCoeffs] = []
+        activeStages.reserveCapacity(13)
 
-        let bassDb = bassBoost * 9.0
-        s.hasBassBoost = bassDb > 0.05
-        s.bassCoeffs = BiquadCoeffs.lowShelf(frequency: 85.0, sampleRate: sr, gainDb: bassDb)
+        if enabled {
+            if (mask & (1 << 0)) != 0 {
+                s.c0 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[0], sampleRate: sr, gainDb: bandGainsDb[0])
+                activeStages.append(s.c0)
+            }
+            if (mask & (1 << 1)) != 0 {
+                s.c1 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[1], sampleRate: sr, gainDb: bandGainsDb[1])
+                activeStages.append(s.c1)
+            }
+            if (mask & (1 << 2)) != 0 {
+                s.c2 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[2], sampleRate: sr, gainDb: bandGainsDb[2])
+                activeStages.append(s.c2)
+            }
+            if (mask & (1 << 3)) != 0 {
+                s.c3 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[3], sampleRate: sr, gainDb: bandGainsDb[3])
+                activeStages.append(s.c3)
+            }
+            if (mask & (1 << 4)) != 0 {
+                s.c4 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[4], sampleRate: sr, gainDb: bandGainsDb[4])
+                activeStages.append(s.c4)
+            }
+            if (mask & (1 << 5)) != 0 {
+                s.c5 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[5], sampleRate: sr, gainDb: bandGainsDb[5])
+                activeStages.append(s.c5)
+            }
+            if (mask & (1 << 6)) != 0 {
+                s.c6 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[6], sampleRate: sr, gainDb: bandGainsDb[6])
+                activeStages.append(s.c6)
+            }
+            if (mask & (1 << 7)) != 0 {
+                s.c7 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[7], sampleRate: sr, gainDb: bandGainsDb[7])
+                activeStages.append(s.c7)
+            }
+            if (mask & (1 << 8)) != 0 {
+                s.c8 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[8], sampleRate: sr, gainDb: bandGainsDb[8])
+                activeStages.append(s.c8)
+            }
+            if (mask & (1 << 9)) != 0 {
+                s.c9 = BiquadCoeffs.peaking(frequency: Self.bandFrequencies[9], sampleRate: sr, gainDb: bandGainsDb[9])
+                activeStages.append(s.c9)
+            }
 
-        // 前置防破音动态余量：补齐相邻倍频程 (Q=1.414) 侧翼耦合及 Low-Shelf 低频叠加余量
-        let lowShelfWeights: [Double] = [1.0, 0.85, 0.35, 0.08, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-        let adjacentOctaveCoupling = 0.25
-        var coupledPeakDb = bassDb
-        for i in 0..<10 {
-            let selfPos = max(0.0, bandGainsDb[i])
-            let leftPos = i > 0 ? max(0.0, bandGainsDb[i - 1]) : 0.0
-            let rightPos = i < 9 ? max(0.0, bandGainsDb[i + 1]) : 0.0
-            let localEffectiveDb = selfPos + (leftPos + rightPos) * adjacentOctaveCoupling + bassDb * lowShelfWeights[i]
-            if localEffectiveDb > coupledPeakDb {
-                coupledPeakDb = localEffectiveDb
+            let bassDb = bassBoost >= 0.01 ? bassBoost * 5.0 : 0.0
+            if bassDb > 0.0 && 80.0 < nyquistSafeLimit {
+                s.hasBassBoost = true
+                s.bassCoeffs = BiquadCoeffs.lowShelf(frequency: 80.0, sampleRate: sr, gainDb: bassDb)
+                activeStages.append(s.bassCoeffs)
+            }
+
+            let spatial = spatializer >= 0.01 ? spatializer : 0.0
+            if spatial > 0.0 {
+                if speakerProtection {
+                    // iOS 外放时彻底禁用反相 M/S 扩宽，仅保留 <= +1.2 dB 6500Hz 柔和空气感
+                    s.useSpatialMs = false
+                    s.midGain = 1.0
+                    s.stereoWidth = 1.0
+                    if 6500.0 < nyquistSafeLimit {
+                        let airDb = spatial * 1.2
+                        s.hasAirShelf = true
+                        s.airCoeffs = BiquadCoeffs.highShelf(frequency: 6500.0, sampleRate: sr, gainDb: airDb)
+                        activeStages.append(s.airCoeffs)
+                    }
+                } else {
+                    // 人声零衰减 M/S 扩宽矩阵：rawMidGain 固定 1.0，rawSideGain = 1.0 + spatializer * 0.28 并等功率归一化
+                    s.useSpatialMs = true
+                    let rawMidGain = 1.0
+                    let rawSideGain = 1.0 + spatial * 0.28
+                    let msPowerNorm = 1.0 / sqrt(0.5 * (rawMidGain * rawMidGain + rawSideGain * rawSideGain))
+                    s.midGain = rawMidGain * msPowerNorm
+                    s.stereoWidth = rawSideGain * msPowerNorm
+                }
             }
         }
-        let preampDb = coupledPeakDb > 2.0 ? -min(14.0, (coupledPeakDb - 2.0) * 0.72) : 0.0
-        s.preampLinear = Float(pow(10.0, preampDb / 20.0))
 
-        // Mid-Side 3D 环绕声场矩阵：宽度上限收紧为 1.0 ~ 1.40，并实施 M/S 等功率归一化
-        let rawMidGain = 1.0 - spatializer * 0.08
-        let rawSideGain = 1.0 + spatializer * 0.40
-        let msPowerNorm = 1.0 / sqrt(0.5 * (rawMidGain * rawMidGain + rawSideGain * rawSideGain))
-        s.midGain = Float(rawMidGain * msPowerNorm)
-        s.stereoWidth = Float(rawSideGain * msPowerNorm)
+        // 外放模式下启用 48Hz 二阶 Butterworth 高通滤波（Q=0.7071）保护微型扬声器
+        if speakerProtection && 48.0 < nyquistSafeLimit {
+            s.hasSpeakerHpf = true
+            s.hpfCoeffs = BiquadCoeffs.highPass(frequency: 48.0, sampleRate: sr, q: 0.7071067811865476)
+            activeStages.append(s.hpfCoeffs)
+        }
 
+        // 精确 64 点对数采样实测频响 Auto-Preamp（消除欠补偿）
+        s.preampLinear = computeMeasuredAutoPreamp(sampleRate: sr, stages: activeStages)
         snapshot = s
+    }
+
+    private func computeMeasuredAutoPreamp(sampleRate sr: Double, stages: [BiquadCoeffs]) -> Double {
+        let fMin = 25.0
+        let fMax = max(fMin * 2.0, min(18000.0, 0.46 * sr))
+        let logRatio = log(fMax / fMin)
+        var maxMagSq = 0.0
+
+        for k in 0..<64 {
+            let fk = fMin * exp(logRatio * (Double(k) / 63.0))
+            let w = 2.0 * Double.pi * fk / sr
+            let cosW = cos(w)
+            let sinW = sin(w)
+            let cos2W = cos(2.0 * w)
+            let sin2W = sin(2.0 * w)
+            var magSq = 1.0
+
+            for stage in stages {
+                let numRe = stage.b0 + stage.b1 * cosW + stage.b2 * cos2W
+                let numIm = -(stage.b1 * sinW + stage.b2 * sin2W)
+                let denRe = 1.0 + stage.a1 * cosW + stage.a2 * cos2W
+                let denIm = -(stage.a1 * sinW + stage.a2 * sin2W)
+                let denMagSq = max(1e-12, denRe * denRe + denIm * denIm)
+                magSq *= (numRe * numRe + numIm * numIm) / denMagSq
+            }
+            if magSq > maxMagSq {
+                maxMagSq = magSq
+            }
+        }
+
+        let maxRespDb = max(0.0, 10.0 * log10(max(1e-12, maxMagSq)))
+        return pow(10.0, -(maxRespDb + 1.0) / 20.0)
     }
 }
 
 private final class TapDspContext {
+    private static let limiterCeiling: Double = 0.89125
+    private static let limiterReleaseTauSec: Double = 0.065
+    private static let wetRampDurationSec: Double = 0.010
+
     let hub: DspParameterHub
     var sampleRate: Double = 44100.0
     var channelCount: Int = 2
@@ -267,10 +502,14 @@ private final class TapDspContext {
     var isFloat32: Bool = true
 
     var localSnapshot: DspParameterSnapshot
-    var wetMix: Float = 1.0
-    var smoothStereoWidth: Float = 1.0
-    var smoothMidGain: Float = 1.0
-    var smoothPreamp: Float = 1.0
+    var prevActiveSnapshot: DspParameterSnapshot? = nil
+    var wetMix: Double = 0.0
+    var smoothStereoWidth: Double = 1.0
+    var smoothMidGain: Double = 1.0
+    var smoothPreamp: Double = 1.0
+    var limiterGain: Double = 1.0
+    var wasBypassed: Bool = true
+    var isFirstProcessAfterReset: Bool = true
 
     var leftChain = ChannelDspChain()
     var rightChain = ChannelDspChain()
@@ -278,19 +517,26 @@ private final class TapDspContext {
     init(hub: DspParameterHub) {
         self.hub = hub
         self.localSnapshot = hub.copyCurrentSnapshot()
-        self.wetMix = localSnapshot.enabled ? 1.0 : 0.0
+        self.wetMix = localSnapshot.isBypassed ? 0.0 : 1.0
         self.smoothStereoWidth = localSnapshot.stereoWidth
         self.smoothMidGain = localSnapshot.midGain
         self.smoothPreamp = localSnapshot.preampLinear
+        self.wasBypassed = localSnapshot.isBypassed
+        self.prevActiveSnapshot = localSnapshot.isBypassed ? nil : localSnapshot
     }
 
     func resetStates() {
         leftChain.reset()
         rightChain.reset()
+        limiterGain = 1.0
+        isFirstProcessAfterReset = true
+        wasBypassed = true
+        wetMix = 0.0
+        prevActiveSnapshot = nil
     }
 
     @inline(__always)
-    private func applyFilterChain(_ x: Float, chain: inout ChannelDspChain, s: DspParameterSnapshot) -> Float {
+    private func applyFilterChain(_ x: Double, chain: inout ChannelDspChain, s: DspParameterSnapshot) -> Double {
         var out = x
         let mask = s.activeBandMask
         if mask != 0 {
@@ -308,18 +554,143 @@ private final class TapDspContext {
         if s.hasBassBoost {
             out = chain.bass.process(out, coeffs: s.bassCoeffs)
         }
+        if s.hasAirShelf {
+            out = chain.air.process(out, coeffs: s.airCoeffs)
+        }
+        if s.hasSpeakerHpf {
+            out = chain.hpf.process(out, coeffs: s.hpfCoeffs)
+        }
         return out
     }
 
     @inline(__always)
-    private func softClipLimiter(_ x: Float) -> Float {
-        let absX = abs(x)
-        if absX <= 0.88 {
-            return x
+    private func stepWetMix(_ current: Double, target: Double, step: Double) -> Double {
+        if current < target { return min(target, current + step) }
+        if current > target { return max(target, current - step) }
+        return current
+    }
+
+    @inline(__always)
+    private func blendDryWetRaw(_ dry: Double, wet: Double, wetMix: Double) -> Double {
+        if wetMix >= 0.999999 { return wet }
+        if wetMix <= 0.000001 { return dry }
+        let safeWet = wet.isFinite ? wet : 0.0
+        return dry * (1.0 - wetMix) + safeWet * wetMix
+    }
+
+    @inline(__always)
+    private func updateLimiterGain(peak: Double, releaseAlpha: Double) -> Double {
+        let desiredGain = (peak > Self.limiterCeiling) ? (Self.limiterCeiling / peak) : 1.0
+        if desiredGain < limiterGain {
+            limiterGain = desiredGain
+        } else if desiredGain > limiterGain {
+            limiterGain = desiredGain + releaseAlpha * (limiterGain - desiredGain)
+            if desiredGain >= 1.0 && limiterGain > 0.999999 {
+                limiterGain = 1.0
+            }
         }
-        let sign: Float = x >= 0.0 ? 1.0 : -1.0
-        let excess = (absX - 0.88) / 0.105
-        return sign * (0.88 + 0.105 * tanhf(excess))
+        return limiterGain
+    }
+
+    @inline(__always)
+    private func processStereoFrame(
+        rawL: Float,
+        rawR: Float,
+        effSnap: DspParameterSnapshot,
+        targetMix: Double,
+        rampStep: Double,
+        paramRampCoeff: Double,
+        releaseAlpha: Double
+    ) -> (Float, Float) {
+        wetMix = stepWetMix(wetMix, target: targetMix, step: rampStep)
+        smoothStereoWidth += (effSnap.stereoWidth - smoothStereoWidth) * paramRampCoeff
+        smoothMidGain += (effSnap.midGain - smoothMidGain) * paramRampCoeff
+        smoothPreamp += (effSnap.preampLinear - smoothPreamp) * paramRampCoeff
+
+        let dryL = rawL.isFinite ? Double(rawL) : 0.0
+        let dryR = rawR.isFinite ? Double(rawR) : 0.0
+
+        var eqL = applyFilterChain(dryL, chain: &leftChain, s: effSnap) * smoothPreamp
+        var eqR = applyFilterChain(dryR, chain: &rightChain, s: effSnap) * smoothPreamp
+
+        if effSnap.useSpatialMs || abs(smoothStereoWidth - 1.0) > 1e-5 || abs(smoothMidGain - 1.0) > 1e-5 {
+            let mid = 0.5 * (eqL + eqR) * smoothMidGain
+            let side = 0.5 * (eqL - eqR) * smoothStereoWidth
+            eqL = mid + side
+            eqR = mid - side
+        }
+
+        let mixedL = blendDryWetRaw(dryL, wet: eqL, wetMix: wetMix)
+        let mixedR = blendDryWetRaw(dryR, wet: eqR, wetMix: wetMix)
+        let safeL = mixedL.isFinite ? mixedL : 0.0
+        let safeR = mixedR.isFinite ? mixedR : 0.0
+        let peak = max(abs(safeL), abs(safeR))
+        let gain = updateLimiterGain(peak: peak, releaseAlpha: releaseAlpha)
+        return (Float(safeL * gain), Float(safeR * gain))
+    }
+
+    private func applyBypassPeakGuard(
+        _ abl: UnsafeMutableAudioBufferListPointer,
+        releaseAlpha: Double,
+        frameCount: Int
+    ) {
+        if isNonInterleaved && abl.count >= 2 && channelCount >= 2 {
+            guard let lRaw = abl[0].mData, let rRaw = abl[1].mData else { return }
+            let lPtr = lRaw.assumingMemoryBound(to: Float.self)
+            let rPtr = rRaw.assumingMemoryBound(to: Float.self)
+            for i in 0..<frameCount {
+                let rawL = lPtr[i]
+                let rawR = rPtr[i]
+                let finL = rawL.isFinite
+                let finR = rawR.isFinite
+                let l = finL ? Double(rawL) : 0.0
+                let r = finR ? Double(rawR) : 0.0
+                let gain = updateLimiterGain(peak: max(abs(l), abs(r)), releaseAlpha: releaseAlpha)
+                if gain < 1.0 {
+                    lPtr[i] = Float(l * gain)
+                    rPtr[i] = Float(r * gain)
+                } else {
+                    if !finL { lPtr[i] = 0.0 }
+                    if !finR { rPtr[i] = 0.0 }
+                }
+            }
+        } else if !isNonInterleaved && abl.count >= 1 && channelCount >= 2 {
+            guard let dataRaw = abl[0].mData else { return }
+            let ptr = dataRaw.assumingMemoryBound(to: Float.self)
+            let stride = channelCount
+            for i in 0..<frameCount {
+                let idxL = i * stride
+                let idxR = idxL + 1
+                let rawL = ptr[idxL]
+                let rawR = ptr[idxR]
+                let finL = rawL.isFinite
+                let finR = rawR.isFinite
+                let l = finL ? Double(rawL) : 0.0
+                let r = finR ? Double(rawR) : 0.0
+                let gain = updateLimiterGain(peak: max(abs(l), abs(r)), releaseAlpha: releaseAlpha)
+                if gain < 1.0 {
+                    ptr[idxL] = Float(l * gain)
+                    ptr[idxR] = Float(r * gain)
+                } else {
+                    if !finL { ptr[idxL] = 0.0 }
+                    if !finR { ptr[idxR] = 0.0 }
+                }
+            }
+        } else if abl.count >= 1 {
+            guard let dataRaw = abl[0].mData else { return }
+            let ptr = dataRaw.assumingMemoryBound(to: Float.self)
+            for i in 0..<frameCount {
+                let raw = ptr[i]
+                let fin = raw.isFinite
+                let x = fin ? Double(raw) : 0.0
+                let gain = updateLimiterGain(peak: abs(x), releaseAlpha: releaseAlpha)
+                if gain < 1.0 {
+                    ptr[i] = Float(x * gain)
+                } else if !fin {
+                    ptr[i] = 0.0
+                }
+            }
+        }
     }
 
     func processAudioBufferList(_ bufferListPtr: UnsafeMutablePointer<AudioBufferList>, frameCount: Int) {
@@ -327,16 +698,59 @@ private final class TapDspContext {
 
         _ = hub.tryReadSnapshot(into: &localSnapshot)
         let s = localSnapshot
-        let targetMix: Float = s.enabled ? 1.0 : 0.0
+        let safeSr = max(8000.0, sampleRate)
+        let releaseAlpha = exp(-1.0 / (safeSr * Self.limiterReleaseTauSec))
+        let rampStep = 1.0 / (safeSr * Self.wetRampDurationSec)
+        let paramRampCoeff = min(1.0, 220.0 / safeSr)
+        let abl = UnsafeMutableAudioBufferListPointer(bufferListPtr)
 
-        // 若整体关闭且干湿比已平滑归零，直接零开销透传
-        if !s.enabled && wetMix < 0.0005 {
-            wetMix = 0.0
-            return
+        if isFirstProcessAfterReset {
+            isFirstProcessAfterReset = false
+            leftChain.reset()
+            rightChain.reset()
+            limiterGain = 1.0
+            if s.isBypassed {
+                wetMix = 0.0
+                prevActiveSnapshot = nil
+                wasBypassed = true
+                applyBypassPeakGuard(abl, releaseAlpha: releaseAlpha, frameCount: frameCount)
+                return
+            } else {
+                wetMix = 1.0
+                prevActiveSnapshot = s
+                wasBypassed = false
+                smoothStereoWidth = s.stereoWidth
+                smoothMidGain = s.midGain
+                smoothPreamp = s.preampLinear
+            }
         }
 
-        let rampCoeff: Float = min(1.0, 220.0 / Float(max(8000.0, sampleRate)))
-        let abl = UnsafeMutableAudioBufferListPointer(bufferListPtr)
+        let effSnap: DspParameterSnapshot
+        let targetMix: Double
+        if s.isBypassed {
+            guard wetMix > 0.0, let prev = prevActiveSnapshot else {
+                wetMix = 0.0
+                prevActiveSnapshot = nil
+                wasBypassed = true
+                applyBypassPeakGuard(abl, releaseAlpha: releaseAlpha, frameCount: frameCount)
+                return
+            }
+            effSnap = prev
+            targetMix = 0.0
+        } else {
+            effSnap = s
+            prevActiveSnapshot = s
+            targetMix = 1.0
+            if wasBypassed {
+                leftChain.reset()
+                rightChain.reset()
+                smoothStereoWidth = s.stereoWidth
+                smoothMidGain = s.midGain
+                smoothPreamp = s.preampLinear
+                wetMix = 0.0
+                wasBypassed = false
+            }
+        }
 
         if isNonInterleaved && abl.count >= 2 && channelCount >= 2 {
             guard let lRaw = abl[0].mData, let rRaw = abl[1].mData else { return }
@@ -344,25 +758,17 @@ private final class TapDspContext {
             let rPtr = rRaw.assumingMemoryBound(to: Float.self)
 
             for i in 0..<frameCount {
-                wetMix += (targetMix - wetMix) * rampCoeff
-                smoothStereoWidth += (s.stereoWidth - smoothStereoWidth) * rampCoeff
-                smoothMidGain += (s.midGain - smoothMidGain) * rampCoeff
-                smoothPreamp += (s.preampLinear - smoothPreamp) * rampCoeff
-
-                let dryL = lPtr[i]
-                let dryR = rPtr[i]
-
-                let eqL = applyFilterChain(dryL, chain: &leftChain, s: s) * smoothPreamp
-                let eqR = applyFilterChain(dryR, chain: &rightChain, s: s) * smoothPreamp
-
-                // Mid-Side 3D 环绕扩展
-                let mid = 0.5 * (eqL + eqR) * smoothMidGain
-                let side = 0.5 * (eqL - eqR) * smoothStereoWidth
-                let wetL = softClipLimiter(mid + side)
-                let wetR = softClipLimiter(mid - side)
-
-                lPtr[i] = dryL + (wetL - dryL) * wetMix
-                rPtr[i] = dryR + (wetR - dryR) * wetMix
+                let (outL, outR) = processStereoFrame(
+                    rawL: lPtr[i],
+                    rawR: rPtr[i],
+                    effSnap: effSnap,
+                    targetMix: targetMix,
+                    rampStep: rampStep,
+                    paramRampCoeff: paramRampCoeff,
+                    releaseAlpha: releaseAlpha
+                )
+                lPtr[i] = outL
+                rPtr[i] = outR
             }
         } else if !isNonInterleaved && abl.count >= 1 && channelCount >= 2 {
             guard let dataRaw = abl[0].mData else { return }
@@ -370,38 +776,46 @@ private final class TapDspContext {
             let stride = channelCount
 
             for i in 0..<frameCount {
-                wetMix += (targetMix - wetMix) * rampCoeff
-                smoothStereoWidth += (s.stereoWidth - smoothStereoWidth) * rampCoeff
-                smoothMidGain += (s.midGain - smoothMidGain) * rampCoeff
-                smoothPreamp += (s.preampLinear - smoothPreamp) * rampCoeff
-
                 let idxL = i * stride
                 let idxR = idxL + 1
-                let dryL = ptr[idxL]
-                let dryR = ptr[idxR]
-
-                let eqL = applyFilterChain(dryL, chain: &leftChain, s: s) * smoothPreamp
-                let eqR = applyFilterChain(dryR, chain: &rightChain, s: s) * smoothPreamp
-
-                let mid = 0.5 * (eqL + eqR) * smoothMidGain
-                let side = 0.5 * (eqL - eqR) * smoothStereoWidth
-                let wetL = softClipLimiter(mid + side)
-                let wetR = softClipLimiter(mid - side)
-
-                ptr[idxL] = dryL + (wetL - dryL) * wetMix
-                ptr[idxR] = dryR + (wetR - dryR) * wetMix
+                let (outL, outR) = processStereoFrame(
+                    rawL: ptr[idxL],
+                    rawR: ptr[idxR],
+                    effSnap: effSnap,
+                    targetMix: targetMix,
+                    rampStep: rampStep,
+                    paramRampCoeff: paramRampCoeff,
+                    releaseAlpha: releaseAlpha
+                )
+                ptr[idxL] = outL
+                ptr[idxR] = outR
             }
         } else if abl.count >= 1 {
             // 单声道处理路径
             guard let dataRaw = abl[0].mData else { return }
             let ptr = dataRaw.assumingMemoryBound(to: Float.self)
             for i in 0..<frameCount {
-                wetMix += (targetMix - wetMix) * rampCoeff
-                smoothPreamp += (s.preampLinear - smoothPreamp) * rampCoeff
-                let dry = ptr[i]
-                let wet = softClipLimiter(applyFilterChain(dry, chain: &leftChain, s: s) * smoothPreamp)
-                ptr[i] = dry + (wet - dry) * wetMix
+                wetMix = stepWetMix(wetMix, target: targetMix, step: rampStep)
+                smoothPreamp += (effSnap.preampLinear - smoothPreamp) * paramRampCoeff
+                let raw = ptr[i]
+                let dry = raw.isFinite ? Double(raw) : 0.0
+                let eq = applyFilterChain(dry, chain: &leftChain, s: effSnap) * smoothPreamp
+                let mixed = blendDryWetRaw(dry, wet: eq, wetMix: wetMix)
+                let safeOut = mixed.isFinite ? mixed : 0.0
+                let gain = updateLimiterGain(peak: abs(safeOut), releaseAlpha: releaseAlpha)
+                ptr[i] = Float(safeOut * gain)
             }
+        }
+
+        leftChain.flushDenormals()
+        rightChain.flushDenormals()
+
+        if s.isBypassed && wetMix <= 0.0 {
+            wetMix = 0.0
+            prevActiveSnapshot = nil
+            leftChain.reset()
+            rightChain.reset()
+            wasBypassed = true
         }
     }
 }
@@ -525,6 +939,7 @@ final class MellowAppleAudioEngine: NSObject {
         super.init()
         artworkCache.countLimit = 20
         setupAudioSessionIfNeeded()
+        refreshDspOutputRoute()
         setupRemoteCommandsOnce()
     }
 
@@ -1293,6 +1708,15 @@ final class MellowAppleAudioEngine: NSObject {
             try session.setActive(true)
         } catch {}
         #endif
+        refreshDspOutputRoute()
+    }
+
+    private func refreshDspOutputRoute() {
+        #if os(iOS)
+        dspHub.updateSpeakerOutput(isCurrentAppleRouteBuiltInSpeaker())
+        #else
+        dspHub.updateSpeakerOutput(false)
+        #endif
     }
 
     #if os(iOS)
@@ -1342,6 +1766,7 @@ final class MellowAppleAudioEngine: NSObject {
                     self.dispatchMediaButton("pause")
                 }
             }
+            self.refreshDspOutputRoute()
             self.refreshNowPlayingInfoDictionary()
         }
     }

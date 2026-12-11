@@ -56,7 +56,10 @@ class _AcousticMeshGlowState extends State<AcousticMeshGlow>
       _isAppActive &&
       _lastIsPlaying &&
       _lastTickerEnabled &&
-      _lastIntensity > 0.01;
+      _lastIntensity > 0.01 &&
+      !(!kIsWeb &&
+          defaultTargetPlatform == TargetPlatform.windows &&
+          !AudioPlayerService.isRunningInTest);
 
   void _syncAnimationState() {
     if (!mounted) return;
@@ -137,32 +140,38 @@ class _AcousticMeshGlowState extends State<AcousticMeshGlow>
           const Color(0xFFEC4899).withValues(alpha: 0.30 * intensity),
         ];
 
-    Widget glowLayer = intensity <= 0.01
+    final Widget glowLayer = intensity <= 0.01
         ? const SizedBox.shrink()
-        : AnimatedBuilder(
-            animation: _controller,
-            builder: (context, _) {
-              return CustomPaint(
-                painter: _MeshGlowPainter(
-                  colors: baseColors,
-                  progress: _controller.value,
-                  intensity: intensity,
+        : IgnorePointer(
+            child: FittedBox(
+              fit: BoxFit.fill,
+              child: SizedBox(
+                width: 320,
+                height: 180,
+                child: RepaintBoundary(
+                  child: AnimatedBuilder(
+                    animation: _controller,
+                    builder: (context, _) {
+                      final q = (_controller.value * 180).round() / 180.0;
+                      return CustomPaint(
+                        painter: _MeshGlowPainter(
+                          colors: baseColors,
+                          progress: q,
+                          intensity: intensity,
+                        ),
+                      );
+                    },
+                  ),
                 ),
-              );
-            },
+              ),
+            ),
           );
 
-    if (widget.child != null) {
-      glowLayer = RepaintBoundary(child: glowLayer);
-    }
-
-    return RepaintBoundary(
-      child: Stack(
-        children: [
-          Positioned.fill(child: glowLayer),
-          if (widget.child != null) widget.child!,
-        ],
-      ),
+    return Stack(
+      children: [
+        Positioned.fill(child: glowLayer),
+        if (widget.child != null) RepaintBoundary(child: widget.child!),
+      ],
     );
   }
 }

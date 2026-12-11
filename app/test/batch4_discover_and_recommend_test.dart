@@ -5,6 +5,7 @@ import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
 import 'package:mellow_music/core/audio/equalizer_manager.dart';
 import 'package:mellow_music/core/audio/track_model.dart';
+import 'package:mellow_music/core/sources/daily_recommend_service.dart';
 import 'package:mellow_music/design_system/mellow_image.dart';
 import 'package:mellow_music/navigation/desktop_scaffold.dart';
 import 'package:mellow_music/views/mobile/mobile_pages.dart';
@@ -97,14 +98,19 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 300));
 
-      // 验证“播放全部”按钮点击生效并载入全量 28 首精选日推曲目
-      final playAllBtn = find.textContaining('播放全部');
+      // 验证“播放全部”按钮点击生效并载入全量精选日推曲目（>=28 首，上限 30 首）
+      final expectedCount = DailyRecommendService.instance
+          .getDailyRecommendTracks(limit: 30)
+          .length;
+      expect(expectedCount, greaterThanOrEqualTo(28));
+
+      final playAllBtn = find.text('播放全部 ($expectedCount首)');
       expect(playAllBtn, findsOneWidget);
       await tester.tap(playAllBtn);
       await tester.pump(const Duration(milliseconds: 100));
 
       expect(audioPlayerService.isPlaying, isTrue);
-      expect(audioPlayerService.playlist.length, equals(28));
+      expect(audioPlayerService.playlist.length, equals(expectedCount));
 
       audioPlayerService.pause();
       await tester.pump(const Duration(milliseconds: 100));

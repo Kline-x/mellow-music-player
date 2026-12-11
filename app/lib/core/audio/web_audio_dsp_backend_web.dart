@@ -48,6 +48,12 @@ class _JsAudioElement {
     return v != null && v.isAHelperNumber ? (v as JSNumber).toDartDouble : 0.0;
   }
 
+  double get sampleRate {
+    final v = raw.getProperty('sampleRate'.toJS);
+    final sr = v != null && v.isAHelperNumber ? (v as JSNumber).toDartDouble : 44100.0;
+    return sr > 100.0 ? sr : 44100.0;
+  }
+
   double get duration {
     final v = raw.getProperty('duration'.toJS);
     return v != null && v.isAHelperNumber ? (v as JSNumber).toDartDouble : 0.0;
@@ -132,6 +138,12 @@ class _JsAudioContext {
     return v != null && v.isAHelperNumber ? (v as JSNumber).toDartDouble : 0.0;
   }
 
+  double get sampleRate {
+    final v = raw.getProperty('sampleRate'.toJS);
+    final sr = v != null && v.isAHelperNumber ? (v as JSNumber).toDartDouble : 44100.0;
+    return sr > 100.0 ? sr : 44100.0;
+  }
+
   String get state {
     final v = raw.getProperty('state'.toJS);
     return v != null && v.typeofEquals('string')
@@ -196,10 +208,10 @@ class _JsAudioContext {
 /// 基于浏览器 Web Audio API 构建实时音频滤镜链：
 /// HTMLAudioElement -> MediaElementAudioSourceNode
 ///   -> 10 × BiquadFilterNode (31Hz..16kHz Peaking EQ)
-///   -> BiquadFilterNode (85Hz LowShelf 低音增强)
-///   -> Preamp GainNode (自动前置增益补偿)
-///   -> ChannelSplitter + Mid-Side 立体声扩宽矩阵 + ChannelMerger + StereoPannerNode
-///   -> DynamicsCompressorNode (防削顶软限幅保护)
+///   -> BiquadFilterNode (80Hz LowShelf 低音增强)
+///   -> Preamp GainNode (64 点实测频响 Auto-Preamp 前置防削顶补偿)
+///   -> ChannelSplitter + Mid-Side 等功率立体声扩宽矩阵 + ChannelMerger + StereoPannerNode
+///   -> DynamicsCompressorNode (-1.0 dBFS 硬拐点真峰值防削顶护栏，65ms 释放)
 ///   -> Master GainNode -> AudioContext.destination
 class WebAudioDspBackend implements NativeMediaEventBackend {
   static bool get isSupported => true;
@@ -344,10 +356,10 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
       _eqNodes.add(filter);
     }
 
-    // 2. 低音搁架滤波 (85Hz Low-Shelf)
+    // 2. 低音搁架滤波 (80Hz Low-Shelf)
     final lowShelf = ctx.createBiquadFilter();
     lowShelf.type = 'lowshelf';
-    lowShelf.frequency.setValue(85.0);
+    lowShelf.frequency.setValue(80.0);
     lowShelf.gain.setValue(0.0);
     tail.connect(lowShelf.raw);
     tail = lowShelf;
@@ -403,13 +415,13 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
       _stereoPannerNode = panner;
     } catch (_) {}
 
-    // 5. DynamicsCompressorNode 防削顶限幅器
+    // 5. 透明硬拐点峰值护栏（-1.2 dBFS / 20:1 抗过冲留 -1.0 dBFS 余量，65ms 释放）
     final compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.setValue(-3.0);
-    compressor.knee.setValue(6.0);
-    compressor.ratio.setValue(12.0);
-    compressor.attack.setValue(0.003);
-    compressor.release.setValue(0.15);
+    compressor.threshold.setValue(-1.2);
+    compressor.knee.setValue(0.0);
+    compressor.ratio.setValue(20.0);
+    compressor.attack.setValue(0.001);
+    compressor.release.setValue(0.065);
     tail.connect(compressor.raw);
     tail = compressor;
     _compressorNode = compressor;
@@ -638,28 +650,40 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
     const tc = 0.015;
 
     // 1. 10 频段 EQ
-    double maxPositiveGain = 0.0;
+    bool allBandsFlat = true;
     for (int i = 0; i < 10; i++) {
       final gain = _fxEnabled ? _bandGainsDb[i] : 0.0;
-      if (gain > maxPositiveGain) maxPositiveGain = gain;
+      if (gain.abs() >= 0.05) {
+        allBandsFlat = false;
+      }
       _eqNodes[i].gain.setTargetAtTime(gain, now, tc);
     }
 
-    // 2. 低音搁架增强 (0..+9dB)
-    final bassDb = _fxEnabled ? _bassBoost * 9.0 : 0.0;
+    // 2. 低音搁架增强 (0..+5.0 dB @ 80Hz)
+    final bassDb = (_fxEnabled && _bassBoost >= 0.01) ? _bassBoost * 5.0 : 0.0;
     _bassShelfNode?.gain.setTargetAtTime(bassDb, now, tc);
 
-    // 3. 自动前置防削顶衰减
-    final totalPeak = maxPositiveGain + bassDb * 0.6;
-    final preampDb = totalPeak > 4.0 ? -math.min(5.5, (totalPeak - 4.0) * 0.42) : 0.0;
-    final preampLinear = _fxEnabled ? math.pow(10.0, preampDb / 20.0).toDouble() : 1.0;
+    // 3. 精确 64 点实测频响 Auto-Preamp（无任何激活音效时 1.0 零衰减直通）
+    final hasActiveSpatial = _fxEnabled && _spatializer >= 0.01;
+    final hasAnyFx = _fxEnabled && (!allBandsFlat || bassDb > 0.0 || hasActiveSpatial);
+    final preampLinear = hasAnyFx
+        ? _computeAutoPreampLinear(
+            sampleRate: ctx.sampleRate,
+            bassDb: bassDb,
+          )
+        : 1.0;
     _preampGainNode?.gain.setTargetAtTime(preampLinear, now, tc);
 
-    // 4. Mid-Side 3D 环绕扩宽矩阵
-    final width = _fxEnabled ? (1.0 + _spatializer * 0.75) : 1.0;
-    final midGain = _fxEnabled ? (1.0 - _spatializer * 0.08) : 1.0;
-    final direct = 0.5 * (midGain + width);
-    final cross = 0.5 * (midGain - width);
+    // 4. Mid-Side 3D 环绕扩宽矩阵（人声 Mid 固定 1.0 零衰减，等功率归一化）
+    const rawMid = 1.0;
+    final rawSide = hasActiveSpatial ? (1.0 + _spatializer * 0.28) : 1.0;
+    final msNorm = hasActiveSpatial
+        ? (1.0 / math.sqrt(0.5 * (rawMid * rawMid + rawSide * rawSide)))
+        : 1.0;
+    final midGain = rawMid * msNorm;
+    final sideGain = rawSide * msNorm;
+    final direct = 0.5 * (midGain + sideGain);
+    final cross = 0.5 * (midGain - sideGain);
     _msDirectLNode?.gain.setTargetAtTime(direct, now, tc);
     _msDirectRNode?.gain.setTargetAtTime(direct, now, tc);
     _msCrossRtoLNode?.gain.setTargetAtTime(cross, now, tc);
@@ -668,8 +692,83 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
     // 5. 立体声平衡归中
     _stereoPannerNode?.pan.setTargetAtTime(0.0, now, tc);
 
-    // 6. DynamicsCompressorNode 阈值设定
-    _compressorNode?.threshold.setTargetAtTime(_fxEnabled ? -3.0 : 0.0, now, tc);
+    // 6. 始终保持 -1.2 dBFS 硬拐点透明峰值护栏防削顶
+    _compressorNode?.threshold.setTargetAtTime(-1.2, now, tc);
+  }
+
+  /// 在 25Hz..min(18kHz, 0.46*fs) 对数均匀采样 64 点计算激活滤波级联峰值，预留 1.0 dB M/S 余量
+  double _computeAutoPreampLinear({
+    required double sampleRate,
+    required double bassDb,
+  }) {
+    final fs = sampleRate.clamp(8000.0, 384000.0);
+    final nyquistSafeLimit = fs * 0.46;
+    const fMin = 25.0;
+    final fMax = math.max(fMin * 2.0, math.min(18000.0, nyquistSafeLimit));
+    final logRatio = math.log(fMax / fMin);
+
+    final stages = <({double b0, double b1, double b2, double a1, double a2})>[];
+    for (int i = 0; i < 10; i++) {
+      final gainDb = _bandGainsDb[i];
+      final fc = _bandFrequencies[i];
+      if (gainDb.abs() < 0.05 || fc >= nyquistSafeLimit) continue;
+      final a = math.pow(10.0, gainDb / 40.0).toDouble();
+      final w0 = 2.0 * math.pi * fc / fs;
+      final cosW0 = math.cos(w0);
+      final alpha = math.sin(w0) / (2.0 * 1.4142);
+      final a0 = 1.0 + alpha / a;
+      stages.add((
+        b0: (1.0 + alpha * a) / a0,
+        b1: (-2.0 * cosW0) / a0,
+        b2: (1.0 - alpha * a) / a0,
+        a1: (-2.0 * cosW0) / a0,
+        a2: (1.0 - alpha / a) / a0,
+      ));
+    }
+
+    if (bassDb > 0.0 && 80.0 < nyquistSafeLimit) {
+      // Web Audio API BiquadFilterNode lowshelf 默认斜率 S = 1.0
+      final a = math.pow(10.0, bassDb / 40.0).toDouble();
+      final w0 = 2.0 * math.pi * 80.0 / fs;
+      final cosW0 = math.cos(w0);
+      final sinW0 = math.sin(w0);
+      final alpha = (sinW0 * 0.5) * math.sqrt(2.0);
+      final twoSqrtAAlpha = 2.0 * math.sqrt(a) * alpha;
+      final a0 = (a + 1.0) + (a - 1.0) * cosW0 + twoSqrtAAlpha;
+      stages.add((
+        b0: (a * ((a + 1.0) - (a - 1.0) * cosW0 + twoSqrtAAlpha)) / a0,
+        b1: (2.0 * a * ((a - 1.0) - (a + 1.0) * cosW0)) / a0,
+        b2: (a * ((a + 1.0) - (a - 1.0) * cosW0 - twoSqrtAAlpha)) / a0,
+        a1: (-2.0 * ((a - 1.0) + (a + 1.0) * cosW0)) / a0,
+        a2: ((a + 1.0) + (a - 1.0) * cosW0 - twoSqrtAAlpha) / a0,
+      ));
+    }
+
+    double maxMagSq = 0.0;
+    for (int k = 0; k < 64; k++) {
+      final fk = fMin * math.exp(logRatio * (k / 63.0));
+      final w = 2.0 * math.pi * fk / fs;
+      final cosW = math.cos(w);
+      final sinW = math.sin(w);
+      final cos2W = math.cos(2.0 * w);
+      final sin2W = math.sin(2.0 * w);
+      double magSq = 1.0;
+
+      for (final s in stages) {
+        final numRe = s.b0 + s.b1 * cosW + s.b2 * cos2W;
+        final numIm = -(s.b1 * sinW + s.b2 * sin2W);
+        final denRe = 1.0 + s.a1 * cosW + s.a2 * cos2W;
+        final denIm = -(s.a1 * sinW + s.a2 * sin2W);
+        final denMagSq = math.max(1e-12, denRe * denRe + denIm * denIm);
+        magSq *= (numRe * numRe + numIm * numIm) / denMagSq;
+      }
+      if (magSq > maxMagSq) {
+        maxMagSq = magSq;
+      }
+    }
+
+    final maxRespDb = math.max(0.0, 10.0 * (math.log(math.max(1e-12, maxMagSq)) / math.ln10));
+    return math.pow(10.0, -(maxRespDb + 1.0) / 20.0).toDouble();
   }
 
   Future<void> _resumeAudioContextIfNeeded() async {

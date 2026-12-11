@@ -65,8 +65,18 @@ void main() {
       );
       await tester.pump(const Duration(milliseconds: 200));
 
-      // 1. 验证设置页中包含软件版本与在线更新卡片
-      await tester.scrollUntilVisible(find.text('软件版本与在线更新'), 300);
+      // 1. 验证设置页中包含软件版本与在线更新卡片（顶部新增搜索框后页面含多个 Scrollable，精确锁定主 CustomScrollView）
+      final settingsScrollable = find
+          .descendant(
+            of: find.byType(CustomScrollView),
+            matching: find.byType(Scrollable),
+          )
+          .first;
+      await tester.scrollUntilVisible(
+        find.text('软件版本与在线更新'),
+        300,
+        scrollable: settingsScrollable,
+      );
       await tester.pump(const Duration(milliseconds: 100));
       expect(find.text('软件版本与在线更新'), findsOneWidget);
       expect(

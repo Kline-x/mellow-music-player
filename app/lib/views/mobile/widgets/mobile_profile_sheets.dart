@@ -9,12 +9,14 @@ import '../../../core/sources/lx_source_model.dart';
 import '../../../core/storage/storage_service.dart';
 import '../../../core/sync/sync_data_model.dart';
 import '../../../core/sync/webdav_sync_service.dart';
+import '../../../core/window/desktop_floating_lyric_service.dart';
 import '../../../design_system/mellow_toast.dart';
 import '../../../design_system/soft_button.dart';
 import '../../../design_system/soft_card.dart';
 import '../../../design_system/theme_provider.dart';
 import '../../../design_system/tokens.dart';
 import '../../common/modals.dart';
+import '../../common/remote_api_settings_card.dart';
 import 'mobile_confirm_dialog.dart';
 
 /// 系统灵动岛 / 澎湃超级岛 / 原子岛权限检测与一键设置卡片
@@ -258,9 +260,12 @@ class _MobileSystemIslandStatusCardState
       statusColor = theme.accentColor;
     }
 
+    final bool compactGrantedLayout =
+        !isPermissionMissing && (_isApple || granted || !_isAndroid);
+
     return Container(
       key: const Key('profile_system_island_card'),
-      padding: const EdgeInsets.all(14),
+      padding: EdgeInsets.all(compactGrantedLayout ? 11 : 14),
       decoration: BoxDecoration(
         color: isPermissionMissing
             ? statusColor.withValues(alpha: theme.isDarkMode ? 0.1 : 0.06)
@@ -277,7 +282,7 @@ class _MobileSystemIslandStatusCardState
           Row(
             children: [
               Container(
-                padding: const EdgeInsets.all(8),
+                padding: EdgeInsets.all(compactGrantedLayout ? 7 : 8),
                 decoration: BoxDecoration(
                   color: statusColor.withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(10),
@@ -289,7 +294,7 @@ class _MobileSystemIslandStatusCardState
                           ? Icons.warning_amber_rounded
                           : Icons.notifications_active_rounded),
                   color: statusColor,
-                  size: 20,
+                  size: compactGrantedLayout ? 18 : 20,
                 ),
               ),
               const SizedBox(width: 10),
@@ -299,11 +304,11 @@ class _MobileSystemIslandStatusCardState
                   children: [
                     Text(
                       statusTitle,
-                      maxLines: 3,
+                      maxLines: compactGrantedLayout ? 1 : 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontWeight: FontWeight.bold,
-                        fontSize: 13,
+                        fontSize: compactGrantedLayout ? 12.5 : 13,
                         color: isPermissionMissing
                             ? statusColor
                             : theme.textPrimary,
@@ -312,66 +317,92 @@ class _MobileSystemIslandStatusCardState
                     const SizedBox(height: 2),
                     Text(
                       statusDesc,
-                      maxLines: 3,
+                      maxLines: compactGrantedLayout ? 1 : 3,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(fontSize: 11, color: theme.textMuted),
                     ),
                   ],
                 ),
               ),
+              if (compactGrantedLayout && !_isAndroid) ...[
+                const SizedBox(width: 8),
+                SoftButton(
+                  label: '上岛指南',
+                  icon: Icons.help_outline_rounded,
+                  iconSize: 14,
+                  isPill: true,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                  onTap: () => _showIslandGuideDialog(context),
+                ),
+              ],
             ],
           ),
-          const SizedBox(height: 10),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            children: [
-              if (_isAndroid && _hasNotificationPermission != true)
+          if (!compactGrantedLayout || _isAndroid) ...[
+            SizedBox(height: compactGrantedLayout ? 8 : 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                if (_isAndroid && _hasNotificationPermission != true)
+                  SoftButton(
+                    key: const Key('system_island_request_perm_btn'),
+                    label: '申请权限',
+                    icon: Icons.security_rounded,
+                    isActive: true,
+                    isPill: true,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                    onTap: _requestPermission,
+                  ),
+                if (_isAndroid)
+                  SoftButton(
+                    key: const Key('system_island_open_settings_btn'),
+                    label: '前往设置',
+                    icon: Icons.settings_outlined,
+                    iconSize: compactGrantedLayout ? 14 : 16,
+                    isPill: true,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compactGrantedLayout ? 9 : 10,
+                      vertical: compactGrantedLayout ? 4 : 5,
+                    ),
+                    onTap: _openNotificationSettings,
+                  ),
+                if (_isAndroid)
+                  SoftButton(
+                    key: const Key('system_island_recheck_btn'),
+                    label: '重新检测',
+                    icon: Icons.refresh_rounded,
+                    iconSize: compactGrantedLayout ? 14 : 16,
+                    isPill: true,
+                    padding: EdgeInsets.symmetric(
+                      horizontal: compactGrantedLayout ? 9 : 10,
+                      vertical: compactGrantedLayout ? 4 : 5,
+                    ),
+                    onTap: _checking ? null : _refreshPermissionStatus,
+                  ),
                 SoftButton(
-                  key: const Key('system_island_request_perm_btn'),
-                  label: '申请权限',
-                  icon: Icons.security_rounded,
-                  isActive: true,
+                  label: '查看上岛指南',
+                  icon: Icons.help_outline_rounded,
+                  iconSize: compactGrantedLayout ? 14 : 16,
                   isPill: true,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  onTap: _requestPermission,
+                  padding: EdgeInsets.symmetric(
+                    horizontal: compactGrantedLayout ? 9 : 10,
+                    vertical: compactGrantedLayout ? 4 : 5,
+                  ),
+                  onTap: () => _showIslandGuideDialog(context),
                 ),
-              if (_isAndroid)
-                SoftButton(
-                  key: const Key('system_island_open_settings_btn'),
-                  label: '前往设置',
-                  icon: Icons.settings_outlined,
-                  isPill: true,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  onTap: _openNotificationSettings,
-                ),
-              if (_isAndroid)
-                SoftButton(
-                  key: const Key('system_island_recheck_btn'),
-                  label: '重新检测',
-                  icon: Icons.refresh_rounded,
-                  isPill: true,
-                  padding:
-                      const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                  onTap: _checking ? null : _refreshPermissionStatus,
-                ),
-              SoftButton(
-                label: '查看上岛指南',
-                icon: Icons.help_outline_rounded,
-                isPill: true,
-                padding:
-                    const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
-                onTap: () => _showIslandGuideDialog(context),
-              ),
-            ],
-          ),
+              ],
+            ),
+          ],
           if (_isAndroid) ...[
-            const SizedBox(height: 12),
+            SizedBox(height: compactGrantedLayout ? 8 : 12),
             Container(
               key: const Key('global_island_overlay_switch_row'),
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+              padding: EdgeInsets.symmetric(
+                horizontal: compactGrantedLayout ? 10 : 12,
+                vertical: compactGrantedLayout ? 8 : 10,
+              ),
               decoration: BoxDecoration(
                 color: (isVivoFamily || globalOverlayEnabled)
                     ? theme.accentColor
@@ -415,7 +446,7 @@ class _MobileSystemIslandStatusCardState
                               '跨应用全局悬浮原子岛（实时歌词胶囊）',
                               style: TextStyle(
                                 fontWeight: FontWeight.bold,
-                                fontSize: 13,
+                                fontSize: 12.5,
                                 color: theme.textPrimary,
                               ),
                             ),
@@ -439,21 +470,21 @@ class _MobileSystemIslandStatusCardState
                               ),
                           ],
                         ),
-                        const SizedBox(height: 3),
+                        const SizedBox(height: 2),
                         Text(
                           isVivoFamily
                               ? '突破系统包名白名单限制，退回桌面或切换微信时在顶部自动弹出『实时歌词胶囊岛』，轻触展开完整播控大卡（前台自动隐身不重影）'
                               : '退回桌面或其他应用时在顶部悬浮展示『实时歌词胶囊岛』（小米超级岛/流体云等原生岛已生效机型默认关闭防双岛重叠，如需顶部胶囊看词可手动开启）',
-                          maxLines: 4,
+                          maxLines: compactGrantedLayout ? 2 : 4,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
                             fontSize: 11,
-                            height: 1.35,
+                            height: 1.32,
                             color: theme.textMuted,
                           ),
                         ),
                         if (player != null && !hasOverlayPerm) ...[
-                          const SizedBox(height: 4),
+                          const SizedBox(height: 3),
                           Text(
                             '开启需授予「在其他应用上层显示」悬浮窗权限',
                             style: TextStyle(
@@ -1007,4 +1038,322 @@ Future<void> triggerMobileWebDavQuickSync(BuildContext context) async {
   } finally {
     service.dispose();
   }
+}
+
+/// 移动端「桌面悬浮与锁屏歌词」二级设置弹层
+Future<void> showMobileFloatingLyricSettingsSheet(BuildContext context) {
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: true,
+    builder: (_) => const _MobileFloatingLyricSettingsSheet(),
+  );
+}
+
+class _MobileFloatingLyricSettingsSheet extends StatelessWidget {
+  const _MobileFloatingLyricSettingsSheet();
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = context.watch<ThemeProvider>();
+    final bottomInset = MediaQuery.viewPaddingOf(context).bottom;
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.82;
+
+    return ListenableBuilder(
+      listenable: DesktopFloatingLyricService.instance,
+      builder: (context, _) {
+        final lyricService = DesktopFloatingLyricService.instance;
+        return Container(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          decoration: BoxDecoration(
+            color: theme.cardColor,
+            borderRadius: const BorderRadius.vertical(top: MellowRadii.r24),
+          ),
+          padding: EdgeInsets.fromLTRB(18, 12, 18, 16 + bottomInset),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: theme.borderColor,
+                    borderRadius: MellowRadii.borderPill,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
+              Row(
+                children: [
+                  Expanded(
+                    child: Row(
+                      children: [
+                        Flexible(
+                          child: Text(
+                            '桌面悬浮与锁屏歌词',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.bold,
+                              color: theme.textPrimary,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: theme.accentColor.withValues(alpha: 0.14),
+                            borderRadius: MellowRadii.borderPill,
+                          ),
+                          child: Text(
+                            '全端同步',
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              fontWeight: FontWeight.bold,
+                              color: theme.accentColor,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, color: theme.textMuted),
+                    onPressed: () => Navigator.of(context).pop(),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              Flexible(
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _buildSwitchRow(
+                        theme,
+                        switchKey: const Key('profile_floating_lyric_switch'),
+                        title: '开启桌面悬浮歌词',
+                        subtitle: '在系统桌面置顶显示双行悬浮歌词，支持微控切歌与拖拽定位',
+                        value: lyricService.isEnabled,
+                        onChanged: (val) => lyricService.setEnabled(val),
+                      ),
+                      const Divider(height: 18),
+                      _buildSwitchRow(
+                        theme,
+                        switchKey:
+                            const Key('profile_floating_lyric_lock_switch'),
+                        title: '锁定歌词触摸穿透',
+                        subtitle: '锁定后悬浮歌词进入半透明模式，触摸手势直接穿透到底层应用',
+                        value: lyricService.isLocked,
+                        onChanged: (val) => lyricService.setLocked(val),
+                      ),
+                      const Divider(height: 18),
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        spacing: 10,
+                        runSpacing: 10,
+                        children: [
+                          Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '悬浮歌词字号档位',
+                                style: TextStyle(
+                                  fontWeight: FontWeight.w600,
+                                  fontSize: 13.5,
+                                  color: theme.textPrimary,
+                                ),
+                              ),
+                              const SizedBox(height: 2),
+                              Text(
+                                '按场景调节桌面双行歌词大小',
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  color: theme.textMuted,
+                                ),
+                              ),
+                            ],
+                          ),
+                          Wrap(
+                            spacing: 8,
+                            children: const [
+                              (id: 'normal', label: '标准'),
+                              (id: 'large', label: '放大'),
+                              (id: 'xlarge', label: '超大'),
+                            ].map((item) {
+                              final isSelected =
+                                  lyricService.fontSizeLevel == item.id;
+                              return GestureDetector(
+                                onTap: () =>
+                                    lyricService.setFontSizeLevel(item.id),
+                                child: Container(
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 6,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: isSelected
+                                        ? theme.accentColor
+                                        : theme.accentColor
+                                            .withValues(alpha: 0.08),
+                                    borderRadius: MellowRadii.borderPill,
+                                  ),
+                                  child: Text(
+                                    item.label,
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: isSelected
+                                          ? FontWeight.bold
+                                          : FontWeight.normal,
+                                      color: isSelected
+                                          ? Colors.white
+                                          : theme.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              );
+                            }).toList(),
+                          ),
+                        ],
+                      ),
+                      const Divider(height: 18),
+                      _buildSwitchRow(
+                        theme,
+                        switchKey: const Key('profile_lockscreen_lyric_switch'),
+                        title: '开启锁屏与车载蓝牙实时歌词',
+                        subtitle: '播放时同步推送当前歌词至锁屏媒体通知栏与车载蓝牙屏幕',
+                        value: lyricService.lockscreenLyricEnabled,
+                        onChanged: (val) =>
+                            lyricService.setLockscreenLyricEnabled(val),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _buildSwitchRow(
+    ThemeProvider theme, {
+    required Key switchKey,
+    required String title,
+    required String subtitle,
+    required bool value,
+    required ValueChanged<bool> onChanged,
+  }) {
+    return Row(
+      children: [
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                title,
+                style: TextStyle(
+                  fontWeight: FontWeight.w600,
+                  fontSize: 13.5,
+                  color: theme.textPrimary,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                subtitle,
+                style: TextStyle(fontSize: 11, color: theme.textMuted),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 10),
+        Switch.adaptive(
+          key: switchKey,
+          value: value,
+          onChanged: onChanged,
+        ),
+      ],
+    );
+  }
+}
+
+/// 移动端「局域网远程控制 API」二级设置弹层
+Future<void> showMobileRemoteApiSettingsSheet(BuildContext context) {
+  return showModalBottomSheet<void>(
+    context: context,
+    backgroundColor: Colors.transparent,
+    isScrollControlled: true,
+    builder: (sheetCtx) {
+      final theme = sheetCtx.watch<ThemeProvider>();
+      final viewInsets = MediaQuery.viewInsetsOf(sheetCtx).bottom;
+      final bottomPad = MediaQuery.viewPaddingOf(sheetCtx).bottom;
+      final maxHeight = MediaQuery.sizeOf(sheetCtx).height * 0.86;
+
+      return Padding(
+        padding: EdgeInsets.only(bottom: viewInsets),
+        child: Container(
+          constraints: BoxConstraints(maxHeight: maxHeight),
+          decoration: BoxDecoration(
+            color: theme.canvasColor,
+            borderRadius: const BorderRadius.vertical(top: MellowRadii.r24),
+          ),
+          padding: EdgeInsets.fromLTRB(16, 12, 16, 14 + bottomPad),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: theme.borderColor,
+                    borderRadius: MellowRadii.borderPill,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      '局域网远程控制 API',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.bold,
+                        color: theme.textPrimary,
+                      ),
+                    ),
+                  ),
+                  IconButton(
+                    icon: Icon(Icons.close_rounded, color: theme.textMuted),
+                    onPressed: () => Navigator.of(sheetCtx).pop(),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 4),
+              const Flexible(
+                child: SingleChildScrollView(
+                  physics: BouncingScrollPhysics(),
+                  child: RemoteApiSettingsCard(collapsible: false),
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    },
+  );
 }

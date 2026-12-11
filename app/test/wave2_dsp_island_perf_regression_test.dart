@@ -573,12 +573,31 @@ void main() {
           findsOneWidget,
         );
 
-        // 3. 向下滚动校验音质/音源/EQ/WebDAV/局域网同步与备份还原入口齐全
-        final webDavTile = find.byKey(const Key('profile_webdav_tile'));
-        await tester.ensureVisible(webDavTile);
-        expect(find.byKey(const Key('profile_quality_tile')), findsOneWidget);
+        // 3. 校验音质/音源/EQ（重构后位于灵动岛分组上方）与 WebDAV/局域网同步与备份还原入口齐全
+        final profileScrollable = find
+            .descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            )
+            .first;
+        final qualityTile = find.byKey(const Key('profile_quality_tile'));
+        await tester.scrollUntilVisible(
+          qualityTile,
+          -240,
+          scrollable: profileScrollable,
+        );
+        await tester.pumpAndSettle();
+        expect(qualityTile, findsOneWidget);
         expect(find.byKey(const Key('profile_source_manager_tile')), findsOneWidget);
         expect(find.byKey(const Key('profile_eq_tile')), findsOneWidget);
+
+        final webDavTile = find.byKey(const Key('profile_webdav_tile'));
+        await tester.scrollUntilVisible(
+          webDavTile,
+          240,
+          scrollable: profileScrollable,
+        );
+        await tester.pumpAndSettle();
         expect(webDavTile, findsOneWidget);
 
         final lanTile = find.byKey(const Key('profile_lan_sync_tile'));

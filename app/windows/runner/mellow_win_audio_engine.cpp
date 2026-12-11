@@ -11,6 +11,7 @@
 #include <xaudio2.h>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -41,11 +42,8 @@ constexpr size_t kRingSlotCount = 4;
 constexpr size_t kFramesPerChunk = 2048;
 constexpr DWORD kUrlOpenTimeoutMs = 10000;
 
-constexpr double kSoftLimiterThreshold = 0.88;
-constexpr double kSoftLimiterCeiling = 0.985;
-constexpr double kSoftLimiterHeadroom =
-    kSoftLimiterCeiling - kSoftLimiterThreshold;
-constexpr float kBypassSafeClipLimit = 0.99f;
+constexpr double kLimiterCeiling = 0.89125;
+constexpr double kLimiterReleaseTauSec = 0.065;
 constexpr double kDenormalEpsilon = 1e-18;
 constexpr double kWetRampDurationSec = 0.010;
 
@@ -126,23 +124,8 @@ std::wstring TrimWide(const std::wstring& s) {
   return s.substr(start, end - start);
 }
 
-inline float ClampSafeSample(float v) {
-  if (!std::isfinite(v)) return 0.0f;
-  return (std::max)(-kBypassSafeClipLimit, (std::min)(kBypassSafeClipLimit, v));
-}
-
-inline double SoftLimitDouble(double x) {
-  if (!std::isfinite(x)) return 0.0;
-  const double ax = std::fabs(x);
-  if (ax <= kSoftLimiterThreshold) {
-    return x;
-  }
-  const double sign = x >= 0.0 ? 1.0 : -1.0;
-  const double excess = ax - kSoftLimiterThreshold;
-  const double limited =
-      kSoftLimiterThreshold +
-      kSoftLimiterHeadroom * std::tanh(excess / kSoftLimiterHeadroom);
-  return sign * limited;
+inline float SanitizeFloatSample(float v) {
+  return std::isfinite(v) ? v : 0.0f;
 }
 
 // ============================================================================
@@ -164,6 +147,7 @@ class WorkerDspProcessor {
     is_first_after_reset_ = true;
     was_bypassed_ = true;
     wet_mix_ = 0.0;
+    limiter_gain_ = 1.0;
     has_prev_active_snap_ = false;
   }
 
@@ -179,14 +163,22 @@ class WorkerDspProcessor {
       RebuildFromAtomic(params, sample_rate, ver);
     }
 
+    const double fs =
+        static_cast<double>(sample_rate > 0 ? sample_rate : 44100);
+    const double safe_fs = (std::max)(8000.0, fs);
+    const double release_alpha =
+        std::exp(-1.0 / (safe_fs * kLimiterReleaseTauSec));
+
     if (is_first_after_reset_) {
       is_first_after_reset_ = false;
       ClearDelayLines();
+      limiter_gain_ = 1.0;
       if (active_snap_.bypassed) {
         wet_mix_ = 0.0;
         has_prev_active_snap_ = false;
         was_bypassed_ = true;
-        ClampBufferInPlace(interleaved_stereo, frame_count * 2);
+        ApplyTransparentPeakGuard(interleaved_stereo, frame_count,
+                                  release_alpha);
         return;
       }
       wet_mix_ = 1.0;
@@ -202,7 +194,8 @@ class WorkerDspProcessor {
         wet_mix_ = 0.0;
         has_prev_active_snap_ = false;
         was_bypassed_ = true;
-        ClampBufferInPlace(interleaved_stereo, frame_count * 2);
+        ApplyTransparentPeakGuard(interleaved_stereo, frame_count,
+                                  release_alpha);
         return;
       }
       eff_snap = &prev_active_snap_;
@@ -219,9 +212,7 @@ class WorkerDspProcessor {
       }
     }
 
-    const double fs =
-        static_cast<double>(sample_rate > 0 ? sample_rate : 44100);
-    const double ramp_step = 1.0 / (fs * kWetRampDurationSec);
+    const double ramp_step = 1.0 / (safe_fs * kWetRampDurationSec);
 
     for (size_t frame = 0; frame < frame_count; ++frame) {
       if (wet_mix_ < target_wet) {
@@ -230,10 +221,12 @@ class WorkerDspProcessor {
         wet_mix_ = (std::max)(target_wet, wet_mix_ - ramp_step);
       }
 
+      const float raw_l = interleaved_stereo[frame * 2];
+      const float raw_r = interleaved_stereo[frame * 2 + 1];
       const double dry_l =
-          static_cast<double>(interleaved_stereo[frame * 2]);
+          std::isfinite(raw_l) ? static_cast<double>(raw_l) : 0.0;
       const double dry_r =
-          static_cast<double>(interleaved_stereo[frame * 2 + 1]);
+          std::isfinite(raw_r) ? static_cast<double>(raw_r) : 0.0;
 
       double l = dry_l * eff_snap->preamp_gain;
       double r = dry_r * eff_snap->preamp_gain;
@@ -268,7 +261,7 @@ class WorkerDspProcessor {
         r = y_r;
       }
 
-      // 3. M/S 3D 环绕扩宽矩阵（等功率归一化，stereo_width 限幅 1.0~1.40）
+      // 3. M/S 3D 环绕扩宽矩阵（人声零衰减：rawMidGain=1.0, rawSideGain=1.0+0.28*spatial, 等功率归一化）
       if (eff_snap->has_spatial) {
         const double mid = 0.5 * (l + r) * eff_snap->mid_gain;
         const double side = 0.5 * (l - r) * eff_snap->side_gain;
@@ -276,9 +269,16 @@ class WorkerDspProcessor {
         r = (mid - side) * eff_snap->ms_norm;
       }
 
-      // 4. 干湿斜坡混合与 0.88 线性阈值软限幅
-      interleaved_stereo[frame * 2] = BlendAndLimit(dry_l, l, wet_mix_);
-      interleaved_stereo[frame * 2 + 1] = BlendAndLimit(dry_r, r, wet_mix_);
+      // 4. 干湿斜坡混合 + 真包络平滑峰值限幅器 (-1.0 dBFS 天花板，65ms 释放)
+      const double mixed_l = BlendDryWetRaw(dry_l, l, wet_mix_);
+      const double mixed_r = BlendDryWetRaw(dry_r, r, wet_mix_);
+      const double safe_l = std::isfinite(mixed_l) ? mixed_l : 0.0;
+      const double safe_r = std::isfinite(mixed_r) ? mixed_r : 0.0;
+      const double peak =
+          (std::max)(std::fabs(safe_l), std::fabs(safe_r));
+      const double gain = UpdateLimiterGain(peak, release_alpha);
+      interleaved_stereo[frame * 2] = static_cast<float>(safe_l * gain);
+      interleaved_stereo[frame * 2 + 1] = static_cast<float>(safe_r * gain);
     }
 
     FlushDenormals();
@@ -336,28 +336,52 @@ class WorkerDspProcessor {
     }
   }
 
-  static void ClampBufferInPlace(float* buf, size_t count) {
-    for (size_t i = 0; i < count; ++i) {
-      buf[i] = ClampSafeSample(buf[i]);
+  double UpdateLimiterGain(double peak, double release_alpha) {
+    const double desired_gain =
+        (peak > kLimiterCeiling) ? (kLimiterCeiling / peak) : 1.0;
+    if (desired_gain < limiter_gain_) {
+      limiter_gain_ = desired_gain;
+    } else if (desired_gain > limiter_gain_) {
+      limiter_gain_ =
+          desired_gain + release_alpha * (limiter_gain_ - desired_gain);
+      if (desired_gain >= 1.0 && limiter_gain_ > 0.999999) {
+        limiter_gain_ = 1.0;
+      }
+    }
+    return limiter_gain_;
+  }
+
+  void ApplyTransparentPeakGuard(float* buf,
+                                 size_t frame_count,
+                                 double release_alpha) {
+    for (size_t frame = 0; frame < frame_count; ++frame) {
+      const float raw_l = buf[frame * 2];
+      const float raw_r = buf[frame * 2 + 1];
+      const bool fin_l = std::isfinite(raw_l);
+      const bool fin_r = std::isfinite(raw_r);
+      const double l = fin_l ? static_cast<double>(raw_l) : 0.0;
+      const double r = fin_r ? static_cast<double>(raw_r) : 0.0;
+      const double peak = (std::max)(std::fabs(l), std::fabs(r));
+      const double gain = UpdateLimiterGain(peak, release_alpha);
+      if (gain < 1.0) {
+        buf[frame * 2] = static_cast<float>(l * gain);
+        buf[frame * 2 + 1] = static_cast<float>(r * gain);
+      } else {
+        if (!fin_l) buf[frame * 2] = 0.0f;
+        if (!fin_r) buf[frame * 2 + 1] = 0.0f;
+      }
     }
   }
 
-  static float BlendAndLimit(double dry, double wet_raw, double wet_mix) {
+  static double BlendDryWetRaw(double dry, double wet_raw, double wet_mix) {
     if (wet_mix >= 0.999999) {
-      return static_cast<float>(SoftLimitDouble(wet_raw));
+      return wet_raw;
     }
-    const double safe_dry =
-        std::isfinite(dry)
-            ? (std::max)(-static_cast<double>(kBypassSafeClipLimit),
-                         (std::min)(static_cast<double>(kBypassSafeClipLimit),
-                                    dry))
-            : 0.0;
     if (wet_mix <= 0.000001) {
-      return static_cast<float>(safe_dry);
+      return dry;
     }
-    const double safe_wet = SoftLimitDouble(wet_raw);
-    const double mixed = safe_dry * (1.0 - wet_mix) + safe_wet * wet_mix;
-    return ClampSafeSample(static_cast<float>(mixed));
+    const double safe_wet = std::isfinite(wet_raw) ? wet_raw : 0.0;
+    return dry * (1.0 - wet_mix) + safe_wet * wet_mix;
   }
 
   void RebuildFromAtomic(const MellowWinAudioEngine::AtomicDspParams& params,
@@ -389,23 +413,20 @@ class WorkerDspProcessor {
     next.bypassed = false;
     const double fs =
         static_cast<double>(sample_rate > 0 ? sample_rate : 44100);
-    const double nyquist_limit = fs * 0.46;
+    const double safe_fs = (std::max)(8000.0, fs);
+    const double nyquist_limit = safe_fs * 0.46;
 
     // 1. 10-Band RBJ Peaking EQ
     constexpr double q = 1.4142135623730951;
-    double max_band_pos_db = 0.0;
     for (size_t i = 0; i < 10; ++i) {
       const double gain_db = gains[i];
-      if (gain_db > max_band_pos_db) {
-        max_band_pos_db = gain_db;
-      }
       const double fc = kBandFrequencies[i];
       if (std::fabs(gain_db) < 0.05 || fc >= nyquist_limit) {
         continue;
       }
 
       const double a = std::pow(10.0, gain_db / 40.0);
-      const double w0 = 2.0 * kPi * fc / fs;
+      const double w0 = 2.0 * kPi * fc / safe_fs;
       const double cos_w0 = std::cos(w0);
       const double alpha = std::sin(w0) / (2.0 * q);
 
@@ -416,6 +437,7 @@ class WorkerDspProcessor {
       const double a1 = -2.0 * cos_w0;
       const double a2 = 1.0 - alpha / a;
 
+      if (std::fabs(a0) <= 1e-12) continue;
       next.eq_coeffs[i].b0 = b0 / a0;
       next.eq_coeffs[i].b1 = b1 / a0;
       next.eq_coeffs[i].b2 = b2 / a0;
@@ -425,11 +447,10 @@ class WorkerDspProcessor {
     }
 
     // 2. 柔和 80Hz Low-Shelf 低频增强 (0 ~ +5.0 dB)
-    double bass_db = 0.0;
     if (bass_boost >= 0.01 && 80.0 < nyquist_limit) {
-      bass_db = bass_boost * 5.0;
+      const double bass_db = bass_boost * 5.0;
       const double a = std::pow(10.0, bass_db / 40.0);
-      const double w0 = 2.0 * kPi * 80.0 / fs;
+      const double w0 = 2.0 * kPi * 80.0 / safe_fs;
       const double cos_w0 = std::cos(w0);
       const double sin_w0 = std::sin(w0);
       constexpr double slope = 0.85;
@@ -449,44 +470,66 @@ class WorkerDspProcessor {
       const double a2 =
           (a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha;
 
-      next.bass_coeffs.b0 = b0 / a0;
-      next.bass_coeffs.b1 = b1 / a0;
-      next.bass_coeffs.b2 = b2 / a0;
-      next.bass_coeffs.a1 = a1 / a0;
-      next.bass_coeffs.a2 = a2 / a0;
-      next.bass_coeffs.active = true;
+      if (std::fabs(a0) > 1e-12) {
+        next.bass_coeffs.b0 = b0 / a0;
+        next.bass_coeffs.b1 = b1 / a0;
+        next.bass_coeffs.b2 = b2 / a0;
+        next.bass_coeffs.a1 = a1 / a0;
+        next.bass_coeffs.a2 = a2 / a0;
+        next.bass_coeffs.active = true;
+      }
     }
 
-    // 3. M/S 3D 环绕（stereo_width 限幅 1.0~1.40 + 等功率归一化）
+    // 3. M/S 3D 环绕（人声零衰减：mid_gain=1.0, side_gain=1.0+0.28*spatial, 等功率归一化）
     if (spatial >= 0.01) {
       next.has_spatial = true;
       next.mid_gain = 1.0;
-      next.side_gain = 1.0 + 0.40 * spatial;
+      next.side_gain = 1.0 + 0.28 * spatial;
       next.ms_norm =
           1.0 / std::sqrt(0.5 * (next.mid_gain * next.mid_gain +
                                  next.side_gain * next.side_gain));
     }
 
-    // 4. Auto Headroom Preamp（含相邻倍频程侧翼耦合余量）
-    double adj_coupling_db = 0.0;
-    for (size_t i = 0; i < 10; ++i) {
-      const double cur = (std::max)(0.0, gains[i]);
-      const double prev_g = (i > 0) ? (std::max)(0.0, gains[i - 1]) : 0.0;
-      const double next_g = (i + 1 < 10) ? (std::max)(0.0, gains[i + 1]) : 0.0;
-      const double local_peak = cur + 0.25 * (prev_g + next_g);
-      if (local_peak > adj_coupling_db) {
-        adj_coupling_db = local_peak;
+    // 4. 精确 64 点对数采样实测频响 Auto-Preamp（消除欠补偿）
+    const double f_min = 25.0;
+    const double f_max =
+        (std::max)(f_min * 2.0, (std::min)(18000.0, 0.46 * safe_fs));
+    const double log_ratio = std::log(f_max / f_min);
+    double max_mag_sq = 0.0;
+
+    for (int k = 0; k < 64; ++k) {
+      const double fk =
+          f_min * std::exp(log_ratio * (static_cast<double>(k) / 63.0));
+      const double w = 2.0 * kPi * fk / safe_fs;
+      const double cos_w = std::cos(w);
+      const double sin_w = std::sin(w);
+      const double cos_2w = std::cos(2.0 * w);
+      const double sin_2w = std::sin(2.0 * w);
+      double mag_sq = 1.0;
+
+      auto eval_stage = [&](const BiquadCoeffs& c) {
+        if (!c.active) return;
+        const double num_re = c.b0 + c.b1 * cos_w + c.b2 * cos_2w;
+        const double num_im = -(c.b1 * sin_w + c.b2 * sin_2w);
+        const double den_re = 1.0 + c.a1 * cos_w + c.a2 * cos_2w;
+        const double den_im = -(c.a1 * sin_w + c.a2 * sin_2w);
+        const double den_mag_sq =
+            (std::max)(1e-12, den_re * den_re + den_im * den_im);
+        mag_sq *= (num_re * num_re + num_im * num_im) / den_mag_sq;
+      };
+
+      eval_stage(next.bass_coeffs);
+      for (size_t i = 0; i < 10; ++i) {
+        eval_stage(next.eq_coeffs[i]);
+      }
+      if (mag_sq > max_mag_sq) {
+        max_mag_sq = mag_sq;
       }
     }
-    const double low_eq_overlap =
-        (std::max)(0.0, (std::max)(gains[0], (std::max)(gains[1], gains[2] * 0.7)));
-    const double low_shelf_peak =
-        (bass_db > 0.0) ? (bass_db + low_eq_overlap * 0.55) : 0.0;
-    const double max_pos_db =
-        (std::max)(max_band_pos_db, (std::max)(adj_coupling_db, low_shelf_peak));
-    if (max_pos_db > 0.0) {
-      next.preamp_gain = std::pow(10.0, -(max_pos_db + 1.0) / 20.0);
-    }
+
+    const double max_resp_db =
+        (std::max)(0.0, 10.0 * std::log10((std::max)(1e-12, max_mag_sq)));
+    next.preamp_gain = std::pow(10.0, -(max_resp_db + 1.0) / 20.0);
 
     active_snap_ = next;
   }
@@ -499,6 +542,7 @@ class WorkerDspProcessor {
   bool is_first_after_reset_ = true;
   bool was_bypassed_ = true;
   double wet_mix_ = 0.0;
+  double limiter_gain_ = 1.0;
 
   std::array<std::array<double, 2>, 10> eq_z1_{};
   std::array<std::array<double, 2>, 10> eq_z2_{};
@@ -1424,8 +1468,8 @@ void ConvertToStereoFloat(const BYTE* raw_data,
           }
         }
       }
-      dst[f * 2] = ClampSafeSample(l * norm);
-      dst[f * 2 + 1] = ClampSafeSample(r * norm);
+      dst[f * 2] = SanitizeFloatSample(l * norm);
+      dst[f * 2 + 1] = SanitizeFloatSample(r * norm);
     }
   }
 }

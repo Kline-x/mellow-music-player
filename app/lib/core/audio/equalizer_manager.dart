@@ -230,22 +230,22 @@ class EqualizerManager extends ChangeNotifier {
         _bandGains = List.filled(10, 0.0);
         break;
       case EqualizerPreset.bassBoost:
-        _bandGains = [7.0, 5.5, 3.0, 1.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.5];
+        _bandGains = [7.0, 5.0, 2.5, -0.5, 0.5, 1.5, 2.0, 1.5, 1.0, 1.0];
         break;
       case EqualizerPreset.clearVocal:
-        _bandGains = [-1.0, 0.0, 0.5, 1.5, 2.5, 3.0, 5.0, 3.5, 1.5, 0.0];
+        _bandGains = [-2.0, -1.5, -0.5, -1.0, 1.5, 3.0, 4.5, 3.0, 1.0, 0.0];
         break;
       case EqualizerPreset.warmJazz:
         _bandGains = [2.0, 2.5, 3.5, 4.0, 2.0, 1.0, 0.5, 0.0, -1.0, -1.5];
         break;
       case EqualizerPreset.spatial3d:
-        _bandGains = [2.0, 1.0, 0.0, 0.0, 0.5, 1.5, 3.0, 5.0, 6.5, 7.0];
+        _bandGains = [2.0, 1.0, 0.0, -0.5, 1.0, 2.0, 3.2, 3.8, 3.5, 7.0];
         break;
       case EqualizerPreset.electronic:
-        _bandGains = [6.0, 5.0, 2.5, 0.5, -1.0, 0.0, 1.5, 3.5, 5.0, 6.0];
+        _bandGains = [6.0, 5.0, 2.0, -0.5, 0.5, 1.5, 2.5, 3.0, 3.5, 6.0];
         break;
       case EqualizerPreset.rock:
-        _bandGains = [4.5, 4.0, 3.0, 1.5, -0.5, 0.5, 2.5, 4.0, 4.5, 3.5];
+        _bandGains = [4.5, 3.5, 3.0, -0.5, 0.5, 1.5, 2.8, 4.0, 3.0, 2.5];
         break;
       case EqualizerPreset.classical:
         _bandGains = [3.0, 2.5, 2.0, 1.0, -0.5, -0.5, 1.0, 2.5, 3.5, 4.0];

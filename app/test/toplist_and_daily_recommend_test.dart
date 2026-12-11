@@ -162,13 +162,18 @@ void main() {
 
       await tester.pumpAndSettle();
 
+      final expectedCount = DailyRecommendService.instance
+          .getDailyRecommendTracks(limit: 30)
+          .length;
+      expect(expectedCount, greaterThanOrEqualTo(28));
+
       expect(find.text('每日推荐'), findsOneWidget);
       expect(find.textContaining('专属声学日推'), findsOneWidget);
-      expect(find.text('播放全部 (28首)'), findsOneWidget);
+      expect(find.text('播放全部 ($expectedCount首)'), findsOneWidget);
 
-      await tester.tap(find.text('播放全部 (28首)'));
+      await tester.tap(find.text('播放全部 ($expectedCount首)'));
       await tester.pumpAndSettle();
-      expect(audioService.playlist.length, equals(28));
+      expect(audioService.playlist.length, equals(expectedCount));
     });
 
     testWidgets('移动端榜单详情二级页渲染榜单曲目与金银铜名次', (tester) async {

@@ -100,6 +100,8 @@ class AudioPlayerService extends ChangeNotifier {
   String? _currentLoadedTrackId;
   DateTime _lastPositionNotifyTime = DateTime.fromMillisecondsSinceEpoch(0);
   Duration _lastNotifiedPosition = Duration.zero;
+  DateTime? _seekGuardUntil;
+  Duration? _lastSeekTarget;
   String? _activeLyricTrackId;
   int _activeLyricIndex = -1;
   bool _isLoadingLyrics = false;
@@ -786,11 +788,26 @@ class AudioPlayerService extends ChangeNotifier {
   /// 从本地持久化重新载入（在多端云同步或离线快照合并后热刷新）
   void reloadFromStorage() {
     _loadFromStorage(restoreQueue: _playlist.isEmpty);
+    if (_playlist.isNotEmpty) {
+      _hydratePlaylistLyricsFromLocalLibrary();
+    }
     notifyListeners();
   }
 
   void _initAudioListeners() {
     _positionSub = _backend.onPositionChanged.listen((p) {
+      final guardUntil = _seekGuardUntil;
+      if (guardUntil != null) {
+        if (DateTime.now().isBefore(guardUntil)) {
+          final target = _lastSeekTarget ?? Duration.zero;
+          if ((p - target).inMilliseconds.abs() > 1500) {
+            return;
+          }
+        } else {
+          _seekGuardUntil = null;
+          _lastSeekTarget = null;
+        }
+      }
       _position = p;
       final now = DateTime.now();
       final elapsed = now.difference(_lastPositionNotifyTime);
@@ -1241,14 +1258,17 @@ class AudioPlayerService extends ChangeNotifier {
     bool forceRefreshCache = false,
   }) async {
     if (_isDisposed) return;
-    // 若歌词为空、或强制刷新、或当前歌词行数过少 (<= 10 行疑似预设 Mock 短词)、或包含假词特征，在正式环境下无条件向全网高可用歌词引擎发起实时检索
+    // 若歌词为空、或强制刷新、或当前歌词行数过少 (<= 10 行疑似预设 Mock 短词)、或包含假词/旧版本地占位词特征，无条件重新加载歌词
     final hasMockSignature = track.lyrics.any((l) =>
         l.text.contains('Mellow 官方声学工坊') ||
         l.text.contains('Modern Soft Sound Studio') ||
         l.text.contains('清风拂过绿水波澜起伏'));
+    final hasPlaceholderLyrics =
+        LocalMusicService.hasLegacyPlaceholderLyrics(track.lyrics);
     final shouldFetch = force ||
         track.lyrics.isEmpty ||
         hasMockSignature ||
+        hasPlaceholderLyrics ||
         (!isRunningInTest && track.lyrics.length <= 10);
     if (!shouldFetch) {
       if (_isLoadingLyrics && _loadingLyricsTrackId != track.id) {
@@ -1264,11 +1284,53 @@ class AudioPlayerService extends ChangeNotifier {
     _setLyricsLoading(true, trackId: track.id);
 
     try {
+      final hasLocalPath =
+          track.localPath != null && track.localPath!.isNotEmpty;
+      final hasNoEffectiveLyrics =
+          track.lyrics.isEmpty || hasPlaceholderLyrics;
+      if (hasLocalPath && hasNoEffectiveLyrics) {
+        final localLyrics = await LocalMusicService.instance
+            .extractLocalLyricsFromFile(File(track.localPath!));
+        if (_isDisposed || session != _playSessionId) return;
+        if (localLyrics.isNotEmpty) {
+          final unmodifiableLocal = List<LyricLine>.unmodifiable(localLyrics);
+          final idx = _playlist.indexWhere((t) => t.id == track.id);
+          if (idx != -1) {
+            _playlist[idx] =
+                _playlist[idx].copyWith(lyrics: unmodifiableLocal);
+            if (currentTrack?.id == track.id) {
+              _syncActiveLyricLine(_position, force: true);
+            }
+          }
+          unawaited(
+            LocalMusicService.instance.updateTrackLyrics(
+              track.id,
+              unmodifiableLocal,
+            ),
+          );
+          _persistQueueSnapshot();
+          if (reqGen == _lyricRequestGeneration) {
+            _isLoadingLyrics = false;
+            _loadingLyricsTrackId = null;
+          }
+          notifyListeners();
+          return;
+        }
+      }
+
+      final effectiveArtist =
+          LocalMusicService.isPlaceholderArtist(track.artist)
+              ? ''
+              : track.artist;
+      final effectiveDuration =
+          (currentTrack?.id == track.id && duration > Duration.zero)
+              ? duration
+              : track.duration;
       final lyrics = await OnlineMusicService.fetchTrackLyric(
         track.id,
         title: track.title,
-        artist: track.artist,
-        expectedDuration: track.duration,
+        artist: effectiveArtist,
+        expectedDuration: effectiveDuration,
         cancelToken: cancelToken,
         forceRefresh: forceRefreshCache,
       );
@@ -1276,16 +1338,30 @@ class AudioPlayerService extends ChangeNotifier {
 
       final idx = _playlist.indexWhere((t) => t.id == track.id);
       final currentLyrics = idx != -1 ? _playlist[idx].lyrics : track.lyrics;
+      final currentHasPlaceholder =
+          LocalMusicService.hasLegacyPlaceholderLyrics(currentLyrics);
       final canOverwriteWithFetched = lyrics.isNotEmpty &&
           (lyrics.length > currentLyrics.length ||
               forceRefreshCache ||
               hasMockSignature ||
+              hasPlaceholderLyrics ||
+              currentHasPlaceholder ||
               (force && currentLyrics.length <= 10));
       if (canOverwriteWithFetched && idx != -1) {
-        _playlist[idx] = _playlist[idx].copyWith(lyrics: lyrics);
+        final unmodifiableOnline = List<LyricLine>.unmodifiable(lyrics);
+        _playlist[idx] = _playlist[idx].copyWith(lyrics: unmodifiableOnline);
         if (currentTrack?.id == track.id) {
           _syncActiveLyricLine(_position, force: true);
         }
+        if (track.id.startsWith('local_') || hasLocalPath) {
+          unawaited(
+            LocalMusicService.instance.updateTrackLyrics(
+              track.id,
+              unmodifiableOnline,
+            ),
+          );
+        }
+        _persistQueueSnapshot();
       }
       if (reqGen == _lyricRequestGeneration) {
         _isLoadingLyrics = false;
@@ -1420,6 +1496,8 @@ class AudioPlayerService extends ChangeNotifier {
         _rebuildShuffleOrder(anchorIndex: _currentIndex);
       }
     }
+    _seekGuardUntil = null;
+    _lastSeekTarget = null;
     _position = Duration.zero;
     _duration = target.duration;
     _lastNotifiedPosition = Duration.zero;
@@ -1611,19 +1689,48 @@ class AudioPlayerService extends ChangeNotifier {
           );
         }
         if (_isDisposed || token.isCancelled) return;
-        if (nextTrack.lyrics.isEmpty) {
-          final lyrics = await OnlineMusicService.fetchTrackLyric(
-            nextTrack.id,
-            title: nextTrack.title,
-            artist: nextTrack.artist,
-            expectedDuration: nextTrack.duration,
-            cancelToken: token,
-          );
-          if (_isDisposed || token.isCancelled) return;
+        if (nextTrack.lyrics.isEmpty ||
+            LocalMusicService.hasLegacyPlaceholderLyrics(nextTrack.lyrics)) {
+          List<LyricLine> lyrics = const [];
+          final hasNextLocalPath =
+              nextTrack.localPath != null && nextTrack.localPath!.isNotEmpty;
+          if (hasNextLocalPath) {
+            lyrics = await LocalMusicService.instance
+                .extractLocalLyricsFromFile(File(nextTrack.localPath!));
+            if (_isDisposed || token.isCancelled) return;
+          }
+          if (lyrics.isEmpty) {
+            final nextArtist =
+                LocalMusicService.isPlaceholderArtist(nextTrack.artist)
+                    ? ''
+                    : nextTrack.artist;
+            lyrics = await OnlineMusicService.fetchTrackLyric(
+              nextTrack.id,
+              title: nextTrack.title,
+              artist: nextArtist,
+              expectedDuration: nextTrack.duration,
+              cancelToken: token,
+            );
+            if (_isDisposed || token.isCancelled) return;
+          }
           if (lyrics.isNotEmpty) {
+            final unmodifiableLyrics = List<LyricLine>.unmodifiable(lyrics);
             final idx = _playlist.indexWhere((t) => t.id == nextTrack.id);
-            if (idx != -1 && _playlist[idx].lyrics.isEmpty) {
-              _playlist[idx] = _playlist[idx].copyWith(lyrics: lyrics);
+            if (idx != -1 &&
+                (_playlist[idx].lyrics.isEmpty ||
+                    LocalMusicService.hasLegacyPlaceholderLyrics(
+                        _playlist[idx].lyrics))) {
+              _playlist[idx] =
+                  _playlist[idx].copyWith(lyrics: unmodifiableLyrics);
+              if (nextTrack.id.startsWith('local_') || hasNextLocalPath) {
+                unawaited(
+                  LocalMusicService.instance.updateTrackLyrics(
+                    nextTrack.id,
+                    unmodifiableLyrics,
+                  ),
+                );
+              }
+              _persistQueueSnapshot();
             }
           }
         }
@@ -2856,14 +2963,16 @@ class AudioPlayerService extends ChangeNotifier {
 
   void previous() {
     if (_playlist.isEmpty) return;
-    if (_position.inSeconds > 3) {
-      seek(Duration.zero);
-      return;
-    }
     final prevIdx = _pickNextIndex(step: -1);
     if (prevIdx == null) {
       _setPlaybackNotice('当前列表歌曲均已被屏蔽，已自动暂停播放', autoDismissSeconds: 4);
       pause();
+      return;
+    }
+    final unblockedCount =
+        _playlist.where((t) => !_blockedTrackIds.contains(t.id)).length;
+    if (unblockedCount <= 1 || prevIdx == _currentIndex) {
+      seek(Duration.zero);
       return;
     }
     _currentIndex = prevIdx;
@@ -2879,6 +2988,8 @@ class AudioPlayerService extends ChangeNotifier {
     } else {
       _position = target;
     }
+    _lastSeekTarget = _position;
+    _seekGuardUntil = DateTime.now().add(const Duration(milliseconds: 400));
     _lastNotifiedPosition = _position;
     if (!_isPlaying && _currentLoadedTrackId == null) {
       _pendingRestorePosition = _position > Duration.zero ? _position : null;
@@ -3090,6 +3201,8 @@ class AudioPlayerService extends ChangeNotifier {
 
     if (_playlist.isEmpty) {
       _currentIndex = 0;
+      _seekGuardUntil = null;
+      _lastSeekTarget = null;
       _position = Duration.zero;
       _duration = Duration.zero;
       _lastNotifiedPosition = Duration.zero;
@@ -3145,6 +3258,8 @@ class AudioPlayerService extends ChangeNotifier {
       _autoSkipTimer?.cancel();
       _currentLoadedTrackId = null;
       _pendingRestorePosition = null;
+      _seekGuardUntil = null;
+      _lastSeekTarget = null;
       _position = Duration.zero;
       _duration = Duration.zero;
       _lastNotifiedPosition = Duration.zero;
@@ -3172,6 +3287,8 @@ class AudioPlayerService extends ChangeNotifier {
   void clearQueue() {
     _playlist.clear();
     _currentIndex = 0;
+    _seekGuardUntil = null;
+    _lastSeekTarget = null;
     _position = Duration.zero;
     _duration = Duration.zero;
     _lastNotifiedPosition = Duration.zero;
@@ -3310,6 +3427,72 @@ class AudioPlayerService extends ChangeNotifier {
     } catch (_) {}
   }
 
+  ({Map<String, List<LyricLine>> byId, Map<String, List<LyricLine>> byPath})
+      _buildLocalLyricsIndex() {
+    final byId = <String, List<LyricLine>>{};
+    final byPath = <String, List<LyricLine>>{};
+
+    void indexTracks(Iterable<Track> tracks) {
+      for (final lt in tracks) {
+        if (lt.lyrics.isEmpty ||
+            LocalMusicService.hasLegacyPlaceholderLyrics(lt.lyrics)) {
+          continue;
+        }
+        final unmodifiable = List<LyricLine>.unmodifiable(lt.lyrics);
+        byId.putIfAbsent(lt.id, () => unmodifiable);
+        final path = lt.localPath;
+        if (path != null && path.isNotEmpty) {
+          final norm = LocalMusicService.normalizeTrackPath(path);
+          byPath.putIfAbsent(norm, () => unmodifiable);
+        }
+      }
+    }
+
+    indexTracks(LocalMusicService.instance.localTracks);
+    final stored = StorageService.instance.getLocalTracks();
+    if (stored != null && stored.isNotEmpty) {
+      indexTracks(stored);
+    }
+    return (byId: byId, byPath: byPath);
+  }
+
+  List<LyricLine>? _lookupCachedLocalLyrics(
+    Track track,
+    Map<String, List<LyricLine>> byId,
+    Map<String, List<LyricLine>> byPath,
+  ) {
+    final direct = byId[track.id];
+    if (direct != null && direct.isNotEmpty) return direct;
+    final path = track.localPath;
+    if (path != null && path.isNotEmpty) {
+      final norm = LocalMusicService.normalizeTrackPath(path);
+      final byNormPath = byPath[norm];
+      if (byNormPath != null && byNormPath.isNotEmpty) return byNormPath;
+    }
+    return null;
+  }
+
+  void _hydratePlaylistLyricsFromLocalLibrary() {
+    if (_playlist.isEmpty) return;
+    final index = _buildLocalLyricsIndex();
+    if (index.byId.isEmpty && index.byPath.isEmpty) return;
+    bool changed = false;
+    for (int i = 0; i < _playlist.length; i++) {
+      final item = _playlist[i];
+      final needsHydrate = item.lyrics.isEmpty ||
+          LocalMusicService.hasLegacyPlaceholderLyrics(item.lyrics);
+      if (!needsHydrate) continue;
+      final cached = _lookupCachedLocalLyrics(item, index.byId, index.byPath);
+      if (cached != null && cached.isNotEmpty) {
+        _playlist[i] = item.copyWith(lyrics: cached);
+        changed = true;
+      }
+    }
+    if (changed) {
+      _syncActiveLyricLine(_position, force: true);
+    }
+  }
+
   void _restoreQueueSnapshot() {
     try {
       final storage = StorageService.instance;
@@ -3353,12 +3536,33 @@ class AudioPlayerService extends ChangeNotifier {
 
       if (restored.isEmpty) return;
 
+      final localLyricsIndex = _buildLocalLyricsIndex();
+      bool queueSanitizedDirty = false;
       final sanitized = <Track>[];
       for (final t in restored) {
         if (t.id.isEmpty || t.title.isEmpty) continue;
+        final hasLegacyLyrics =
+            LocalMusicService.hasLegacyPlaceholderLyrics(t.lyrics);
+        if (hasLegacyLyrics) {
+          queueSanitizedDirty = true;
+        }
+        var cleanLyrics = hasLegacyLyrics ? const <LyricLine>[] : t.lyrics;
+        bool hydratedFromLocal = false;
+        if (cleanLyrics.isEmpty) {
+          final cachedLocal = _lookupCachedLocalLyrics(
+            t,
+            localLyricsIndex.byId,
+            localLyricsIndex.byPath,
+          );
+          if (cachedLocal != null && cachedLocal.isNotEmpty) {
+            cleanLyrics = cachedLocal;
+            hydratedFromLocal = true;
+          }
+        }
         final rawUrl = t.audioUrl;
-        if (rawUrl != null &&
-            (rawUrl.isEmpty || OnlineMusicService.isPoisonedAudioUrl(rawUrl))) {
+        final needsClearUrl = rawUrl != null &&
+            (rawUrl.isEmpty || OnlineMusicService.isPoisonedAudioUrl(rawUrl));
+        if (needsClearUrl || hasLegacyLyrics || hydratedFromLocal) {
           sanitized.add(
             Track(
               id: t.id,
@@ -3368,9 +3572,9 @@ class AudioPlayerService extends ChangeNotifier {
               coverUrl: t.coverUrl,
               duration: t.duration,
               source: t.source,
-              audioUrl: null,
+              audioUrl: needsClearUrl ? null : rawUrl,
               localPath: t.localPath,
-              lyrics: t.lyrics,
+              lyrics: cleanLyrics,
               isFavorite: t.isFavorite,
               isPreview: t.isPreview,
             ),
@@ -3411,6 +3615,17 @@ class AudioPlayerService extends ChangeNotifier {
       }
 
       _syncActiveLyricLine(_position, force: true);
+      if (queueSanitizedDirty) {
+        _persistQueueSnapshot();
+      }
+      final activeTrack = _playlist[_currentIndex];
+      if (!isRunningInTest &&
+          (activeTrack.lyrics.isEmpty ||
+              LocalMusicService.hasLegacyPlaceholderLyrics(
+                activeTrack.lyrics,
+              ))) {
+        _loadLyricIfNeed(activeTrack);
+      }
     } catch (_) {}
   }
 
@@ -3470,6 +3685,8 @@ class AudioPlayerService extends ChangeNotifier {
     }
     _preResolvedTrackKey = null;
     _pendingRestorePosition = null;
+    _seekGuardUntil = null;
+    _lastSeekTarget = null;
     _lyricRequestGeneration++;
     _isLoadingLyrics = false;
     _loadingLyricsTrackId = null;

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -26,17 +27,38 @@ class DesktopFullscreenLyricsView extends StatefulWidget {
 }
 
 class _DesktopFullscreenLyricsViewState
-    extends State<DesktopFullscreenLyricsView> with TickerProviderStateMixin {
+    extends State<DesktopFullscreenLyricsView>
+    with TickerProviderStateMixin, WidgetsBindingObserver {
   late AnimationController _vinylController;
   late AnimationController _armController;
   final ScrollController _lyricScrollController = ScrollController();
   final FocusNode _keyboardFocusNode = FocusNode();
 
+  Timer? _winVinylStepTimer;
+  bool _isAppActive = true;
+  bool _lastIsPlaying = false;
+  Track? _lastTrack;
   bool _isQueueOpen = false;
+
+  bool get _throttleWindowsGpu =>
+      !kIsWeb &&
+      defaultTargetPlatform == TargetPlatform.windows &&
+      !AudioPlayerService.isRunningInTest;
+
+  bool _isLifecycleActive(AppLifecycleState? state) {
+    return state == null || state == AppLifecycleState.resumed;
+  }
+
+  void _stopWinVinylTimer() {
+    _winVinylStepTimer?.cancel();
+    _winVinylStepTimer = null;
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _isAppActive = _isLifecycleActive(WidgetsBinding.instance.lifecycleState);
     _vinylController = AnimationController(
       vsync: this,
       duration: const Duration(seconds: 24),
@@ -53,7 +75,18 @@ class _DesktopFullscreenLyricsViewState
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final active = _isLifecycleActive(state);
+    if (active != _isAppActive) {
+      _isAppActive = active;
+      _syncVinylAnimations(_lastIsPlaying, _lastTrack);
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _stopWinVinylTimer();
     _keyboardFocusNode.dispose();
     _vinylController.dispose();
     _armController.dispose();
@@ -62,14 +95,42 @@ class _DesktopFullscreenLyricsViewState
   }
 
   void _syncVinylAnimations(bool isPlaying, Track? track) {
-    if (isPlaying && track != null) {
-      if (!_vinylController.isAnimating) _vinylController.repeat();
+    _lastIsPlaying = isPlaying;
+    _lastTrack = track;
+    final shouldSpin = isPlaying && track != null && _isAppActive;
+
+    if (shouldSpin) {
+      if (_throttleWindowsGpu) {
+        if (_vinylController.isAnimating) {
+          _vinylController.stop();
+        }
+        _winVinylStepTimer ??= Timer.periodic(
+          const Duration(milliseconds: 80),
+          (_) {
+            if (!mounted ||
+                !_lastIsPlaying ||
+                _lastTrack == null ||
+                !_isAppActive) {
+              _stopWinVinylTimer();
+              return;
+            }
+            _vinylController.value =
+                (_vinylController.value + 0.08 / 24.0) % 1.0;
+          },
+        );
+      } else {
+        _stopWinVinylTimer();
+        if (!_vinylController.isAnimating) _vinylController.repeat();
+      }
       if (!_armController.isAnimating && _armController.value < 1.0) {
         _armController.forward();
       }
     } else {
+      _stopWinVinylTimer();
       if (_vinylController.isAnimating) _vinylController.stop();
-      if (!_armController.isAnimating && _armController.value > 0.0) {
+      if ((!isPlaying || track == null) &&
+          !_armController.isAnimating &&
+          _armController.value > 0.0) {
         _armController.reverse();
       }
     }
@@ -306,9 +367,11 @@ class _DesktopFullscreenLyricsViewState
                                             _buildQualityBadges(track,
                                                 qualityLabel, theme, isDark),
                                           const SizedBox(height: 14),
-                                          _FullscreenProgressRow(
-                                            track: track,
-                                            theme: theme,
+                                          RepaintBoundary(
+                                            child: _FullscreenProgressRow(
+                                              track: track,
+                                              theme: theme,
+                                            ),
                                           ),
                                           const SizedBox(height: 10),
                                           // 底栏控制按键：左侧播放模式，右侧待播队列抽屉开关
@@ -386,13 +449,15 @@ class _DesktopFullscreenLyricsViewState
                                   curve: MellowDurations.smooth,
                                   padding:
                                       EdgeInsets.only(right: queueAvoidPadding),
-                                  child: _FullscreenLyricList(
-                                    track: track,
-                                    isLoadingLyrics: state.isLoadingLyrics,
-                                    scrollController: _lyricScrollController,
-                                    theme: theme,
-                                    isDark: isDark,
-                                    onSeekLine: (t) => player.seek(t),
+                                  child: RepaintBoundary(
+                                    child: _FullscreenLyricList(
+                                      track: track,
+                                      isLoadingLyrics: state.isLoadingLyrics,
+                                      scrollController: _lyricScrollController,
+                                      theme: theme,
+                                      isDark: isDark,
+                                      onSeekLine: (t) => player.seek(t),
+                                    ),
                                   ),
                                 ),
                               ),
@@ -439,37 +504,39 @@ class _DesktopFullscreenLyricsViewState
         alignment: Alignment.center,
         children: [
           // 静态外晕发光与深色阴影独立抽离：只光栅化一次，不随黑胶旋转每帧重绘
-          Container(
-            width: 290,
-            height: 290,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: const Color(0xFF141416),
-              boxShadow: [
-                BoxShadow(
-                  color: theme.accentColor.withValues(alpha: 0.28),
-                  blurRadius: 48,
-                  spreadRadius: 4,
-                ),
-                BoxShadow(
-                  color: Colors.black.withValues(alpha: 0.6),
-                  blurRadius: 36,
-                  offset: const Offset(0, 16),
-                ),
-              ],
+          RepaintBoundary(
+            child: Container(
+              width: 290,
+              height: 290,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: const Color(0xFF141416),
+                boxShadow: [
+                  BoxShadow(
+                    color: theme.accentColor.withValues(alpha: 0.28),
+                    blurRadius: 48,
+                    spreadRadius: 4,
+                  ),
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.6),
+                    blurRadius: 36,
+                    offset: const Offset(0, 16),
+                  ),
+                ],
+              ),
             ),
           ),
 
-          // 1. 黑胶转动大碟（外包 RepaintBoundary 独立合成层）
-          RepaintBoundary(
-            child: AnimatedBuilder(
-              animation: _vinylController,
-              builder: (context, child) {
-                return Transform.rotate(
-                  angle: _vinylController.value * 2 * pi,
-                  child: child,
-                );
-              },
+          // 1. 黑胶转动大碟（RepaintBoundary 贴合静态大碟 child，让外层 Transform.rotate 仅推 GPU 变换矩阵）
+          AnimatedBuilder(
+            animation: _vinylController,
+            builder: (context, child) {
+              return Transform.rotate(
+                angle: _vinylController.value * 2 * pi,
+                child: child,
+              );
+            },
+            child: RepaintBoundary(
               child: Container(
                 width: 290,
                 height: 290,
@@ -544,23 +611,23 @@ class _DesktopFullscreenLyricsViewState
             ),
           ),
 
-          // 2. 真实旋转黑胶唱针 (Tonearm：绕顶部轴承圆心旋转，播放态 +0.36 rad 旋入音轨区，暂停态退回盘外静止位)
+          // 2. 真实旋转黑胶唱针 (Tonearm：RepaintBoundary 包裹静态唱针 child)
           Positioned(
             top: 4,
             right: 24,
-            child: RepaintBoundary(
-              child: AnimatedBuilder(
-                animation: _armController,
-                builder: (context, child) {
-                  final t = Curves.easeInOutCubic.transform(_armController.value);
-                  final angle = -0.22 + (0.36 - (-0.22)) * t;
-                  return Transform.rotate(
-                    angle: angle,
-                    alignment: Alignment.topCenter,
-                    origin: const Offset(0, 16),
-                    child: child,
-                  );
-                },
+            child: AnimatedBuilder(
+              animation: _armController,
+              builder: (context, child) {
+                final t = Curves.easeInOutCubic.transform(_armController.value);
+                final angle = -0.22 + (0.36 - (-0.22)) * t;
+                return Transform.rotate(
+                  angle: angle,
+                  alignment: Alignment.topCenter,
+                  origin: const Offset(0, 16),
+                  child: child,
+                );
+              },
+              child: RepaintBoundary(
                 child: _TonearmWidget(accentColor: theme.accentColor),
               ),
             ),
@@ -757,6 +824,8 @@ class _FullscreenLyricList extends StatefulWidget {
 
 class _FullscreenLyricListState extends State<_FullscreenLyricList> {
   final Map<int, GlobalKey> _lineKeys = {};
+  ValueListenable<Duration>? _positionListenable;
+  int _activeLineIndex = -1;
   int _lastActiveIndex = -1;
   DateTime? _lastManualScrollTime;
   String? _lastTrackId;
@@ -771,6 +840,19 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
         RegExp(r'(^|[\s(\[（【\-_])inst($|[\s)\]）】.])').hasMatch(lower);
   }
 
+  static int _computeActiveLineIndex(Track? track, Duration currentPos) {
+    if (track == null || track.lyrics.isEmpty) return -1;
+    int active = 0;
+    for (int i = 0; i < track.lyrics.length; i++) {
+      if (currentPos >= track.lyrics[i].time) {
+        active = i;
+      } else {
+        break;
+      }
+    }
+    return active;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -779,20 +861,63 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
   }
 
   @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    AudioPlayerService? player;
+    try {
+      player = context.read<AudioPlayerService>();
+    } on ProviderNotFoundException {
+      player = null;
+    }
+    final nextListenable = player?.positionListenable;
+    if (!identical(nextListenable, _positionListenable)) {
+      _positionListenable?.removeListener(_onPositionChanged);
+      _positionListenable = nextListenable;
+      _positionListenable?.addListener(_onPositionChanged);
+      _activeLineIndex = _computeActiveLineIndex(
+        widget.track,
+        _positionListenable?.value ?? Duration.zero,
+      );
+    }
+  }
+
+  @override
   void didUpdateWidget(covariant _FullscreenLyricList oldWidget) {
     super.didUpdateWidget(oldWidget);
     final newId = widget.track?.id;
     final newLen = widget.track?.lyrics.length ?? 0;
     final trackChanged = newId != _lastTrackId;
-    if (trackChanged || newLen != _lastLyricLength) {
+    final lyricsChanged =
+        !identical(widget.track?.lyrics, oldWidget.track?.lyrics);
+    if (trackChanged || newLen != _lastLyricLength || lyricsChanged) {
       _lastTrackId = newId;
       _lastLyricLength = newLen;
       _lineKeys.clear();
       _lastActiveIndex = -1;
       _lastManualScrollTime = null;
+      _activeLineIndex = _computeActiveLineIndex(
+        widget.track,
+        _positionListenable?.value ?? Duration.zero,
+      );
       if (trackChanged && widget.scrollController.hasClients) {
         widget.scrollController.jumpTo(0);
       }
+    }
+  }
+
+  @override
+  void dispose() {
+    _positionListenable?.removeListener(_onPositionChanged);
+    _positionListenable = null;
+    super.dispose();
+  }
+
+  void _onPositionChanged() {
+    if (!mounted) return;
+    final pos = _positionListenable?.value ?? Duration.zero;
+    final nextIdx = _computeActiveLineIndex(widget.track, pos);
+    if (nextIdx != _activeLineIndex) {
+      setState(() => _activeLineIndex = nextIdx);
     }
   }
 
@@ -842,7 +967,8 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
     });
   }
 
-  Widget _buildLyricView(Duration currentPos) {
+  @override
+  Widget build(BuildContext context) {
     final track = widget.track;
     final theme = widget.theme;
     final isDark = widget.isDark;
@@ -961,14 +1087,9 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
       );
     }
 
-    int activeLineIndex = 0;
-    for (int i = 0; i < track.lyrics.length; i++) {
-      if (currentPos >= track.lyrics[i].time) {
-        activeLineIndex = i;
-      } else {
-        break;
-      }
-    }
+    final int activeLineIndex = _activeLineIndex >= 0
+        ? _activeLineIndex.clamp(0, track.lyrics.length - 1)
+        : 0;
 
     if (activeLineIndex != _lastActiveIndex) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -1015,6 +1136,13 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
               onTap: () {
                 _lastManualScrollTime = null;
                 _lastActiveIndex = -1;
+                if (idx == activeLineIndex) {
+                  WidgetsBinding.instance.addPostFrameCallback((_) {
+                    if (mounted) {
+                      _scrollToActiveLine(idx);
+                    }
+                  });
+                }
                 widget.onSeekLine(line.time);
               },
               child: AnimatedContainer(
@@ -1061,15 +1189,6 @@ class _FullscreenLyricListState extends State<_FullscreenLyricList> {
           },
         ),
       ),
-    );
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final player = context.read<AudioPlayerService>();
-    return ValueListenableBuilder<Duration>(
-      valueListenable: player.positionListenable,
-      builder: (context, pos, _) => _buildLyricView(pos),
     );
   }
 }

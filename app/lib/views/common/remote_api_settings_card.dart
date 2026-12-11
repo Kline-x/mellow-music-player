@@ -21,10 +21,14 @@ import '../../design_system/tokens.dart';
 /// - 最近 HTTP 请求调试日志实时预览与清理
 class RemoteApiSettingsCard extends StatefulWidget {
   final RemoteApiService? service;
+  final bool collapsible;
+  final bool initiallyExpanded;
 
   const RemoteApiSettingsCard({
     super.key,
     this.service,
+    this.collapsible = false,
+    this.initiallyExpanded = true,
   });
 
   @override
@@ -34,9 +38,10 @@ class RemoteApiSettingsCard extends StatefulWidget {
 class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
   late final RemoteApiService _service;
   late final TextEditingController _portController;
+  late bool _isExpanded;
   bool _isEditingPort = false;
   bool _isTokenVisible = false;
-  bool _showLogs = true;
+  late bool _showLogs;
   bool _isBusy = false;
 
   @override
@@ -44,8 +49,21 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
     super.initState();
     _service = widget.service ?? RemoteApiService.instance;
     _portController = TextEditingController(text: _service.port.toString());
+    _isExpanded = !widget.collapsible || widget.initiallyExpanded;
+    _showLogs = !widget.collapsible;
     if (!_service.isInitialized) {
       unawaited(_service.init(autoStartIfEnabled: true));
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant RemoteApiSettingsCard oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!widget.collapsible && !_isExpanded) {
+      _isExpanded = true;
+    } else if (oldWidget.collapsible != widget.collapsible ||
+        oldWidget.initiallyExpanded != widget.initiallyExpanded) {
+      _isExpanded = !widget.collapsible || widget.initiallyExpanded;
     }
   }
 
@@ -171,33 +189,41 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
         return LayoutBuilder(
           builder: (context, constraints) {
             final isCompact = constraints.maxWidth < 520;
+            final isCollapsed = widget.collapsible && !_isExpanded;
             return SoftCard(
               key: const Key('remote_api_settings_card'),
               padding: EdgeInsets.all(isCompact ? 16 : 20),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  _buildHeader(theme, isDark, isCompact),
-                  const SizedBox(height: 14),
-                  if (!_service.isPlatformSupported)
-                    _buildWebUnsupportedBanner(theme, isDark)
-                  else ...[
-                    _buildServiceToggleRow(theme, isDark),
-                    if (_service.lastError != null &&
-                        _service.lastError!.isNotEmpty) ...[
-                      const SizedBox(height: 12),
-                      _buildErrorBanner(theme, _service.lastError!),
-                    ],
-                    const Divider(height: 24),
-                    _buildEndpointsSection(theme, isDark, isCompact),
-                    const Divider(height: 24),
-                    _buildPortSection(theme, isDark, isCompact),
-                    const Divider(height: 24),
-                    _buildAuthSection(theme, isDark, isCompact),
-                    const Divider(height: 24),
-                    _buildLogsSection(theme, isDark, isCompact),
-                  ],
-                ],
+              child: AnimatedSize(
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+                alignment: Alignment.topCenter,
+                child: isCollapsed
+                    ? _buildCollapsedBody(theme, isDark, isCompact)
+                    : Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          _buildHeader(theme, isDark, isCompact),
+                          const SizedBox(height: 14),
+                          if (!_service.isPlatformSupported)
+                            _buildWebUnsupportedBanner(theme, isDark)
+                          else ...[
+                            _buildServiceToggleRow(theme, isDark),
+                            if (_service.lastError != null &&
+                                _service.lastError!.isNotEmpty) ...[
+                              const SizedBox(height: 12),
+                              _buildErrorBanner(theme, _service.lastError!),
+                            ],
+                            const Divider(height: 24),
+                            _buildEndpointsSection(theme, isDark, isCompact),
+                            const Divider(height: 24),
+                            _buildPortSection(theme, isDark, isCompact),
+                            const Divider(height: 24),
+                            _buildAuthSection(theme, isDark, isCompact),
+                            const Divider(height: 24),
+                            _buildLogsSection(theme, isDark, isCompact),
+                          ],
+                        ],
+                      ),
               ),
             );
           },
@@ -206,7 +232,107 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
     );
   }
 
-  Widget _buildHeader(ThemeProvider theme, bool isDark, bool isCompact) {
+  Widget _buildCollapsedBody(
+    ThemeProvider theme,
+    bool isDark,
+    bool isCompact,
+  ) {
+    final statusBadge = _buildStatusBadge(theme);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: theme.accentColor.withValues(alpha: 0.14),
+                borderRadius: MellowRadii.borderR12,
+              ),
+              child: Icon(
+                Icons.hub_rounded,
+                size: 18,
+                color: theme.accentColor,
+              ),
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                '局域网远程控制 API',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: isCompact ? 15 : 16,
+                  fontWeight: FontWeight.bold,
+                  color: theme.textPrimary,
+                ),
+              ),
+            ),
+            const SizedBox(width: 8),
+            statusBadge,
+            if (_service.isPlatformSupported) ...[
+              const SizedBox(width: 8),
+              Switch.adaptive(
+                key: const Key('remote_api_enable_switch'),
+                value: _service.enabled,
+                onChanged: _isBusy ? null : _toggleService,
+              ),
+            ],
+          ],
+        ),
+        const SizedBox(height: 10),
+        InkWell(
+          key: const Key('remote_api_expand_btn'),
+          borderRadius: MellowRadii.borderR12,
+          onTap: () => setState(() => _isExpanded = true),
+          child: Container(
+            width: double.infinity,
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            decoration: BoxDecoration(
+              color: MellowColors.recessed(isDark),
+              borderRadius: MellowRadii.borderR12,
+              border: Border.all(
+                color: MellowColors.border(isDark).withValues(alpha: 0.8),
+                width: 0.7,
+              ),
+            ),
+            child: Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  Icons.tune_rounded,
+                  size: 15,
+                  color: theme.accentColor,
+                ),
+                const SizedBox(width: 6),
+                Flexible(
+                  child: Text(
+                    '展开端口、鉴权与请求日志配置',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w600,
+                      color: theme.accentColor,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(
+                  Icons.keyboard_arrow_down_rounded,
+                  size: 17,
+                  color: theme.accentColor,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildStatusBadge(ThemeProvider theme) {
     final bool running = _service.isRunning;
     final Color badgeColor = !_service.isPlatformSupported
         ? const Color(0xFFF59E0B)
@@ -215,6 +341,42 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
         ? 'Web 端暂不支持'
         : (running ? '运行中 :${_service.boundPort}' : '未开启');
 
+    return Container(
+      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+      decoration: BoxDecoration(
+        color: badgeColor.withValues(alpha: 0.14),
+        borderRadius: MellowRadii.borderPill,
+        border: Border.all(
+          color: badgeColor.withValues(alpha: 0.25),
+          width: 0.8,
+        ),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: badgeColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 6),
+          Text(
+            badgeText,
+            style: TextStyle(
+              color: badgeColor,
+              fontSize: 11,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildHeader(ThemeProvider theme, bool isDark, bool isCompact) {
     final titleBlock = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
@@ -257,38 +419,24 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
       ],
     );
 
-    final statusBadge = Container(
-      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-      decoration: BoxDecoration(
-        color: badgeColor.withValues(alpha: 0.14),
-        borderRadius: MellowRadii.borderPill,
-        border: Border.all(
-          color: badgeColor.withValues(alpha: 0.25),
-          width: 0.8,
-        ),
-      ),
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              color: badgeColor,
-              shape: BoxShape.circle,
-            ),
+    final statusBadge = _buildStatusBadge(theme);
+    final trailingControls = Wrap(
+      spacing: 8,
+      runSpacing: 6,
+      crossAxisAlignment: WrapCrossAlignment.center,
+      children: [
+        statusBadge,
+        if (widget.collapsible)
+          SoftButton(
+            key: const Key('remote_api_collapse_btn'),
+            label: '收起',
+            icon: Icons.keyboard_arrow_up_rounded,
+            iconSize: 15,
+            isPill: true,
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+            onTap: () => setState(() => _isExpanded = false),
           ),
-          const SizedBox(width: 6),
-          Text(
-            badgeText,
-            style: TextStyle(
-              color: badgeColor,
-              fontSize: 11,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ],
-      ),
+      ],
     );
 
     if (isCompact) {
@@ -299,7 +447,7 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
         alignment: WrapAlignment.spaceBetween,
         children: [
           titleBlock,
-          statusBadge,
+          trailingControls,
         ],
       );
     }
@@ -309,7 +457,7 @@ class _RemoteApiSettingsCardState extends State<RemoteApiSettingsCard> {
       children: [
         Expanded(child: titleBlock),
         const SizedBox(width: 12),
-        statusBadge,
+        trailingControls,
       ],
     );
   }

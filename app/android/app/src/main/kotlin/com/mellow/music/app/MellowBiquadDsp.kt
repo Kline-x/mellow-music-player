@@ -3,32 +3,34 @@ package com.mellow.music.app
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.ln
+import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.pow
-import kotlin.math.sign
 import kotlin.math.sin
 import kotlin.math.sqrt
-import kotlin.math.tanh
 
 /**
  * Android 原生 32/64 位浮点实时声学 DSP 处理链
  *
  * 声学链架构：
- * 1. 默认 Bit-Transparent 纯净直通：关闭音效或全频段近零且无低音/环绕增强时 0 运算直通原始 PCM；
- * 2. Auto Headroom Preamp：依据有效正峰值增益自动下压 `-(maxPositiveDb + 1.0)` dB 余量防削顶；
+ * 1. 默认 Bit-Transparent 纯净直通：耳机/蓝牙连接且关闭音效或全频段近零且无低音/环绕增强时 0 运算直通原始 PCM；
+ * 2. 精确 64 点实测频响 Auto Headroom Preamp：对数采样 25Hz..min(18kHz, 0.46*fs) 计算激活 Biquad 级联峰值并下压 `-(maxRespDb + 1.0)` dB；
  * 3. 10 频段双精度 RBJ Peaking Biquad IIR（31Hz~16kHz，全程 Double 递推防止低频失稳/毛刺）；
  * 4. 柔和 80Hz 二阶 Low-Shelf 低频动态增强（0 ~ +5.0 dB）；
- * 5. 输出设备感知 3D 环绕保护：外放严禁反相 M/S 抵消（仅极微弱高频空气感），耳机/蓝牙耳机开启柔和 M/S 拓宽（1.0 ~ 1.35）；
- * 6. 末端渐进软限幅：常规信号 |x| <= 0.88 100% 线性无失真，仅对 > 0.88 偶发尖峰渐进压缩至 <= 0.985。
+ * 5. 外放人声保护：外放启用 48Hz 二阶 Butterworth HPF（Q=0.7071），彻底禁用反相 M/S 抵消（仅留 <= +1.2 dB 6500Hz 柔和空气感）；耳机开启人声零衰减等功率 M/S 拓宽；
+ * 6. 真包络平滑峰值限幅器（True Envelope Peak Limiter）：-1.0 dBFS (0.89125) 天花板，立体声共享增益，瞬态零过冲、65ms 平滑释放。
  */
 class MellowBiquadDsp {
 
     companion object {
         const val BAND_COUNT = 10
-        private const val TOTAL_BIQUAD_STAGES = 12 // 0..9: 10段EQ, 10: 80Hz Low-Shelf, 11: 外放空气感 High-Shelf
+        private const val TOTAL_BIQUAD_STAGES = 13 // 0..9: 10段EQ, 10: 80Hz Low-Shelf, 11: 外放空气感 High-Shelf, 12: 外放 48Hz HPF
         private const val STAGE_LOW_SHELF = 10
         private const val STAGE_AIR_SHELF = 11
+        private const val STAGE_SPEAKER_HPF = 12
 
         private val BAND_CENTER_FREQS_HZ = doubleArrayOf(
             31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0
@@ -39,11 +41,12 @@ class MellowBiquadDsp {
         private const val LOW_SHELF_SLOPE = 0.85
         private const val AIR_SHELF_FREQ_HZ = 6500.0
         private const val AIR_SHELF_SLOPE = 0.7071067811865476
+        private const val AIR_SHELF_MAX_DB = 1.2
+        private const val SPEAKER_HPF_FREQ_HZ = 48.0
+        private const val SPEAKER_HPF_Q = 0.7071067811865476
 
-        private const val SOFT_LIMITER_THRESHOLD = 0.88
-        private const val SOFT_LIMITER_CEILING = 0.985
-        private const val SOFT_LIMITER_HEADROOM = SOFT_LIMITER_CEILING - SOFT_LIMITER_THRESHOLD
-        private const val BYPASS_CLIP_LIMIT = 0.99
+        private const val LIMITER_CEILING = 0.89125
+        private const val LIMITER_RELEASE_TAU_SEC = 0.065
         private const val WET_RAMP_DURATION_SEC = 0.010
 
         private const val DENORMAL_EPSILON = 1e-18
@@ -54,7 +57,9 @@ class MellowBiquadDsp {
         val isBypassed: Boolean,
         val preampGain: Double,
         val useHeadphoneMs: Boolean,
-        val stereoWidth: Double,
+        val midGain: Double,
+        val sideGain: Double,
+        val releaseAlpha: Double,
         val stageActive: BooleanArray,
         val b0: DoubleArray,
         val b1: DoubleArray,
@@ -84,6 +89,7 @@ class MellowBiquadDsp {
     private var isFirstProcessAfterReset: Boolean = true
     private var currentWetMix: Double = 0.0
     private var lastWetSnapshot: CoeffSnapshot? = null
+    private var limiterGain: Double = 1.0
 
     /**
      * 更新音效参数（线程安全无锁发布系数快照，不重置历史延迟线 z1/z2 防止拖动滑块产生爆音）
@@ -144,11 +150,12 @@ class MellowBiquadDsp {
         isFirstProcessAfterReset = true
         currentWetMix = 0.0
         lastWetSnapshot = null
+        limiterGain = 1.0
     }
 
     /**
      * 原地处理交错浮点 PCM 缓冲（仅在音频解码线程调用）
-     * 返回 true 表示已应用声学 DSP 与软限幅；返回 false 表示处于纯直通旁路状态
+     * 返回 true 表示已应用声学 DSP 与真包络峰值限幅；返回 false 表示处于纯直通旁路状态
      */
     fun process(pcm: FloatArray, sampleCount: Int, channelCount: Int): Boolean {
         if (sampleCount <= 0 || channelCount <= 0) return false
@@ -158,6 +165,7 @@ class MellowBiquadDsp {
             isFirstProcessAfterReset = false
             z1.fill(0.0)
             z2.fill(0.0)
+            limiterGain = 1.0
             if (snap.isBypassed) {
                 currentWetMix = 0.0
                 lastWetSnapshot = null
@@ -177,6 +185,7 @@ class MellowBiquadDsp {
             if (currentWetMix <= 0.0 || prev == null) {
                 currentWetMix = 0.0
                 lastWetSnapshot = null
+                limiterGain = 1.0
                 wasBypassedInAudioThread = true
                 return false
             }
@@ -190,6 +199,7 @@ class MellowBiquadDsp {
             if (wasBypassedInAudioThread) {
                 z1.fill(0.0)
                 z2.fill(0.0)
+                limiterGain = 1.0
                 currentWetMix = 0.0
                 wasBypassedInAudioThread = false
             }
@@ -203,13 +213,15 @@ class MellowBiquadDsp {
         val b2Arr = effSnap.b2
         val a1Arr = effSnap.a1
         val a2Arr = effSnap.a2
+        val releaseAlpha = effSnap.releaseAlpha
         val rampStep = 1.0 / (effSnap.sampleRate.coerceAtLeast(8000) * WET_RAMP_DURATION_SEC)
 
         if (chCount == 1) {
             var i = 0
             while (i < sampleCount) {
                 currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
-                val dry = pcm[i].toDouble()
+                val raw = pcm[i].toDouble()
+                val dry = if (raw.isFinite()) raw else 0.0
                 var x = dry * preamp
                 for (stage in 0 until TOTAL_BIQUAD_STAGES) {
                     if (!stageActive[stage]) continue
@@ -218,18 +230,24 @@ class MellowBiquadDsp {
                     z2[stage] = b2Arr[stage] * x - a2Arr[stage] * y
                     x = y
                 }
-                pcm[i] = blendDryWetSample(dry, x, currentWetMix)
+                val mixed = blendDryWetRaw(dry, x, currentWetMix)
+                val safeOut = if (mixed.isFinite()) mixed else 0.0
+                val gain = updateLimiterGain(abs(safeOut), releaseAlpha)
+                pcm[i] = (safeOut * gain).toFloat()
                 i++
             }
         } else {
             val useMs = effSnap.useHeadphoneMs
-            val width = effSnap.stereoWidth
+            val midGain = effSnap.midGain
+            val sideGain = effSnap.sideGain
             var i = 0
             val limit = sampleCount - (sampleCount % 2)
             while (i < limit) {
                 currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
-                val dryL = pcm[i].toDouble()
-                val dryR = pcm[i + 1].toDouble()
+                val rawL = pcm[i].toDouble()
+                val rawR = pcm[i + 1].toDouble()
+                val dryL = if (rawL.isFinite()) rawL else 0.0
+                val dryR = if (rawR.isFinite()) rawR else 0.0
                 var l = dryL * preamp
                 var r = dryR * preamp
 
@@ -255,14 +273,20 @@ class MellowBiquadDsp {
                 }
 
                 if (useMs) {
-                    val mid = 0.5 * (l + r)
-                    val side = 0.5 * (l - r) * width
+                    val mid = 0.5 * (l + r) * midGain
+                    val side = 0.5 * (l - r) * sideGain
                     l = mid + side
                     r = mid - side
                 }
 
-                pcm[i] = blendDryWetSample(dryL, l, currentWetMix)
-                pcm[i + 1] = blendDryWetSample(dryR, r, currentWetMix)
+                val mixedL = blendDryWetRaw(dryL, l, currentWetMix)
+                val mixedR = blendDryWetRaw(dryR, r, currentWetMix)
+                val safeL = if (mixedL.isFinite()) mixedL else 0.0
+                val safeR = if (mixedR.isFinite()) mixedR else 0.0
+                val peak = max(abs(safeL), abs(safeR))
+                val gain = updateLimiterGain(peak, releaseAlpha)
+                pcm[i] = (safeL * gain).toFloat()
+                pcm[i + 1] = (safeR * gain).toFloat()
                 i += 2
             }
         }
@@ -272,6 +296,7 @@ class MellowBiquadDsp {
         if (snap.isBypassed && currentWetMix <= 0.0) {
             currentWetMix = 0.0
             lastWetSnapshot = null
+            limiterGain = 1.0
             z1.fill(0.0)
             z2.fill(0.0)
             wasBypassedInAudioThread = true
@@ -287,30 +312,28 @@ class MellowBiquadDsp {
         }
     }
 
-    private fun blendDryWetSample(dry: Double, wetRaw: Double, wetMix: Double): Float {
+    private fun blendDryWetRaw(dry: Double, wetRaw: Double, wetMix: Double): Double {
         if (wetMix >= 0.999999) {
-            return softLimitDouble(wetRaw).toFloat()
+            return wetRaw
         }
-        val safeDry = if (dry.isFinite()) dry.coerceIn(-BYPASS_CLIP_LIMIT, BYPASS_CLIP_LIMIT) else 0.0
         if (wetMix <= 0.000001) {
-            return safeDry.toFloat()
+            return dry
         }
-        val safeWet = softLimitDouble(wetRaw)
-        return (safeDry * (1.0 - wetMix) + safeWet * wetMix)
-            .toFloat()
-            .coerceIn(-BYPASS_CLIP_LIMIT.toFloat(), BYPASS_CLIP_LIMIT.toFloat())
+        val safeWet = if (wetRaw.isFinite()) wetRaw else 0.0
+        return dry * (1.0 - wetMix) + safeWet * wetMix
     }
 
-    private fun softLimitDouble(x: Double): Double {
-        if (!x.isFinite()) return 0.0
-        val ax = abs(x)
-        if (ax <= SOFT_LIMITER_THRESHOLD) {
-            return x
+    private fun updateLimiterGain(peak: Double, releaseAlpha: Double): Double {
+        val desiredGain = if (peak > LIMITER_CEILING) LIMITER_CEILING / peak else 1.0
+        if (desiredGain < limiterGain) {
+            limiterGain = desiredGain
+        } else if (desiredGain > limiterGain) {
+            limiterGain = desiredGain + releaseAlpha * (limiterGain - desiredGain)
+            if (desiredGain >= 1.0 && limiterGain > 0.999999) {
+                limiterGain = 1.0
+            }
         }
-        val excess = ax - SOFT_LIMITER_THRESHOLD
-        val limited = SOFT_LIMITER_THRESHOLD +
-            SOFT_LIMITER_HEADROOM * tanh(excess / SOFT_LIMITER_HEADROOM)
-        return sign(x) * limited
+        return limiterGain
     }
 
     private fun flushDenormals(chCount: Int) {
@@ -337,8 +360,13 @@ class MellowBiquadDsp {
             }
         }
 
-        val bypassed = !fxEnabled ||
-            (allBandsFlat && fxBassBoost < 0.01f && fxSpatializer < 0.01f)
+        val speakerHpfActive = !isHeadphoneOutput
+        val hasAnyActiveFx = fxEnabled &&
+            (!allBandsFlat || fxBassBoost >= 0.01f || fxSpatializer >= 0.01f)
+        val bypassed = !speakerHpfActive && !hasAnyActiveFx
+
+        val fs = currentSampleRate.toDouble().coerceAtLeast(8000.0)
+        val releaseAlpha = exp(-1.0 / (fs * LIMITER_RELEASE_TAU_SEC))
 
         if (bypassed) {
             return CoeffSnapshot(
@@ -346,7 +374,9 @@ class MellowBiquadDsp {
                 isBypassed = true,
                 preampGain = 1.0,
                 useHeadphoneMs = false,
-                stereoWidth = 1.0,
+                midGain = 1.0,
+                sideGain = 1.0,
+                releaseAlpha = releaseAlpha,
                 stageActive = stageActive,
                 b0 = b0,
                 b1 = b1,
@@ -356,112 +386,98 @@ class MellowBiquadDsp {
             )
         }
 
-        val fs = currentSampleRate.toDouble().coerceAtLeast(8000.0)
         val nyquistSafeLimit = fs * 0.46
+        var useHeadphoneMs = false
+        var midGain = 1.0
+        var sideGain = 1.0
 
-        // 1. 计算 10 频段双精度 RBJ Peaking EQ 系数
-        var maxBandPositiveDb = 0.0
-        for (i in 0 until BAND_COUNT) {
-            val gainDb = fxBandGainsDb[i].toDouble()
-            if (gainDb > maxBandPositiveDb) {
-                maxBandPositiveDb = gainDb
+        if (fxEnabled) {
+            // 1. 计算 10 频段双精度 RBJ Peaking EQ 系数
+            for (i in 0 until BAND_COUNT) {
+                val gainDb = fxBandGainsDb[i].toDouble()
+                val fc = BAND_CENTER_FREQS_HZ[i]
+                if (abs(gainDb) >= 0.05 && fc < nyquistSafeLimit) {
+                    computePeakingCoeffs(
+                        fc = fc,
+                        fs = fs,
+                        q = PEAKING_Q,
+                        gainDb = gainDb,
+                        idx = i,
+                        b0 = b0,
+                        b1 = b1,
+                        b2 = b2,
+                        a1 = a1,
+                        a2 = a2
+                    )
+                    stageActive[i] = true
+                }
             }
-            val fc = BAND_CENTER_FREQS_HZ[i]
-            if (abs(gainDb) >= 0.05 && fc < nyquistSafeLimit) {
-                computePeakingCoeffs(
-                    fc = fc,
+
+            // 2. 柔和 80Hz Low-Shelf 低频增强（0 ~ +5.0 dB）
+            val bassGainDb = if (fxBassBoost >= 0.01f) fxBassBoost.toDouble() * 5.0 else 0.0
+            if (bassGainDb > 0.0 && LOW_SHELF_FREQ_HZ < nyquistSafeLimit) {
+                computeLowShelfCoeffs(
+                    fc = LOW_SHELF_FREQ_HZ,
                     fs = fs,
-                    q = PEAKING_Q,
-                    gainDb = gainDb,
-                    idx = i,
+                    slope = LOW_SHELF_SLOPE,
+                    gainDb = bassGainDb,
+                    idx = STAGE_LOW_SHELF,
                     b0 = b0,
                     b1 = b1,
                     b2 = b2,
                     a1 = a1,
                     a2 = a2
                 )
-                stageActive[i] = true
+                stageActive[STAGE_LOW_SHELF] = true
+            }
+
+            // 3. 输出设备感知 3D 环绕保护（外放禁用反相 M/S 扩宽，耳机采用人声零衰减等功率矩阵）
+            val spatial = if (fxSpatializer >= 0.01f) fxSpatializer.toDouble() else 0.0
+            useHeadphoneMs = spatial > 0.0 && isHeadphoneOutput && currentChannelCount == 2
+            if (useHeadphoneMs) {
+                val rawMidGain = 1.0
+                val rawSideGain = 1.0 + 0.28 * spatial
+                val msPowerNorm = 1.0 / sqrt(0.5 * (rawMidGain * rawMidGain + rawSideGain * rawSideGain))
+                midGain = rawMidGain * msPowerNorm
+                sideGain = rawSideGain * msPowerNorm
+            } else if (spatial > 0.0 && !useHeadphoneMs && AIR_SHELF_FREQ_HZ < nyquistSafeLimit) {
+                // 外放扬声器（或单声道）仅保留 <= +1.2dB 6500Hz 柔和空气感
+                val airGainDb = spatial * AIR_SHELF_MAX_DB
+                computeHighShelfCoeffs(
+                    fc = AIR_SHELF_FREQ_HZ,
+                    fs = fs,
+                    slope = AIR_SHELF_SLOPE,
+                    gainDb = airGainDb,
+                    idx = STAGE_AIR_SHELF,
+                    b0 = b0,
+                    b1 = b1,
+                    b2 = b2,
+                    a1 = a1,
+                    a2 = a2
+                )
+                stageActive[STAGE_AIR_SHELF] = true
             }
         }
 
-        // 2. 柔和 80Hz Low-Shelf 低频增强（0 ~ +5.0 dB）
-        val bassGainDb = if (fxBassBoost >= 0.01f) fxBassBoost.toDouble() * 5.0 else 0.0
-        if (bassGainDb > 0.0 && LOW_SHELF_FREQ_HZ < nyquistSafeLimit) {
-            computeLowShelfCoeffs(
-                fc = LOW_SHELF_FREQ_HZ,
+        // 4. 外放 48Hz 二阶 Butterworth 高通滤波（Q=0.7071），防止次声过载引发功放抽吸淹没人声
+        if (speakerHpfActive && SPEAKER_HPF_FREQ_HZ < nyquistSafeLimit) {
+            computeHighPassCoeffs(
+                fc = SPEAKER_HPF_FREQ_HZ,
                 fs = fs,
-                slope = LOW_SHELF_SLOPE,
-                gainDb = bassGainDb,
-                idx = STAGE_LOW_SHELF,
+                q = SPEAKER_HPF_Q,
+                idx = STAGE_SPEAKER_HPF,
                 b0 = b0,
                 b1 = b1,
                 b2 = b2,
                 a1 = a1,
                 a2 = a2
             )
-            stageActive[STAGE_LOW_SHELF] = true
+            stageActive[STAGE_SPEAKER_HPF] = true
         }
 
-        // 3. 输出设备感知 3D 环绕保护
-        val spatial = if (fxSpatializer >= 0.01f) fxSpatializer.toDouble() else 0.0
-        val useHeadphoneMs = spatial > 0.0 && isHeadphoneOutput && currentChannelCount == 2
-        val stereoWidth = if (useHeadphoneMs) 1.0 + 0.35 * spatial else 1.0
-
-        // 外放扬声器（或单声道）下严禁反相 M/S 抵消或浑浊混响，仅附加极微弱高频空气感 (+0 ~ +1.5dB)
-        var airGainDb = 0.0
-        if (spatial > 0.0 && !useHeadphoneMs && AIR_SHELF_FREQ_HZ < nyquistSafeLimit) {
-            airGainDb = spatial * 1.5
-            computeHighShelfCoeffs(
-                fc = AIR_SHELF_FREQ_HZ,
-                fs = fs,
-                slope = AIR_SHELF_SLOPE,
-                gainDb = airGainDb,
-                idx = STAGE_AIR_SHELF,
-                b0 = b0,
-                b1 = b1,
-                b2 = b2,
-                a1 = a1,
-                a2 = a2
-            )
-            stageActive[STAGE_AIR_SHELF] = true
-        }
-
-        // 4. Auto Headroom Preamp：按有效正峰值增益自动下压 -(maxPositiveDb + 1.0) dB 余量
-        val lowEqOverlap = max(
-            0.0,
-            max(
-                fxBandGainsDb[0].toDouble(),
-                max(fxBandGainsDb[1].toDouble(), fxBandGainsDb[2].toDouble() * 0.7)
-            )
-        )
-        val lowShelfCombinedPeak = if (bassGainDb > 0.0) {
-            bassGainDb + lowEqOverlap * 0.55
-        } else {
-            0.0
-        }
-        val maxPositiveDb = max(
-            maxBandPositiveDb,
-            max(lowShelfCombinedPeak, airGainDb)
-        )
-
-        val msExtraHeadroomDb = if (useHeadphoneMs) 1.5 * spatial else 0.0
-        val totalHeadroomDownDb = if (maxPositiveDb > 0.0) {
-            maxPositiveDb + 1.0 + msExtraHeadroomDb
-        } else {
-            msExtraHeadroomDb
-        }
-        val preampGain = if (totalHeadroomDownDb > 0.0) {
-            10.0.pow(-totalHeadroomDownDb / 20.0)
-        } else {
-            1.0
-        }
-
-        return CoeffSnapshot(
-            sampleRate = currentSampleRate,
-            isBypassed = false,
-            preampGain = preampGain,
-            useHeadphoneMs = useHeadphoneMs,
-            stereoWidth = stereoWidth,
+        // 5. 精确 64 点对数采样实测频响 Auto-Preamp（消除欠补偿）
+        val preampGain = computeMeasuredAutoPreamp(
+            fs = fs,
             stageActive = stageActive,
             b0 = b0,
             b1 = b1,
@@ -469,6 +485,92 @@ class MellowBiquadDsp {
             a1 = a1,
             a2 = a2
         )
+
+        return CoeffSnapshot(
+            sampleRate = currentSampleRate,
+            isBypassed = false,
+            preampGain = preampGain,
+            useHeadphoneMs = useHeadphoneMs,
+            midGain = midGain,
+            sideGain = sideGain,
+            releaseAlpha = releaseAlpha,
+            stageActive = stageActive,
+            b0 = b0,
+            b1 = b1,
+            b2 = b2,
+            a1 = a1,
+            a2 = a2
+        )
+    }
+
+    private fun computeMeasuredAutoPreamp(
+        fs: Double,
+        stageActive: BooleanArray,
+        b0: DoubleArray,
+        b1: DoubleArray,
+        b2: DoubleArray,
+        a1: DoubleArray,
+        a2: DoubleArray
+    ): Double {
+        val fMin = 25.0
+        val fMax = min(18000.0, 0.46 * fs).coerceAtLeast(fMin * 2.0)
+        val logRatio = ln(fMax / fMin)
+        var maxMagSq = 0.0
+
+        for (k in 0 until 64) {
+            val fk = fMin * exp(logRatio * (k.toDouble() / 63.0))
+            val w = 2.0 * PI * fk / fs
+            val cosW = cos(w)
+            val sinW = sin(w)
+            val cos2W = cos(2.0 * w)
+            val sin2W = sin(2.0 * w)
+            var magSq = 1.0
+
+            for (stage in 0 until TOTAL_BIQUAD_STAGES) {
+                if (!stageActive[stage]) continue
+                val numRe = b0[stage] + b1[stage] * cosW + b2[stage] * cos2W
+                val numIm = -(b1[stage] * sinW + b2[stage] * sin2W)
+                val denRe = 1.0 + a1[stage] * cosW + a2[stage] * cos2W
+                val denIm = -(a1[stage] * sinW + a2[stage] * sin2W)
+                val denMagSq = max(1e-12, denRe * denRe + denIm * denIm)
+                magSq *= (numRe * numRe + numIm * numIm) / denMagSq
+            }
+            if (magSq > maxMagSq) {
+                maxMagSq = magSq
+            }
+        }
+
+        val maxRespDb = max(0.0, 10.0 * log10(max(1e-12, maxMagSq)))
+        return 10.0.pow(-(maxRespDb + 1.0) / 20.0)
+    }
+
+    private fun computeHighPassCoeffs(
+        fc: Double,
+        fs: Double,
+        q: Double,
+        idx: Int,
+        b0: DoubleArray,
+        b1: DoubleArray,
+        b2: DoubleArray,
+        a1: DoubleArray,
+        a2: DoubleArray
+    ) {
+        val w0 = 2.0 * PI * fc / fs
+        val cosW0 = cos(w0)
+        val alpha = sin(w0) / (2.0 * q)
+
+        val rawB0 = (1.0 + cosW0) * 0.5
+        val rawB1 = -(1.0 + cosW0)
+        val rawB2 = (1.0 + cosW0) * 0.5
+        val rawA0 = 1.0 + alpha
+        val rawA1 = -2.0 * cosW0
+        val rawA2 = 1.0 - alpha
+
+        b0[idx] = rawB0 / rawA0
+        b1[idx] = rawB1 / rawA0
+        b2[idx] = rawB2 / rawA0
+        a1[idx] = rawA1 / rawA0
+        a2[idx] = rawA2 / rawA0
     }
 
     private fun computePeakingCoeffs(

@@ -7,6 +7,7 @@ import 'package:mellow_music/design_system/theme_provider.dart';
 import 'package:mellow_music/core/storage/storage_service.dart';
 import 'package:mellow_music/core/audio/audio_player_service.dart';
 import 'package:mellow_music/core/audio/equalizer_manager.dart';
+import 'package:mellow_music/core/sources/daily_recommend_service.dart';
 import 'package:mellow_music/views/desktop/desktop_views.dart';
 import 'package:mellow_music/views/mobile/mobile_pages.dart';
 import 'package:mellow_music/navigation/desktop_scaffold.dart';
@@ -259,7 +260,11 @@ void main() {
       await tester.pump(const Duration(milliseconds: 300));
 
       // 验证下钻进入每日推荐详情页
-      expect(find.text('播放全部 (28首)'), findsOneWidget);
+      final expectedCount = DailyRecommendService.instance
+          .getDailyRecommendTracks(limit: 30)
+          .length;
+      expect(expectedCount, greaterThanOrEqualTo(28));
+      expect(find.text('播放全部 ($expectedCount首)'), findsOneWidget);
 
       // 点击返回面包屑回到发现音乐
       final backBtn = find.text('发现音乐');

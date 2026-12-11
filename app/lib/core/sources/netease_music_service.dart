@@ -234,11 +234,13 @@ class NeteaseMusicService {
       final privilege = raw['privilege'];
       final privPl = privilege is Map ? (privilege['pl'] as num?)?.toInt() : null;
       final privSt = privilege is Map ? (privilege['st'] as num?)?.toInt() : null;
-      final isUnlicensed = (privSt != null && privSt < 0) ||
-          (privPl != null && privPl <= 0) ||
-          (status != null && status < 0) ||
-          fee == 1 ||
-          fee == 4;
+      final isHardTakedown =
+          (privSt != null && privSt < 0) || (status != null && status < 0);
+      final isVipOrPaid = !isHardTakedown &&
+          (fee == 1 || fee == 4 || (privPl != null && privPl <= 0));
+      final trackSource = isHardTakedown
+          ? 'netease-unlicensed'
+          : (isVipOrPaid ? 'netease-vip' : 'netease-online');
 
       tracks.add(Track(
         id: 'netease_$id',
@@ -247,7 +249,7 @@ class NeteaseMusicService {
         album: album is Map ? (album['name']?.toString() ?? '') : '',
         coverUrl: initialCover,
         duration: Duration(milliseconds: (raw['duration'] as num?)?.toInt() ?? 0),
-        source: isUnlicensed ? 'netease-unlicensed' : 'netease-online',
+        source: trackSource,
         // 真实直链在播放时通过 resolveStreamUrl 惰性获取，不在此预置假地址。
         audioUrl: null,
         lyrics: const [],
@@ -356,50 +358,82 @@ class NeteaseMusicService {
     return const [];
   }
 
-  /// 真实歌手搜索：`/api/search/get/web?type=100`
-  Future<List<ArtistProfile>> searchArtists(String keyword, {int limit = 20, int offset = 0}) async {
+  /// 真实歌手搜索（双通道抗 405：优先 POST `/api/cloudsearch/pc`，失败回退 GET `/api/search/get/web`）
+  Future<List<ArtistProfile>> searchArtists(
+    String keyword, {
+    int limit = 20,
+    int offset = 0,
+  }) async {
     final clean = keyword.trim();
     if (clean.isEmpty) return const [];
-    try {
-      final uri = Uri.parse(
-        '$_origin/api/search/get/web'
-        '?s=${Uri.encodeQueryComponent(clean)}&type=100&offset=$offset&limit=$limit',
-      );
-      final resp = await _client.get(uri, headers: _headers).timeout(_timeout);
-      if (resp.statusCode != 200) return const [];
 
-      final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
-      final result = decoded is Map ? decoded['result'] : null;
-      final artistsJson = (result is Map ? result['artists'] : null) as List? ?? const [];
+    for (final isCloudSearch in [true, false]) {
+      try {
+        final http.Response resp;
+        if (isCloudSearch) {
+          final uri = Uri.parse('$_origin/api/cloudsearch/pc');
+          resp = await _client
+              .post(
+                uri,
+                headers: {
+                  ..._headers,
+                  'Content-Type': 'application/x-www-form-urlencoded',
+                },
+                body:
+                    's=${Uri.encodeQueryComponent(clean)}&type=100&offset=$offset&limit=$limit',
+              )
+              .timeout(_timeout);
+        } else {
+          final uri = Uri.parse(
+            '$_origin/api/search/get/web'
+            '?s=${Uri.encodeQueryComponent(clean)}&type=100&offset=$offset&limit=$limit',
+          );
+          resp = await _client.get(uri, headers: _headers).timeout(_timeout);
+        }
+        if (resp.statusCode != 200) continue;
 
-      final list = <ArtistProfile>[];
-      for (final raw in artistsJson) {
-        if (raw is! Map) continue;
-        final id = raw['id']?.toString() ?? '';
-        final name = raw['name']?.toString() ?? '歌手';
-        final picUrl = raw['picUrl']?.toString() ?? raw['img1v1Url']?.toString() ?? '';
-        final musicSize = (raw['musicSize'] as num?)?.toInt() ?? 0;
-        final albumSize = (raw['albumSize'] as num?)?.toInt() ?? 0;
-        // 仅读取接口真实返回的粉丝数字段，绝不通过 albumSize 编造计算公式
-        final rawFans = (raw['fansSize'] as num?)?.toInt() ?? (raw['followeds'] as num?)?.toInt();
-        final fansLabel = (rawFans != null && rawFans > 0)
-            ? (rawFans >= 10000 ? '${(rawFans / 10000).toStringAsFixed(1)}万' : '$rawFans')
-            : '';
-        list.add(ArtistProfile(
-          id: id,
-          name: name,
-          role: '华语音乐人 · $musicSize首单曲',
-          fans: fansLabel,
-          bio: '收录 $musicSize 首热门曲目，$albumSize 张精选专辑。',
-          avatarUrl: picUrl.isNotEmpty ? picUrl : fallbackCovers[1],
-          musicSize: musicSize,
-          albumSize: albumSize,
-        ));
-      }
-      return list;
-    } catch (_) {
-      return const [];
+        final decoded = jsonDecode(utf8.decode(resp.bodyBytes));
+        final apiCode =
+            decoded is Map ? (decoded['code'] as num?)?.toInt() : null;
+        if (apiCode != null && apiCode != 200) continue;
+
+        final result = decoded is Map ? decoded['result'] : null;
+        final artistsJson =
+            (result is Map ? result['artists'] : null) as List? ?? const [];
+
+        final list = <ArtistProfile>[];
+        for (final raw in artistsJson) {
+          if (raw is! Map) continue;
+          final id = raw['id']?.toString() ?? '';
+          final name = raw['name']?.toString() ?? '歌手';
+          final picUrl = raw['picUrl']?.toString() ??
+              raw['img1v1Url']?.toString() ??
+              '';
+          final musicSize = (raw['musicSize'] as num?)?.toInt() ?? 0;
+          final albumSize = (raw['albumSize'] as num?)?.toInt() ?? 0;
+          // 仅读取接口真实返回的粉丝数字段，绝不通过 albumSize 编造计算公式
+          final rawFans = (raw['fansSize'] as num?)?.toInt() ??
+              (raw['followeds'] as num?)?.toInt();
+          final fansLabel = (rawFans != null && rawFans > 0)
+              ? (rawFans >= 10000
+                  ? '${(rawFans / 10000).toStringAsFixed(1)}万'
+                  : '$rawFans')
+              : '';
+          list.add(ArtistProfile(
+            id: id,
+            name: name,
+            role: '华语音乐人 · $musicSize首单曲',
+            fans: fansLabel,
+            bio: '收录 $musicSize 首热门曲目，$albumSize 张精选专辑。',
+            avatarUrl: picUrl.isNotEmpty ? picUrl : fallbackCovers[1],
+            musicSize: musicSize,
+            albumSize: albumSize,
+          ));
+        }
+        if (list.isNotEmpty) return list;
+      } catch (_) {}
     }
+    return const [];
   }
 
   /// 2. 真实歌单导入：`/api/playlist/detail?id=`

@@ -31,6 +31,8 @@ class StorageService {
   Map<String, int>? _cachedPlayHistoryTimestamps;
   String? _cachedDeviceId;
   Map<String, String>? _cachedPairedDeviceKeys;
+  List<String> _memoryRecentRecommendedTrackIds = [];
+  List<String> _memoryRecentRecommendedPlaylistIds = [];
 
   StorageService._();
 
@@ -54,6 +56,8 @@ class StorageService {
     _cachedPlayHistoryTimestamps = null;
     _cachedDeviceId = null;
     _cachedPairedDeviceKeys = null;
+    _memoryRecentRecommendedTrackIds = [];
+    _memoryRecentRecommendedPlaylistIds = [];
 
     await _shardStore.init(
       prefs: _prefs!,
@@ -107,6 +111,12 @@ class StorageService {
   static const _keyThemeMode = 'mellow_theme_mode'; // 'system', 'light', 'dark'
   static const _keyDailyRecommendDate = 'mellow_daily_recommend_date';
   static const _keyDailyRecommendTracks = 'mellow_daily_recommend_tracks';
+  static const _keyRecentRecommendedTrackIds =
+      'mellow_recent_recommended_track_ids_v1';
+  static const _keyRecentRecommendedPlaylistIds =
+      'mellow_recent_recommended_playlist_ids_v1';
+  static const int maxRecentRecommendedTrackIds = 120;
+  static const int maxRecentRecommendedPlaylistIds = 36;
   static const _keyAccentType = 'mellow_theme_accent_type';
   static const _keyGlowIntensity = 'mellow_theme_glow_intensity';
   static const _keyVolume = 'mellow_audio_volume';
@@ -587,6 +597,54 @@ class StorageService {
     } catch (_) {
       return false;
     }
+  }
+
+  static List<String> _normalizeWindowIds(List<String> ids, int maxCount) {
+    final seen = <String>{};
+    final result = <String>[];
+    for (final raw in ids) {
+      final clean = raw.trim();
+      if (clean.isEmpty || !seen.add(clean)) continue;
+      result.add(clean);
+      if (result.length >= maxCount) break;
+    }
+    return result;
+  }
+
+  /// 读取最近已推荐曲目 ID 滑窗列表（上限 120）
+  List<String> getRecentRecommendedTrackIds() {
+    final raw = _prefs?.getStringList(_keyRecentRecommendedTrackIds);
+    if (raw != null) {
+      return _normalizeWindowIds(raw, maxRecentRecommendedTrackIds);
+    }
+    return List<String>.from(_memoryRecentRecommendedTrackIds);
+  }
+
+  /// 持久化最近已推荐曲目 ID 滑窗列表（去重并截断至上限 120）
+  Future<bool> saveRecentRecommendedTrackIds(List<String> ids) async {
+    final normalized = _normalizeWindowIds(ids, maxRecentRecommendedTrackIds);
+    _memoryRecentRecommendedTrackIds = List<String>.from(normalized);
+    if (_prefs == null) return false;
+    return await _prefs!
+        .setStringList(_keyRecentRecommendedTrackIds, normalized);
+  }
+
+  /// 读取最近已推荐歌单 ID 滑窗列表（上限 36）
+  List<String> getRecentRecommendedPlaylistIds() {
+    final raw = _prefs?.getStringList(_keyRecentRecommendedPlaylistIds);
+    if (raw != null) {
+      return _normalizeWindowIds(raw, maxRecentRecommendedPlaylistIds);
+    }
+    return List<String>.from(_memoryRecentRecommendedPlaylistIds);
+  }
+
+  /// 持久化最近已推荐歌单 ID 滑窗列表（去重并截断至上限 36）
+  Future<bool> saveRecentRecommendedPlaylistIds(List<String> ids) async {
+    final normalized = _normalizeWindowIds(ids, maxRecentRecommendedPlaylistIds);
+    _memoryRecentRecommendedPlaylistIds = List<String>.from(normalized);
+    if (_prefs == null) return false;
+    return await _prefs!
+        .setStringList(_keyRecentRecommendedPlaylistIds, normalized);
   }
 
   String? getAccentType() => _prefs?.getString(_keyAccentType);
