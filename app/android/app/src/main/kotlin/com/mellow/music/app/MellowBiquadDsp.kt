@@ -41,12 +41,16 @@ class MellowBiquadDsp {
         private const val LOW_SHELF_SLOPE = 0.85
         private const val AIR_SHELF_FREQ_HZ = 6500.0
         private const val AIR_SHELF_SLOPE = 0.7071067811865476
-        private const val AIR_SHELF_MAX_DB = 1.2
+        private const val AIR_SHELF_MAX_DB = 0.8
         private const val SPEAKER_HPF_FREQ_HZ = 48.0
         private const val SPEAKER_HPF_Q = 0.7071067811865476
 
-        private const val LIMITER_CEILING = 0.89125
-        private const val LIMITER_RELEASE_TAU_SEC = 0.065
+        private const val LIMITER_CEILING = 0.966
+        private const val LIMITER_HARD_SAFETY = 0.995
+        private const val LIMITER_LOOKAHEAD_SEC = 0.005
+        private const val LIMITER_ATTACK_TAU_SEC = 0.0018
+        private const val LIMITER_RELEASE_TAU_SEC = 0.100
+        private const val MAX_LOOKAHEAD_FRAMES = 2048
         private const val WET_RAMP_DURATION_SEC = 0.010
 
         private const val DENORMAL_EPSILON = 1e-18
@@ -59,6 +63,7 @@ class MellowBiquadDsp {
         val useHeadphoneMs: Boolean,
         val midGain: Double,
         val sideGain: Double,
+        val attackAlpha: Double,
         val releaseAlpha: Double,
         val stageActive: BooleanArray,
         val b0: DoubleArray,
@@ -85,6 +90,19 @@ class MellowBiquadDsp {
     // Direct Form II Transposed 双精度滤波器状态延迟线（仅由音频解码线程单线程访问）
     private val z1 = DoubleArray(2 * TOTAL_BIQUAD_STAGES)
     private val z2 = DoubleArray(2 * TOTAL_BIQUAD_STAGES)
+    // 5ms 前瞻平滑峰值限幅器环形延迟线与 O(1) 单调递减双端队列（预分配零 GC）
+    private val laDelayL = DoubleArray(MAX_LOOKAHEAD_FRAMES)
+    private val laDelayR = DoubleArray(MAX_LOOKAHEAD_FRAMES)
+    private val laDequeIdx = LongArray(MAX_LOOKAHEAD_FRAMES)
+    private val laDequeVal = DoubleArray(MAX_LOOKAHEAD_FRAMES)
+    private var laLength: Int = 220
+    private var laConfiguredRate: Int = 44100
+    private var laWritePos: Int = 0
+    private var laSampleIndex: Long = 0L
+    private var laFilledFrames: Int = 0
+    private var laDqHead: Int = 0
+    private var laDqTail: Int = 0
+    private var laDqSize: Int = 0
     private var wasBypassedInAudioThread: Boolean = true
     private var isFirstProcessAfterReset: Boolean = true
     private var currentWetMix: Double = 0.0
@@ -141,7 +159,7 @@ class MellowBiquadDsp {
     }
 
     /**
-     * 重置滤波器内部延迟线（仅在切歌、初始化或 Seek 时调用）
+     * 重置滤波器内部延迟线与 5ms 前瞻限幅缓冲（仅在切歌、初始化或 Seek 时调用）
      */
     fun resetState() {
         z1.fill(0.0)
@@ -150,12 +168,27 @@ class MellowBiquadDsp {
         isFirstProcessAfterReset = true
         currentWetMix = 0.0
         lastWetSnapshot = null
+        resetLookaheadLimiter(activeSnapshot.sampleRate)
+    }
+
+    private fun resetLookaheadLimiter(sampleRate: Int, prefilled: Boolean = false) {
+        val safeRate = sampleRate.coerceIn(8000, 384000)
+        laConfiguredRate = safeRate
+        laLength = (safeRate * LIMITER_LOOKAHEAD_SEC).toInt().coerceIn(32, MAX_LOOKAHEAD_FRAMES - 2)
+        laDelayL.fill(0.0)
+        laDelayR.fill(0.0)
+        laWritePos = 0
+        laSampleIndex = 0L
+        laFilledFrames = if (prefilled) laLength else 0
+        laDqHead = 0
+        laDqTail = 0
+        laDqSize = 0
         limiterGain = 1.0
     }
 
     /**
      * 原地处理交错浮点 PCM 缓冲（仅在音频解码线程调用）
-     * 返回 true 表示已应用声学 DSP 与真包络峰值限幅；返回 false 表示处于纯直通旁路状态
+     * 返回 true 表示已应用声学 DSP 与 5ms 前瞻平滑峰值限幅；返回 false 表示处于真正 Bit-Transparent 纯直通态
      */
     fun process(pcm: FloatArray, sampleCount: Int, channelCount: Int): Boolean {
         if (sampleCount <= 0 || channelCount <= 0) return false
@@ -165,13 +198,14 @@ class MellowBiquadDsp {
             isFirstProcessAfterReset = false
             z1.fill(0.0)
             z2.fill(0.0)
-            limiterGain = 1.0
             if (snap.isBypassed) {
+                resetLookaheadLimiter(snap.sampleRate, prefilled = false)
                 currentWetMix = 0.0
                 lastWetSnapshot = null
                 wasBypassedInAudioThread = true
                 return false
             } else {
+                resetLookaheadLimiter(snap.sampleRate, prefilled = true)
                 currentWetMix = 1.0
                 lastWetSnapshot = snap
                 wasBypassedInAudioThread = false
@@ -185,7 +219,7 @@ class MellowBiquadDsp {
             if (currentWetMix <= 0.0 || prev == null) {
                 currentWetMix = 0.0
                 lastWetSnapshot = null
-                limiterGain = 1.0
+                resetLookaheadLimiter(snap.sampleRate, prefilled = false)
                 wasBypassedInAudioThread = true
                 return false
             }
@@ -196,12 +230,17 @@ class MellowBiquadDsp {
             effSnap = snap
             lastWetSnapshot = snap
             targetWet = 1.0
-            if (wasBypassedInAudioThread) {
-                z1.fill(0.0)
-                z2.fill(0.0)
-                limiterGain = 1.0
-                currentWetMix = 0.0
-                wasBypassedInAudioThread = false
+            if (wasBypassedInAudioThread || laConfiguredRate != effSnap.sampleRate) {
+                if (wasBypassedInAudioThread) {
+                    z1.fill(0.0)
+                    z2.fill(0.0)
+                    currentWetMix = 0.0
+                    wasBypassedInAudioThread = false
+                    // Bypass -> Active：前 5ms 保持干声直通并在后台填满前瞻延迟线，消除静音跌坑与阶跃咔嗒声
+                    resetLookaheadLimiter(effSnap.sampleRate, prefilled = false)
+                } else {
+                    resetLookaheadLimiter(effSnap.sampleRate, prefilled = currentWetMix >= 0.999999)
+                }
             }
         }
 
@@ -213,13 +252,13 @@ class MellowBiquadDsp {
         val b2Arr = effSnap.b2
         val a1Arr = effSnap.a1
         val a2Arr = effSnap.a2
+        val attackAlpha = effSnap.attackAlpha
         val releaseAlpha = effSnap.releaseAlpha
-        val rampStep = 1.0 / (effSnap.sampleRate.coerceAtLeast(8000) * WET_RAMP_DURATION_SEC)
+        val rampStep = 1.0 / (effSnap.sampleRate.coerceIn(8000, 384000) * WET_RAMP_DURATION_SEC)
 
         if (chCount == 1) {
             var i = 0
             while (i < sampleCount) {
-                currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
                 val raw = pcm[i].toDouble()
                 val dry = if (raw.isFinite()) raw else 0.0
                 var x = dry * preamp
@@ -230,10 +269,29 @@ class MellowBiquadDsp {
                     z2[stage] = b2Arr[stage] * x - a2Arr[stage] * y
                     x = y
                 }
-                val mixed = blendDryWetRaw(dry, x, currentWetMix)
-                val safeOut = if (mixed.isFinite()) mixed else 0.0
-                val gain = updateLimiterGain(abs(safeOut), releaseAlpha)
-                pcm[i] = (safeOut * gain).toFloat()
+                val safeEq = if (x.isFinite()) x else 0.0
+                val windowPeak = pushLookaheadPeak(abs(safeEq))
+                val delayed = laDelayL[laWritePos]
+                laDelayL[laWritePos] = safeEq
+                laDelayR[laWritePos] = 0.0
+                laWritePos++
+                if (laWritePos >= laLength) laWritePos = 0
+                laSampleIndex++
+                val gain = updateSmoothLimiterGain(windowPeak, attackAlpha, releaseAlpha)
+                val limitedWet = (delayed * gain).coerceIn(-LIMITER_HARD_SAFETY, LIMITER_HARD_SAFETY)
+                if (laFilledFrames < laLength) {
+                    laFilledFrames++
+                    pcm[i] = dry.coerceIn(-1.0, 1.0).toFloat()
+                } else {
+                    currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
+                    val out = if (currentWetMix <= 0.000001) {
+                        dry.coerceIn(-1.0, 1.0)
+                    } else {
+                        blendDryWetRaw(dry, limitedWet, currentWetMix)
+                            .coerceIn(-LIMITER_HARD_SAFETY, LIMITER_HARD_SAFETY)
+                    }
+                    pcm[i] = out.toFloat()
+                }
                 i++
             }
         } else {
@@ -243,7 +301,6 @@ class MellowBiquadDsp {
             var i = 0
             val limit = sampleCount - (sampleCount % 2)
             while (i < limit) {
-                currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
                 val rawL = pcm[i].toDouble()
                 val rawR = pcm[i + 1].toDouble()
                 val dryL = if (rawL.isFinite()) rawL else 0.0
@@ -279,14 +336,38 @@ class MellowBiquadDsp {
                     r = mid - side
                 }
 
-                val mixedL = blendDryWetRaw(dryL, l, currentWetMix)
-                val mixedR = blendDryWetRaw(dryR, r, currentWetMix)
-                val safeL = if (mixedL.isFinite()) mixedL else 0.0
-                val safeR = if (mixedR.isFinite()) mixedR else 0.0
-                val peak = max(abs(safeL), abs(safeR))
-                val gain = updateLimiterGain(peak, releaseAlpha)
-                pcm[i] = (safeL * gain).toFloat()
-                pcm[i + 1] = (safeR * gain).toFloat()
+                val safeEqL = if (l.isFinite()) l else 0.0
+                val safeEqR = if (r.isFinite()) r else 0.0
+                val inPeak = max(abs(safeEqL), abs(safeEqR))
+                val windowPeak = pushLookaheadPeak(inPeak)
+                val delayedL = laDelayL[laWritePos]
+                val delayedR = laDelayR[laWritePos]
+                laDelayL[laWritePos] = safeEqL
+                laDelayR[laWritePos] = safeEqR
+                laWritePos++
+                if (laWritePos >= laLength) laWritePos = 0
+                laSampleIndex++
+                val gain = updateSmoothLimiterGain(windowPeak, attackAlpha, releaseAlpha)
+                val limitedWetL = (delayedL * gain).coerceIn(-LIMITER_HARD_SAFETY, LIMITER_HARD_SAFETY)
+                val limitedWetR = (delayedR * gain).coerceIn(-LIMITER_HARD_SAFETY, LIMITER_HARD_SAFETY)
+                if (laFilledFrames < laLength) {
+                    laFilledFrames++
+                    pcm[i] = dryL.coerceIn(-1.0, 1.0).toFloat()
+                    pcm[i + 1] = dryR.coerceIn(-1.0, 1.0).toFloat()
+                } else {
+                    currentWetMix = stepWetMix(currentWetMix, targetWet, rampStep)
+                    if (currentWetMix <= 0.000001) {
+                        pcm[i] = dryL.coerceIn(-1.0, 1.0).toFloat()
+                        pcm[i + 1] = dryR.coerceIn(-1.0, 1.0).toFloat()
+                    } else {
+                        pcm[i] = blendDryWetRaw(dryL, limitedWetL, currentWetMix)
+                            .coerceIn(-LIMITER_HARD_SAFETY, LIMITER_HARD_SAFETY)
+                            .toFloat()
+                        pcm[i + 1] = blendDryWetRaw(dryR, limitedWetR, currentWetMix)
+                            .coerceIn(-LIMITER_HARD_SAFETY, LIMITER_HARD_SAFETY)
+                            .toFloat()
+                    }
+                }
                 i += 2
             }
         }
@@ -296,12 +377,34 @@ class MellowBiquadDsp {
         if (snap.isBypassed && currentWetMix <= 0.0) {
             currentWetMix = 0.0
             lastWetSnapshot = null
-            limiterGain = 1.0
             z1.fill(0.0)
             z2.fill(0.0)
+            resetLookaheadLimiter(snap.sampleRate, prefilled = false)
             wasBypassedInAudioThread = true
         }
         return true
+    }
+
+    private fun pushLookaheadPeak(inPeak: Double): Double {
+        while (laDqSize > 0) {
+            val backPos = (laDqTail - 1 + MAX_LOOKAHEAD_FRAMES) % MAX_LOOKAHEAD_FRAMES
+            if (laDequeVal[backPos] <= inPeak) {
+                laDqTail = backPos
+                laDqSize--
+            } else {
+                break
+            }
+        }
+        laDequeIdx[laDqTail] = laSampleIndex
+        laDequeVal[laDqTail] = inPeak
+        laDqTail = (laDqTail + 1) % MAX_LOOKAHEAD_FRAMES
+        laDqSize++
+        val minValidIdx = laSampleIndex - laLength.toLong()
+        while (laDqSize > 0 && laDequeIdx[laDqHead] < minValidIdx) {
+            laDqHead = (laDqHead + 1) % MAX_LOOKAHEAD_FRAMES
+            laDqSize--
+        }
+        return if (laDqSize > 0) laDequeVal[laDqHead] else inPeak
     }
 
     private fun stepWetMix(current: Double, target: Double, step: Double): Double {
@@ -323,10 +426,14 @@ class MellowBiquadDsp {
         return dry * (1.0 - wetMix) + safeWet * wetMix
     }
 
-    private fun updateLimiterGain(peak: Double, releaseAlpha: Double): Double {
-        val desiredGain = if (peak > LIMITER_CEILING) LIMITER_CEILING / peak else 1.0
+    private fun updateSmoothLimiterGain(
+        windowPeak: Double,
+        attackAlpha: Double,
+        releaseAlpha: Double
+    ): Double {
+        val desiredGain = if (windowPeak > LIMITER_CEILING) LIMITER_CEILING / windowPeak else 1.0
         if (desiredGain < limiterGain) {
-            limiterGain = desiredGain
+            limiterGain = desiredGain + attackAlpha * (limiterGain - desiredGain)
         } else if (desiredGain > limiterGain) {
             limiterGain = desiredGain + releaseAlpha * (limiterGain - desiredGain)
             if (desiredGain >= 1.0 && limiterGain > 0.999999) {
@@ -360,12 +467,18 @@ class MellowBiquadDsp {
             }
         }
 
-        val speakerHpfActive = !isHeadphoneOutput
+        val hasLowFreqBoost = fxEnabled &&
+            (fxBassBoost >= 0.01f ||
+                fxBandGainsDb[0] > 0.5f ||
+                fxBandGainsDb[1] > 0.5f ||
+                fxBandGainsDb[2] > 0.5f)
+        val speakerHpfActive = !isHeadphoneOutput && hasLowFreqBoost
         val hasAnyActiveFx = fxEnabled &&
             (!allBandsFlat || fxBassBoost >= 0.01f || fxSpatializer >= 0.01f)
         val bypassed = !speakerHpfActive && !hasAnyActiveFx
 
         val fs = currentSampleRate.toDouble().coerceAtLeast(8000.0)
+        val attackAlpha = exp(-1.0 / (fs * LIMITER_ATTACK_TAU_SEC))
         val releaseAlpha = exp(-1.0 / (fs * LIMITER_RELEASE_TAU_SEC))
 
         if (bypassed) {
@@ -376,6 +489,7 @@ class MellowBiquadDsp {
                 useHeadphoneMs = false,
                 midGain = 1.0,
                 sideGain = 1.0,
+                attackAlpha = attackAlpha,
                 releaseAlpha = releaseAlpha,
                 stageActive = stageActive,
                 b0 = b0,
@@ -493,6 +607,7 @@ class MellowBiquadDsp {
             useHeadphoneMs = useHeadphoneMs,
             midGain = midGain,
             sideGain = sideGain,
+            attackAlpha = attackAlpha,
             releaseAlpha = releaseAlpha,
             stageActive = stageActive,
             b0 = b0,

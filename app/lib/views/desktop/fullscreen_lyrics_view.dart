@@ -733,12 +733,16 @@ class _FullscreenProgressRowState extends State<_FullscreenProgressRow> {
     BuildContext context,
     AudioPlayerService player,
     Duration pos,
+    Duration playerDuration,
   ) {
     final track = widget.track;
     final theme = widget.theme;
     final isDark = theme.isDarkMode;
+    final effectiveDuration = playerDuration > Duration.zero
+        ? playerDuration
+        : (track?.duration ?? Duration.zero);
     final maxMs = track != null
-        ? max(1.0, track.duration.inMilliseconds.toDouble())
+        ? max(1.0, effectiveDuration.inMilliseconds.toDouble())
         : 1.0;
     final currentMs = _dragMs ?? (track != null ? pos.inMilliseconds.toDouble() : 0.0);
 
@@ -780,7 +784,9 @@ class _FullscreenProgressRowState extends State<_FullscreenProgressRow> {
         ),
         const SizedBox(width: 10),
         Text(
-          track?.formattedDuration ?? '00:00',
+          effectiveDuration > Duration.zero
+              ? _formatDuration(effectiveDuration)
+              : (track?.formattedDuration ?? '00:00'),
           style: TextStyle(
             fontSize: 11,
             color: theme.textMuted,
@@ -794,9 +800,13 @@ class _FullscreenProgressRowState extends State<_FullscreenProgressRow> {
   @override
   Widget build(BuildContext context) {
     final player = context.read<AudioPlayerService>();
-    return ValueListenableBuilder<Duration>(
-      valueListenable: player.positionListenable,
-      builder: (context, pos, _) => _buildRow(context, player, pos),
+    return Selector<AudioPlayerService, Duration>(
+      selector: (_, p) => p.duration,
+      builder: (context, totalDuration, _) => ValueListenableBuilder<Duration>(
+        valueListenable: player.positionListenable,
+        builder: (context, pos, _) =>
+            _buildRow(context, player, pos, totalDuration),
+      ),
     );
   }
 }

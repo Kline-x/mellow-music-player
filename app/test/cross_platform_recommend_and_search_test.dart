@@ -95,6 +95,13 @@ class _CapturingMockLxBridge extends LxJsBridge {
           actions: ['musicUrl'],
           qualities: [AudioQuality.k128k, AudioQuality.k320k, AudioQuality.flac],
         ),
+        'mg': LxSandboxSourceDeclaration(
+          platformId: 'mg',
+          name: '咪咕测试沙箱源',
+          type: 'music',
+          actions: ['musicUrl'],
+          qualities: [AudioQuality.k128k, AudioQuality.k320k, AudioQuality.flac],
+        ),
       },
     );
   }
@@ -1009,12 +1016,12 @@ send(EVENT_NAMES.inited, { status: true, sources: { tx: { type: 'music', actions
           return _dioJson({'code': 404}, statusCode: 404);
         });
 
-      // 有跨源搜索通道：VIP 与灰歌均可保留进入候选池
+      // 网易云榜单统一保留普通曲与 VIP，严格剔除彻底下架灰歌防止不可播死歌进入日推
       OnlineMusicService.enableKuwoSearch = true;
       final withCrossSource = await OnlineMusicService.fetchToplistTracks('热歌榜');
-      expect(withCrossSource.map((t) => t.id), equals(['netease_301', 'netease_302', 'netease_303']));
+      expect(withCrossSource.map((t) => t.id), equals(['netease_301', 'netease_302']));
 
-      // 全部跨源通道关闭（含禁用自定义脚本驱动）：过滤彻底下架灰歌，但依然保留 VIP
+      // 全部跨源通道关闭时行为一致：仅过滤下架灰歌、不误杀 VIP
       OnlineMusicService.enableKuwoSearch = false;
       OnlineMusicService.enableKugouSearch = false;
       OnlineMusicService.enableQqSearchOverride = false;
@@ -1256,7 +1263,7 @@ send(EVENT_NAMES.inited, { status: true, sources: { tx: { type: 'music', actions
       expect(OnlineMusicService.canAttemptCrossSourcePlayback(), isFalse);
       expect(OnlineMusicService.isRecommendableTrack(unlicensedTrack), isFalse);
 
-      // 3. 注册非占位且已启用的落雪脚本驱动 -> 恢复跨源补盲资格并放行灰歌进候选池
+      // 3. 注册非占位且已启用的落雪脚本驱动 -> 恢复跨源补盲资格，但下架灰歌仍严禁进入日推（VIP 放行）
       const activeScript = '''/*!
  * @id active_lx_cross
  * @name 跨源补盲脚本
@@ -1273,7 +1280,8 @@ send(EVENT_NAMES.inited, { status: true, sources: { wy: { type: 'music', actions
       LxSourceEngine.instance.registerDriver(activeDriver);
       addTearDown(() => LxSourceEngine.instance.unregisterDriver('active_lx_cross'));
       expect(OnlineMusicService.canAttemptCrossSourcePlayback(), isTrue);
-      expect(OnlineMusicService.isRecommendableTrack(unlicensedTrack), isTrue);
+      expect(OnlineMusicService.isRecommendableTrack(vipTrack), isTrue);
+      expect(OnlineMusicService.isRecommendableTrack(unlicensedTrack), isFalse);
     });
   });
 
@@ -2225,6 +2233,767 @@ send(EVENT_NAMES.inited, { status: true, sources: { tx: { type: 'music', actions
       );
       expect(artists.first.musicSize, 2);
       expect(artists[1].id, 'tx_artist_周杰伦合唱团');
+    });
+  });
+
+  group('10. 咪咕落雪传参修复、原生直连双保险与日推不可播自愈回归', () {
+    test('mg_ 旧缓存曲目点播自动反查 resourceinfo.do 补齐 contentId/songId 并正确传给落雪脚本', () async {
+      final capturedMids = <String>[];
+      final capturedCopyrightIds = <String?>[];
+      final bridge = _CapturingMockLxBridge((sourceId, source, action, info) async {
+        final mi = info['musicInfo'] as Map?;
+        capturedMids.add(mi?['songmid']?.toString() ?? '');
+        capturedCopyrightIds.add(mi?['copyrightId']?.toString());
+        if (mi?['songmid'] == '600929000003857676') {
+          return const LxSandboxActionResult(
+            ok: true,
+            data: 'https://freetyst.nf.migu.cn/public/xuni_live_320.mp3',
+          );
+        }
+        return const LxSandboxActionResult(ok: false, error: '404');
+      });
+      LxJsBridge.setMockInstance(bridge);
+
+      const scriptSrc = '''/*!
+ * @id test_lx_migu_driver
+ * @name 咪咕落雪测试源
+ * @version 1.0.0
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async () => ({ url: '' }));
+send(EVENT_NAMES.inited, { status: true, sources: { mg: { type: 'music', actions: ['musicUrl'], qualitys: ['128k','320k','flac'] } } });
+''';
+      final driver = LxCustomScriptDriver.fromScript(
+        scriptSrc,
+        customId: 'test_lx_migu_driver',
+      );
+      await driver.initialize();
+      final prevActiveSource = LxSourceEngine.instance.activeSourceId;
+      LxSourceEngine.instance.registerDriver(driver);
+      LxSourceEngine.instance.setActiveSource('test_lx_migu_driver');
+      addTearDown(() {
+        LxSourceEngine.instance.unregisterDriver('test_lx_migu_driver');
+        LxSourceEngine.instance.setActiveSource(prevActiveSource);
+      });
+
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.enableKugouSearch = false;
+      OnlineMusicService.enableQqSearchOverride = false;
+      OnlineMusicService.enableMiguSearchOverride = true;
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((_) async => _httpJson({'code': 404}, statusCode: 404)),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => _httpJson({'results': []})),
+      );
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.path.contains('resourceinfo.do')) {
+            return _dioJson({
+              'code': '000000',
+              'resource': [
+                {
+                  'copyrightId': '69905308380',
+                  'contentId': '600929000003857676',
+                  'songId': '1141552778',
+                  'songName': '虚拟（live）',
+                  'singer': '李承铉|张晋|胡夏|早安',
+                },
+              ],
+            });
+          }
+          if (options.uri.host.contains('freetyst.nf.migu.cn')) {
+            return ResponseBody.fromBytes(
+              Uint8List.fromList([0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xFB, 0x90, 0x64]),
+              206,
+              headers: {
+                Headers.contentTypeHeader: ['audio/mpeg'],
+                'content-range': ['bytes 0-13/4024322'],
+              },
+            );
+          }
+          return _dioJson({'code': 404}, statusCode: 404);
+        });
+
+      const miguTrack = Track(
+        id: 'mg_69905308380',
+        title: '虚拟（live）',
+        artist: '李承铉 / 张晋 / 胡夏 / 早安',
+        album: '《披荆斩棘2025》 第4期',
+        coverUrl: '',
+        duration: Duration(seconds: 251),
+        source: 'migu-online',
+      );
+
+      final resolved = await OnlineMusicService.resolveAudioStream(
+        miguTrack,
+        forceRefresh: true,
+        preferredQuality: AudioQuality.k320k,
+      );
+
+      expect(resolved, isNotNull);
+      expect(resolved!.url, contains('freetyst.nf.migu.cn'));
+      expect(capturedMids, contains('600929000003857676'));
+      expect(capturedCopyrightIds, contains('69905308380'));
+    });
+
+    test('落雪源全部失败时，tryMiguRace 通过 listenSong.do 原生直连兜底返回有效音频流且拒绝 VIP JSON 响应', () async {
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.enableKugouSearch = false;
+      OnlineMusicService.enableQqSearchOverride = false;
+      OnlineMusicService.enableMiguSearchOverride = true;
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((_) async => _httpJson({'code': 404}, statusCode: 404)),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => _httpJson({'results': []})),
+      );
+
+      var requestedListenSong = false;
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.path.contains('resourceinfo.do')) {
+            final cid = options.uri.queryParameters['copyrightId'] ?? '';
+            return _dioJson({
+              'code': '000000',
+              'resource': [
+                {
+                  'copyrightId': cid,
+                  'contentId': cid == '69905308380'
+                      ? '600929000003857676'
+                      : '600929000000096577',
+                  'songId': '1141552778',
+                },
+              ],
+            });
+          }
+          if (options.uri.path.contains('listenSong.do')) {
+            requestedListenSong = true;
+            final cid = options.uri.queryParameters['copyrightId'] ?? '';
+            if (cid == '69905308380') {
+              return ResponseBody.fromBytes(
+                Uint8List(0),
+                302,
+                headers: {
+                  'location': [
+                    'https://freetyst.nf.migu.cn/public/xuni_live_pq.mp3',
+                  ],
+                },
+              );
+            }
+            // VIP 加密曲目返回 JSON 错误体，必须被拒绝
+            return _dioJson({'code': '040001', 'info': 'VIP required'});
+          }
+          return _dioJson({'code': 404}, statusCode: 404);
+        });
+
+      const freeMiguTrack = Track(
+        id: 'mg_69905308380',
+        title: '虚拟（live）',
+        artist: '李承铉',
+        album: '《披荆斩棘2025》',
+        coverUrl: '',
+        duration: Duration(seconds: 251),
+        source: 'migu-online',
+      );
+      final freeRes = await OnlineMusicService.resolveAudioStream(
+        freeMiguTrack,
+        forceRefresh: true,
+      );
+      expect(requestedListenSong, isTrue);
+      expect(freeRes, isNotNull);
+      expect(freeRes!.actualSource, 'migu-online');
+
+      const vipMiguTrack = Track(
+        id: 'mg_60054704965',
+        title: '圣诞星',
+        artist: '周杰伦',
+        album: '圣诞星',
+        coverUrl: '',
+        duration: Duration(seconds: 200),
+        source: 'migu-vip',
+      );
+      final vipRes = await OnlineMusicService.resolveAudioStream(
+        vipMiguTrack,
+        forceRefresh: true,
+      );
+      expect(vipRes, isNull);
+    });
+
+    test('_searchMiguTracks 精确标注 migu-vip vs migu-online，且 isRecommendableTrack 拦截 migu-vip 与 DJ 改版', () async {
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.enableKugouSearch = false;
+      OnlineMusicService.enableQqSearchOverride = false;
+      OnlineMusicService.enableMiguSearchOverride = true;
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((_) async => _httpJson({'result': {'songs': []}})),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => _httpJson({'results': []})),
+      );
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.host.contains('migu.cn')) {
+            return _dioJson({
+              'songResultData': {
+                'result': [
+                  {
+                    'id': '1141552778',
+                    'copyrightId': '69905308380',
+                    'contentId': '600929000003857676',
+                    'name': '虚拟',
+                    'singers': [
+                      {'name': '陈粒'},
+                    ],
+                    'newRateFormats': [
+                      {'formatType': 'PQ', 'showTagNew': []},
+                      {'formatType': 'HQ', 'showTagNew': ['vip']},
+                    ],
+                  },
+                  {
+                    'id': '1140505222',
+                    'copyrightId': '60054704965',
+                    'contentId': '600929000000096577',
+                    'name': '圣诞星',
+                    'singers': [
+                      {'name': '周杰伦'},
+                    ],
+                    'newRateFormats': [
+                      {'formatType': 'PQ', 'showTagNew': ['vip']},
+                      {'formatType': 'HQ', 'showTagNew': ['vip']},
+                    ],
+                  },
+                ],
+              },
+            });
+          }
+          return _dioJson({'code': 404}, statusCode: 404);
+        });
+
+      final tracks = await OnlineMusicService.searchOnlineTracks('测试');
+      final byId = {for (final t in tracks) t.id: t};
+      expect(byId['mg_69905308380']?.source, 'migu-online');
+      expect(byId['mg_60054704965']?.source, 'migu-vip');
+      expect(OnlineMusicService.isRecommendableTrack(byId['mg_69905308380']!), isTrue);
+      expect(OnlineMusicService.isRecommendableTrack(byId['mg_60054704965']!), isFalse);
+
+      const djTrack = Track(
+        id: 'netease_dj_1',
+        title: '难却 (DJ细霖版)',
+        artist: '平生不晚',
+        album: '难却',
+        coverUrl: '',
+        duration: Duration(minutes: 3),
+        source: 'netease-online',
+      );
+      expect(OnlineMusicService.isRecommendableTrack(djTrack), isFalse);
+    });
+
+    test('DailyRecommendService 歌手召回强校验歌手归属，且 markTrackTemporarilyUnplayable 自动摘除坏曲', () async {
+      final service = DailyRecommendService.instance;
+      await StorageService.instance.saveFavoriteTracks([
+        const Track(
+          id: 'fav_cl_1',
+          title: '小半',
+          artist: '陈粒',
+          album: '小梦大半',
+          coverUrl: '',
+          duration: Duration(minutes: 4),
+        ),
+      ]);
+
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.enableKugouSearch = false;
+      OnlineMusicService.enableQqSearchOverride = false;
+      OnlineMusicService.enableMiguSearchOverride = true;
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((_) async => _httpJson({'result': {'songs': []}})),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => _httpJson({'results': []})),
+      );
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.host.contains('migu.cn')) {
+            return _dioJson({
+              'songResultData': {
+                'result': [
+                  {
+                    'id': '1',
+                    'copyrightId': 'cid_cl_real',
+                    'contentId': 'cnt_cl_real',
+                    'name': '星夜',
+                    'singers': [
+                      {'name': '陈粒'},
+                    ],
+                  },
+                  {
+                    'id': '2',
+                    'copyrightId': 'cid_unrelated_live',
+                    'contentId': 'cnt_unrelated_live',
+                    'name': '虚拟（live）',
+                    'singers': [
+                      {'name': '李承铉'},
+                      {'name': '张晋'},
+                    ],
+                  },
+                ],
+              },
+            });
+          }
+          return _dioJson({'code': 404}, statusCode: 404);
+        });
+
+      final batch = await service.getDailyRecommendTracksAsync(
+        limit: 10,
+        forceRefresh: true,
+      );
+      expect(batch.any((t) => t.id == 'mg_cid_cl_real'), isTrue);
+      expect(
+        batch.any((t) => t.id == 'mg_cid_unrelated_live'),
+        isFalse,
+        reason: '偏好歌手陈粒召回时，不应混入歌手字段不含陈粒的无关综艺翻唱',
+      );
+
+      await service.markTrackTemporarilyUnplayable('mg_cid_cl_real');
+      final afterRemove = await service.getDailyRecommendTracksAsync(
+        limit: 10,
+        forceRefresh: false,
+      );
+      expect(afterRemove.any((t) => t.id == 'mg_cid_cl_real'), isFalse);
+      // 删除最后 1 首缓存曲目后应同步清空磁盘当日缓存，避免重启复活
+      expect(StorageService.instance.getDailyRecommendCachedDate(), isEmpty);
+      expect(StorageService.instance.getDailyRecommendCachedTracks(), isEmpty);
+    });
+
+    test('断网/全源超时不标记 confirmedUnplayable（防误删日推），网络连通业务无流时精确标记', () async {
+      // 0. 严格传输层异常判定：业务无流 Exception 返回 false，网络/超时异常返回 true
+      expect(
+        OnlineMusicService.isNetworkOrTimeoutError(
+          Exception('全网音源暂未匹配到有效可播放音频流'),
+        ),
+        isFalse,
+      );
+      expect(
+        OnlineMusicService.isNetworkOrTimeoutError(
+          const SocketException('Network is unreachable'),
+        ),
+        isTrue,
+      );
+      expect(
+        OnlineMusicService.isNetworkOrTimeoutError(
+          DioException(
+            requestOptions: RequestOptions(path: '/test'),
+            type: DioExceptionType.connectionTimeout,
+          ),
+        ),
+        isTrue,
+      );
+
+      OnlineMusicService.enableKuwoSearch = true;
+      OnlineMusicService.enableKugouSearch = false;
+      OnlineMusicService.enableQqSearchOverride = false;
+      OnlineMusicService.enableMiguSearchOverride = true;
+
+      // 1. 全网连接超时（覆盖 mg_、kw_、netease_ 以及开启落雪脚本时）：绝不能置为 confirmedUnplayable
+      final offlineBridge = _CapturingMockLxBridge((sourceId, source, action, info) async {
+        return const LxSandboxActionResult(ok: false, error: 'network error');
+      });
+      LxJsBridge.setMockInstance(offlineBridge);
+      const offlineScript = '''/*!
+ * @id lx_offline_guard_test
+ * @name 断网守卫测试源
+ * @version 1.0.0
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async () => ({ url: '' }));
+send(EVENT_NAMES.inited, { status: true, sources: { mg: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] }, kw: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] }, wy: { type: 'music', actions: ['musicUrl'], qualitys: ['128k'] } } });
+''';
+      final offlineDriver = LxCustomScriptDriver.fromScript(
+        offlineScript,
+        customId: 'lx_offline_guard_test',
+      );
+      await offlineDriver.initialize();
+      final prevActiveSource = LxSourceEngine.instance.activeSourceId;
+      LxSourceEngine.instance.registerDriver(offlineDriver);
+      LxSourceEngine.instance.setActiveSource('lx_offline_guard_test');
+      addTearDown(() {
+        LxSourceEngine.instance.unregisterDriver('lx_offline_guard_test');
+        LxSourceEngine.instance.setActiveSource(prevActiveSource);
+      });
+
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient(
+          (_) async => throw const SocketException('Network is unreachable'),
+        ),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient(
+          (_) async => throw const SocketException('Network is unreachable'),
+        ),
+      );
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          throw DioException(
+            requestOptions: options,
+            type: DioExceptionType.connectionTimeout,
+            message: 'Simulated offline timeout',
+          );
+        });
+
+      for (final offlineTrack in const [
+        Track(
+          id: 'mg_offline_test_1',
+          title: '晴天',
+          artist: '周杰伦',
+          album: '叶惠美',
+          coverUrl: '',
+          duration: Duration(minutes: 4),
+          source: 'migu-online',
+        ),
+        Track(
+          id: 'kw_offline_test_2',
+          title: '七里香',
+          artist: '周杰伦',
+          album: '七里香',
+          coverUrl: '',
+          duration: Duration(minutes: 4),
+          source: 'kuwo-sq',
+        ),
+        Track(
+          id: 'netease_186016',
+          title: '晴天',
+          artist: '周杰伦',
+          album: '叶惠美',
+          coverUrl: '',
+          duration: Duration(minutes: 4),
+          source: 'netease-vip',
+        ),
+      ]) {
+        OnlineMusicService.clearUrlCache();
+        final offlineRes = await OnlineMusicService.resolveAudioStream(
+          offlineTrack,
+          forceRefresh: true,
+        );
+        expect(offlineRes, isNull);
+        expect(
+          OnlineMusicService.isLastResolveConfirmedUnplayable(offlineTrack.id),
+          isFalse,
+          reason: '全网超时/断网时(${offlineTrack.id})绝不能误将好歌标记为业务不可播并从日推摘除',
+        );
+      }
+
+      // 2. 网络连通但所有服务端均返回业务空/VIP 拒绝：精确标记 confirmedUnplayable
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.clearUrlCache();
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((_) async => _httpJson({'result': {'songs': []}})),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => _httpJson({'results': []})),
+      );
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.path.contains('resourceinfo.do')) {
+            return _dioJson({
+              'code': '000000',
+              'resource': [
+                {
+                  'copyrightId': 'biz_unplayable_1',
+                  'contentId': 'cnt_biz_1',
+                  'songId': 'song_biz_1',
+                },
+              ],
+            });
+          }
+          return _dioJson({'code': '040001', 'info': 'VIP required'});
+        });
+
+      const unplayableTrack = Track(
+        id: 'mg_biz_unplayable_1',
+        title: '全网无版权测试曲',
+        artist: '未知艺人',
+        album: '专辑',
+        coverUrl: '',
+        duration: Duration(minutes: 4),
+        source: 'migu-online',
+      );
+      final bizRes = await OnlineMusicService.resolveAudioStream(
+        unplayableTrack,
+        forceRefresh: true,
+      );
+      expect(bizRes, isNull);
+      expect(
+        OnlineMusicService.isLastResolveConfirmedUnplayable(unplayableTrack.id),
+        isTrue,
+      );
+    });
+
+    test('_resolveMiguDirectStream 拦截私网 SSRF 302、支持相对 Location 与 200 音频流', () async {
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.enableKugouSearch = false;
+      OnlineMusicService.enableQqSearchOverride = false;
+      OnlineMusicService.enableMiguSearchOverride = true;
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((_) async => _httpJson({'result': {'songs': []}})),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => _httpJson({'results': []})),
+      );
+
+      var mode = 'ssrf';
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.path.contains('resourceinfo.do')) {
+            final cid = options.uri.queryParameters['copyrightId'] ?? '';
+            return _dioJson({
+              'code': '000000',
+              'resource': [
+                {
+                  'copyrightId': cid,
+                  'contentId': 'cnt_$cid',
+                  'songId': 'song_$cid',
+                },
+              ],
+            });
+          }
+          if (options.uri.path.contains('listenSong.do')) {
+            if (mode == 'ssrf') {
+              return ResponseBody.fromBytes(
+                Uint8List(0),
+                302,
+                headers: {
+                  'location': ['http://127.0.0.1:8080/internal_secret.mp3'],
+                },
+              );
+            }
+            return ResponseBody.fromBytes(
+              Uint8List(0),
+              302,
+              headers: {
+                'location': ['/public/audio/relative_free_track.mp3'],
+              },
+            );
+          }
+          return _dioJson({'code': 404}, statusCode: 404);
+        });
+
+      const ssrfTrack = Track(
+        id: 'mg_ssrf_case',
+        title: 'SSRF测试',
+        artist: '歌手',
+        album: '专辑',
+        coverUrl: '',
+        duration: Duration(minutes: 3),
+        source: 'migu-online',
+      );
+      final ssrfRes = await OnlineMusicService.resolveAudioStream(
+        ssrfTrack,
+        forceRefresh: true,
+      );
+      expect(ssrfRes, isNull, reason: '指向 127.0.0.1 的 302 重定向必须被 SSRF 守卫拒绝');
+
+      mode = 'relative';
+      OnlineMusicService.clearUrlCache();
+      const relTrack = Track(
+        id: 'mg_rel_case',
+        title: '相对路径测试',
+        artist: '歌手',
+        album: '专辑',
+        coverUrl: '',
+        duration: Duration(minutes: 3),
+        source: 'migu-online',
+      );
+      final relRes = await OnlineMusicService.resolveAudioStream(
+        relTrack,
+        forceRefresh: true,
+      );
+      expect(relRes, isNotNull);
+      expect(
+        relRes!.url,
+        'https://c.musicapp.migu.cn/public/audio/relative_free_track.mp3',
+      );
+    });
+
+    test('手动切源到指定落雪脚本播 mg_ 曲目时自动补齐 contentId 并透传 copyrightId', () async {
+      OnlineMusicService.enableMiguSearchOverride = true;
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.path.contains('resourceinfo.do')) {
+            return _dioJson({
+              'code': '000000',
+              'resource': [
+                {
+                  'copyrightId': '69905308380',
+                  'contentId': '600929000003857676',
+                  'songId': '1141552778',
+                },
+              ],
+            });
+          }
+          return _dioJson({'code': 404}, statusCode: 404);
+        });
+
+      final capturedMids = <String>[];
+      final bridge = _CapturingMockLxBridge((sourceId, source, action, info) async {
+        final musicInfo = info['musicInfo'] as Map<String, dynamic>? ?? const {};
+        final mid = musicInfo['songmid']?.toString() ?? '';
+        capturedMids.add(mid);
+        if (source == 'mg' && mid == '600929000003857676') {
+          return const LxSandboxActionResult(
+            ok: true,
+            data: 'https://freetyst.nf.migu.cn/public/manual_switch_ok.mp3',
+          );
+        }
+        return const LxSandboxActionResult(ok: false, error: '404');
+      });
+      LxJsBridge.setMockInstance(bridge);
+      const scriptSrc = '''/*!
+ * @id lx_migu_manual_test
+ * @name 咪咕手动切源验证源
+ * @version 1.0.0
+ */
+const { EVENT_NAMES, on, send } = globalThis.lx;
+on(EVENT_NAMES.request, async () => ({ url: '' }));
+send(EVENT_NAMES.inited, { status: true, sources: { mg: { type: 'music', actions: ['musicUrl'], qualitys: ['320k', '128k'] } } });
+''';
+      final driver = LxCustomScriptDriver.fromScript(
+        scriptSrc,
+        customId: 'lx_migu_manual_test',
+      );
+      await driver.initialize();
+      LxSourceEngine.instance.registerDriver(driver);
+      addTearDown(() => LxSourceEngine.instance.unregisterDriver('lx_migu_manual_test'));
+
+      final res = await OnlineMusicService.resolveAudioStreamFromSpecificSource(
+        '虚拟（live）',
+        '李承铉',
+        'lx_migu_manual_test',
+        trackId: 'mg_69905308380',
+      );
+      expect(res, isNotNull);
+      expect(res!.url, contains('manual_switch_ok.mp3'));
+      expect(capturedMids, contains('600929000003857676'));
+    });
+
+    test('isRecommendableTrack 不误杀合法 Live/粤语/DJ 歌名，rankSearchTracks 正确降权 migu-vip，单字歌手不误召回', () async {
+      // 1. 合法 Live / 粤语 / 含 DJ 歌名不被误杀
+      const legitimateTracks = [
+        Track(
+          id: 'mg_live_ok',
+          title: '虚拟（live）',
+          artist: '李承铉 / 胡夏',
+          album: '披荆斩棘',
+          coverUrl: '',
+          duration: Duration(seconds: 251),
+          source: 'migu-online',
+        ),
+        Track(
+          id: 'tx_dj_title_ok',
+          title: "DJ Got Us Fallin' in Love (国语版)",
+          artist: 'Usher',
+          album: 'Versus',
+          coverUrl: '',
+          duration: Duration(minutes: 3, seconds: 40),
+          source: 'qq-online',
+        ),
+      ];
+      for (final t in legitimateTracks) {
+        expect(
+          OnlineMusicService.isRecommendableTrack(t),
+          isTrue,
+          reason: '不应误杀合法曲目: ${t.title}',
+        );
+      }
+
+      // 2. rankSearchTracks 对 migu-vip 降权，排在完整免费源之后
+      final ranked = OnlineMusicService.rankSearchTracks([
+        const Track(
+          id: 'mg_vip_1',
+          title: '圣诞星',
+          artist: '周杰伦',
+          album: '圣诞星',
+          coverUrl: '',
+          duration: Duration(minutes: 3),
+          source: 'migu-vip',
+        ),
+        const Track(
+          id: 'tx_ok_1',
+          title: '圣诞星',
+          artist: '周杰伦',
+          album: '圣诞星',
+          coverUrl: '',
+          duration: Duration(minutes: 3),
+          source: 'qq-online',
+        ),
+      ], '圣诞星 周杰伦');
+      expect(ranked.first.id, 'tx_ok_1');
+      expect(ranked.last.id, 'mg_vip_1');
+
+      // 3. 单字歌手不误命中多字偏好歌手（例如单字 "周" 不应误命中 "周杰伦"）
+      final service = DailyRecommendService.instance;
+      service.resetForTesting();
+      await StorageService.instance.saveFavoriteTracks([
+        const Track(
+          id: 'fav_jay_1',
+          title: '晴天',
+          artist: '周杰伦',
+          album: '叶惠美',
+          coverUrl: '',
+          duration: Duration(minutes: 4),
+        ),
+      ]);
+      OnlineMusicService.enableKuwoSearch = false;
+      OnlineMusicService.enableKugouSearch = false;
+      OnlineMusicService.enableQqSearchOverride = false;
+      OnlineMusicService.enableMiguSearchOverride = true;
+      OnlineMusicService.neteaseService = NeteaseMusicService(
+        client: MockClient((_) async => _httpJson({'result': {'songs': []}})),
+      );
+      OnlineMusicService.itunesService = ItunesMusicService(
+        client: MockClient((_) async => _httpJson({'results': []})),
+      );
+      OnlineMusicService.customDio = Dio()
+        ..httpClientAdapter = _MockDioAdapter((options) async {
+          if (options.uri.host.contains('migu.cn')) {
+            return _dioJson({
+              'songResultData': {
+                'result': [
+                  {
+                    'id': '101',
+                    'copyrightId': 'cid_jay_real',
+                    'contentId': 'cnt_jay_real',
+                    'name': '稻香',
+                    'singers': [
+                      {'name': '周杰伦'},
+                    ],
+                  },
+                  {
+                    'id': '102',
+                    'copyrightId': 'cid_single_char_zhou',
+                    'contentId': 'cnt_single_char_zhou',
+                    'name': '无关单字歌手曲',
+                    'singers': [
+                      {'name': '周'},
+                    ],
+                  },
+                ],
+              },
+            });
+          }
+          return _dioJson({'code': 404}, statusCode: 404);
+        });
+
+      final batch = await service.getDailyRecommendTracksAsync(
+        limit: 10,
+        forceRefresh: true,
+      );
+      expect(batch.any((t) => t.id == 'mg_cid_jay_real'), isTrue);
+      expect(
+        batch.any((t) => t.id == 'mg_cid_single_char_zhou'),
+        isFalse,
+        reason: '单字歌手名不应反向包含命中多字偏好歌手',
+      );
     });
   });
 }

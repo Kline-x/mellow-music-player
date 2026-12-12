@@ -51,6 +51,8 @@ class DailyRecommendService extends ChangeNotifier {
 
   List<Track> _cachedTracks = [];
   List<Track> _fallbackTracks = [];
+  final Set<String> _sessionUnplayableTrackIds = <String>{};
+  Future<void> _unplayablePersistChain = Future<void>.value();
   String _cachedDateKey = '';
   Timer? _midnightResetTimer;
   bool _isLoading = false;
@@ -80,6 +82,7 @@ class DailyRecommendService extends ChangeNotifier {
   void resetForTesting() {
     _cachedTracks = [];
     _fallbackTracks = [];
+    _sessionUnplayableTrackIds.clear();
     _cachedDateKey = '';
     _isLoading = false;
     _curatedPlaylists = [];
@@ -94,6 +97,75 @@ class DailyRecommendService extends ChangeNotifier {
     notifyListeners();
   }
 
+  /// 运行态播放层确认某首在线曲目全网均无可用流时，将其从当日推荐列表与缓存中自动摘除
+  Future<void> markTrackTemporarilyUnplayable(String trackId) {
+    final cleanId = trackId.trim();
+    if (cleanId.isEmpty) return Future<void>.value();
+    _sessionUnplayableTrackIds.add(cleanId);
+
+    final prevCachedLen = _cachedTracks.length;
+    final prevFallbackLen = _fallbackTracks.length;
+    _cachedTracks = _cachedTracks.where((t) => t.id != cleanId).toList();
+    _fallbackTracks = _fallbackTracks.where((t) => t.id != cleanId).toList();
+
+    final changed = _cachedTracks.length != prevCachedLen ||
+        _fallbackTracks.length != prevFallbackLen;
+    if (!changed) return Future<void>.value();
+
+    final bool emptiedCache = _cachedDateKey.isNotEmpty && _cachedTracks.isEmpty;
+    if (emptiedCache) {
+      _cachedDateKey = '';
+    }
+    notifyListeners();
+
+    final completer = Completer<void>();
+    _unplayablePersistChain = _unplayablePersistChain.then((_) async {
+      try {
+        if (emptiedCache) {
+          await StorageService.instance.saveDailyRecommendCache('', const []);
+        } else if (_cachedDateKey.isNotEmpty) {
+          final snapshot = List<Track>.from(_cachedTracks);
+          await StorageService.instance.saveDailyRecommendCache(
+            _cachedDateKey,
+            snapshot,
+          );
+        }
+      } catch (_) {}
+      try {
+        final recent = StorageService.instance.getRecentRecommendedTrackIds();
+        await StorageService.instance
+            .saveRecentRecommendedTrackIds([cleanId, ...recent]);
+      } catch (_) {}
+    }).whenComplete(() {
+      if (!completer.isCompleted) completer.complete();
+    });
+    return completer.future;
+  }
+
+  static String _normalizeArtistName(String raw) => raw
+      .trim()
+      .toLowerCase()
+      .replaceAll(RegExp(r'\s+'), '')
+      .replaceAll(RegExp(r'[·、,，.。!！?？()（）\[\]【】\-_/]'), '');
+
+  static bool _trackMatchesTargetArtist(Track track, String targetArtist) {
+    final normTarget = _normalizeArtistName(targetArtist);
+    if (normTarget.isEmpty) return true;
+    final parts = track.artist
+        .split(RegExp(r'[/,&、·]'))
+        .map(_normalizeArtistName)
+        .where((s) => s.isNotEmpty)
+        .toList();
+    if (parts.any((p) =>
+        p == normTarget ||
+        p.contains(normTarget) ||
+        (p.length >= 2 && normTarget.contains(p)))) {
+      return true;
+    }
+    final whole = _normalizeArtistName(track.artist);
+    return whole.contains(normTarget);
+  }
+
   void _loadFromLocalCache() {
     try {
       final todayKey = getEffectiveDateKey();
@@ -106,6 +178,7 @@ class DailyRecommendService extends ChangeNotifier {
           final filtered = savedTracks
               .where((t) =>
                   !blockedIds.contains(t.id) &&
+                  !_sessionUnplayableTrackIds.contains(t.id) &&
                   OnlineMusicService.isRecommendableTrack(t))
               .toList();
           if (filtered.isNotEmpty) {
@@ -142,6 +215,7 @@ class DailyRecommendService extends ChangeNotifier {
     _midnightResetTimer = Timer(delay, () {
       _cachedTracks.clear();
       _fallbackTracks.clear();
+      _sessionUnplayableTrackIds.clear();
       _cachedDateKey = '';
       _hasRealPlaylistsCache = false;
       notifyListeners();
@@ -389,6 +463,7 @@ class DailyRecommendService extends ChangeNotifier {
       final available = _cachedTracks
           .where((t) =>
               !blockedIds.contains(t.id) &&
+              !_sessionUnplayableTrackIds.contains(t.id) &&
               OnlineMusicService.isRecommendableTrack(t))
           .toList();
       if (available.isNotEmpty &&
@@ -425,6 +500,13 @@ class DailyRecommendService extends ChangeNotifier {
               includePreview: false,
             )
                 .timeout(const Duration(seconds: 6))
+                .then((list) {
+                  // 强校验歌手归属，剔除搜 A 歌手时跨源关联带出的无关综艺翻唱/杂牌曲目
+                  final matched = list
+                      .where((t) => _trackMatchesTargetArtist(t, artist))
+                      .toList();
+                  return matched.isNotEmpty ? matched : list.take(3).toList();
+                })
                 .catchError((_) => <Track>[]),
           );
 
@@ -441,6 +523,7 @@ class DailyRecommendService extends ChangeNotifier {
       onlineCandidates = OnlineMusicService.dedupeByTitleArtist(combined)
           .where((t) =>
               !blockedIds.contains(t.id) &&
+              !_sessionUnplayableTrackIds.contains(t.id) &&
               OnlineMusicService.isRecommendableTrack(t))
           .toList();
       if (onlineCandidates.isNotEmpty) {
@@ -462,6 +545,7 @@ class DailyRecommendService extends ChangeNotifier {
             OnlineMusicService.dedupeByTitleArtist(fallbackList)
                 .where((t) =>
                     !blockedIds.contains(t.id) &&
+                    !_sessionUnplayableTrackIds.contains(t.id) &&
                     OnlineMusicService.isRecommendableTrack(t))
                 .toList();
         if (filteredFallback.isNotEmpty) {
@@ -489,8 +573,11 @@ class DailyRecommendService extends ChangeNotifier {
             ? _cachedTracks.take(limit).toList()
             : selected;
       }
-      if (selected.isNotEmpty) {
-        _cachedTracks = selected;
+      final safeSelected = selected
+          .where((t) => !_sessionUnplayableTrackIds.contains(t.id))
+          .toList();
+      if (safeSelected.isNotEmpty) {
+        _cachedTracks = safeSelected;
         _fallbackTracks = const [];
         _cachedDateKey = dateKey;
         await StorageService.instance.saveDailyRecommendCache(
@@ -506,9 +593,15 @@ class DailyRecommendService extends ChangeNotifier {
     // 无网/单测静态兜底：绝不把静态兜底写为当日有效缓存（不设 _cachedDateKey = dateKey，不落盘），
     // 确保网络恢复后无需强刷也能重新请求真实线上推荐；同时在 forceRefresh 下支持轮换洗牌。
     final knownPool = getAllKnownTracks()
-        .where((t) => !blockedIds.contains(t.id))
+        .where((t) =>
+            !blockedIds.contains(t.id) &&
+            !_sessionUnplayableTrackIds.contains(t.id))
         .toList();
-    final fallbackPool = knownPool.isNotEmpty ? knownPool : _cachedTracks;
+    final fallbackPool = knownPool.isNotEmpty
+        ? knownPool
+        : _cachedTracks
+            .where((t) => !_sessionUnplayableTrackIds.contains(t.id))
+            .toList();
     final selectedFallback = await _selectTracksWithSlidingWindow(
       pool: fallbackPool,
       limit: limit,
@@ -793,6 +886,7 @@ class DailyRecommendService extends ChangeNotifier {
       final filtered = _cachedTracks
           .where((t) =>
               !blockedIds.contains(t.id) &&
+              !_sessionUnplayableTrackIds.contains(t.id) &&
               OnlineMusicService.isRecommendableTrack(t))
           .toList();
       if (filtered.isNotEmpty) {
@@ -809,7 +903,9 @@ class DailyRecommendService extends ChangeNotifier {
 
     if (_fallbackTracks.isNotEmpty) {
       final filtered = _fallbackTracks
-          .where((t) => !blockedIds.contains(t.id))
+          .where((t) =>
+              !blockedIds.contains(t.id) &&
+              !_sessionUnplayableTrackIds.contains(t.id))
           .toList();
       if (filtered.isNotEmpty) {
         return filtered.take(limit).toList();
@@ -818,7 +914,9 @@ class DailyRecommendService extends ChangeNotifier {
 
     if (_cachedTracks.isNotEmpty) {
       final filtered = _cachedTracks
-          .where((t) => !blockedIds.contains(t.id))
+          .where((t) =>
+              !blockedIds.contains(t.id) &&
+              !_sessionUnplayableTrackIds.contains(t.id))
           .toList();
       if (filtered.isNotEmpty) {
         return filtered.take(limit).toList();
@@ -826,7 +924,9 @@ class DailyRecommendService extends ChangeNotifier {
     }
 
     final pool = getAllKnownTracks()
-        .where((t) => !blockedIds.contains(t.id))
+        .where((t) =>
+            !blockedIds.contains(t.id) &&
+            !_sessionUnplayableTrackIds.contains(t.id))
         .toList();
     return pool.take(limit).toList();
   }

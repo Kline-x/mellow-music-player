@@ -11,6 +11,7 @@ import 'windows_smtc_service.dart';
 import 'windows_tray_service.dart';
 import 'local_music_service.dart';
 import 'equalizer_manager.dart';
+import '../sources/daily_recommend_service.dart';
 import '../sources/online_music_service.dart';
 import '../sources/lx_script_sandbox.dart';
 import '../sources/lx_source_model.dart';
@@ -2441,7 +2442,18 @@ class AudioPlayerService extends ChangeNotifier {
 
       if (_isDisposed || session != _playSessionId) return;
 
-      // 3. 所有音源均不可用时，给用户清晰浮动提示并快速自动跳播下一首 (500ms 快速平滑切歌)
+      // 3. 仅在网络层确认连通且全网业务侧无可用音频流时（排除断网/超时抖动及连跳场景），
+      // 才将其从当日日推列表与缓存中自动摘除，并给用户清晰浮动提示后快速跳播下一首 (500ms)
+      final isTransportFailure = OnlineMusicService.isNetworkOrTimeoutError(e);
+      if (track.source != 'test-fail' &&
+          (track.localPath == null || track.localPath!.isEmpty) &&
+          !isTransportFailure &&
+          _consecutiveFailures == 0 &&
+          OnlineMusicService.isLastResolveConfirmedUnplayable(track.id)) {
+        unawaited(
+          DailyRecommendService.instance.markTrackTemporarilyUnplayable(track.id),
+        );
+      }
       _consecutiveFailures++;
       if (_consecutiveFailures >= 5) {
         _setPlaybackNotice(

@@ -67,8 +67,6 @@ class MellowAndroidPcmEngine(
         private const val PREPARE_TIMEOUT_MS = 8_000L
         private const val SEEK_FADE_IN_MS = 5L
         private const val TAIL_DRAIN_MAX_WAIT_MS = 1_500L
-        private const val PEAK_GUARD_CEILING = 0.89125
-        private const val PEAK_GUARD_RELEASE_TAU_SEC = 0.065
 
         // API 31+ PCM 24/32bit 常量值兼容低 compileSdk/运行判断
         private const val ENCODING_PCM_24BIT_PACKED_COMPAT = 21
@@ -190,7 +188,6 @@ class MellowAndroidPcmEngine(
     // 复用浮点转换缓冲区，避免高频 GC
     private var floatScratch = FloatArray(8192)
     private var downmixScratch = FloatArray(8192)
-    private var transparentLimiterGain: Double = 1.0
 
     fun start() {
         val t = Thread({ runDecodeLoop() }, "MellowPcmDecoder-$sessionToken")
@@ -561,15 +558,11 @@ class MellowAndroidPcmEngine(
                                             activeOutChannels
                                         )
                                         if (!dspApplied) {
-                                            // Bypass 直通态使用轻量透明包络护栏，<=0.89125 零染色直通，过冲平滑下潜
+                                            // Bypass 真正 Bit-Transparent 原声直通：仅过滤 NaN/Inf 与极端 >1.0 溢出，零削峰零沙沙声
                                             applyTransparentPeakGuard(
                                                 floatScratch,
-                                                outputSamples,
-                                                activeOutChannels,
-                                                activeOutputSampleRate
+                                                outputSamples
                                             )
-                                        } else {
-                                            transparentLimiterGain = 1.0
                                         }
                                         if (fadeInFramesRemaining > 0) {
                                             applyLinearFadeIn(
@@ -710,74 +703,19 @@ class MellowAndroidPcmEngine(
         }
     }
 
-    private fun updateTransparentLimiterGain(peak: Double, releaseAlpha: Double): Double {
-        val desiredGain = if (peak > PEAK_GUARD_CEILING) PEAK_GUARD_CEILING / peak else 1.0
-        if (desiredGain < transparentLimiterGain) {
-            transparentLimiterGain = desiredGain
-        } else if (desiredGain > transparentLimiterGain) {
-            transparentLimiterGain =
-                desiredGain + releaseAlpha * (transparentLimiterGain - desiredGain)
-            if (desiredGain >= 1.0 && transparentLimiterGain > 0.999999) {
-                transparentLimiterGain = 1.0
-            }
-        }
-        return transparentLimiterGain
-    }
-
     private fun applyTransparentPeakGuard(
         pcm: FloatArray,
-        sampleCount: Int,
-        chCount: Int,
-        sampleRate: Int
+        sampleCount: Int
     ) {
-        if (sampleCount <= 0 || chCount <= 0) return
-        val safeRate = sampleRate.coerceAtLeast(8000).toDouble()
-        val releaseAlpha = exp(-1.0 / (safeRate * PEAK_GUARD_RELEASE_TAU_SEC))
-
-        if (chCount == 1) {
-            for (i in 0 until sampleCount) {
-                val raw = pcm[i]
-                val finite = raw.isFinite()
-                val x = if (finite) raw.toDouble() else 0.0
-                val gain = updateTransparentLimiterGain(abs(x), releaseAlpha)
-                if (gain < 1.0) {
-                    pcm[i] = (x * gain).toFloat()
-                } else if (!finite) {
-                    pcm[i] = 0f
-                }
-            }
-            return
-        }
-
-        val limit = sampleCount - (sampleCount % 2)
-        var i = 0
-        while (i < limit) {
-            val rawL = pcm[i]
-            val rawR = pcm[i + 1]
-            val finL = rawL.isFinite()
-            val finR = rawR.isFinite()
-            val l = if (finL) rawL.toDouble() else 0.0
-            val r = if (finR) rawR.toDouble() else 0.0
-            val peak = max(abs(l), abs(r))
-            val gain = updateTransparentLimiterGain(peak, releaseAlpha)
-            if (gain < 1.0) {
-                pcm[i] = (l * gain).toFloat()
-                pcm[i + 1] = (r * gain).toFloat()
-            } else {
-                if (!finL) pcm[i] = 0f
-                if (!finR) pcm[i + 1] = 0f
-            }
-            i += 2
-        }
-        if (limit < sampleCount) {
-            val rawTail = pcm[limit]
-            val finTail = rawTail.isFinite()
-            val x = if (finTail) rawTail.toDouble() else 0.0
-            val gain = updateTransparentLimiterGain(abs(x), releaseAlpha)
-            if (gain < 1.0) {
-                pcm[limit] = (x * gain).toFloat()
-            } else if (!finTail) {
-                pcm[limit] = 0f
+        if (sampleCount <= 0) return
+        for (i in 0 until sampleCount) {
+            val raw = pcm[i]
+            if (!raw.isFinite()) {
+                pcm[i] = 0f
+            } else if (raw > 1.0f) {
+                pcm[i] = 1.0f
+            } else if (raw < -1.0f) {
+                pcm[i] = -1.0f
             }
         }
     }
@@ -1600,7 +1538,6 @@ class MellowAndroidPcmEngine(
         resampleHistory.fill(0f)
         aaZ1.fill(0.0)
         aaZ2.fill(0.0)
-        transparentLimiterGain = 1.0
     }
 
     private fun applyAntiAliasingLowPass(inFrames: Int, chCount: Int) {
@@ -1774,7 +1711,7 @@ class MellowAndroidPcmEngine(
             explicitEnc == ENCODING_PCM_32BIT_COMPAT -> ENCODING_PCM_32BIT_COMPAT
             explicitEnc == ENCODING_PCM_24BIT_PACKED_COMPAT -> ENCODING_PCM_24BIT_PACKED_COMPAT
             explicitEnc == AudioFormat.ENCODING_PCM_8BIT -> AudioFormat.ENCODING_PCM_8BIT
-            bitWidth == 24 -> ENCODING_PCM_24BIT_PACKED_COMPAT
+            bitWidth == 24 && explicitEnc == null -> ENCODING_PCM_24BIT_PACKED_COMPAT
             bitWidth == 32 && explicitEnc == null -> ENCODING_PCM_32BIT_COMPAT
             bitWidth == 8 && explicitEnc == null -> AudioFormat.ENCODING_PCM_8BIT
             explicitEnc != null -> explicitEnc

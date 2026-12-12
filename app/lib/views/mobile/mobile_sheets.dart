@@ -526,6 +526,10 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                               final posSeconds = (currentMs / 1000).toInt();
                               final posText =
                                   '${(posSeconds ~/ 60).toString().padLeft(2, '0')}:${(posSeconds % 60).toString().padLeft(2, '0')}';
+                              final totalSeconds = snap.durationMs ~/ 1000;
+                              final totalText = snap.durationMs > 0
+                                  ? '${(totalSeconds ~/ 60).toString().padLeft(2, '0')}:${(totalSeconds % 60).toString().padLeft(2, '0')}'
+                                  : track.formattedDuration;
 
                               return Column(
                                 children: [
@@ -559,14 +563,26 @@ class _MobilePlayerBottomSheetState extends State<MobilePlayerBottomSheet>
                                       mainAxisAlignment:
                                           MainAxisAlignment.spaceBetween,
                                       children: [
-                                        Text(posText,
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                color: theme.textMuted)),
-                                        Text(track.formattedDuration,
-                                            style: TextStyle(
-                                                fontSize: 11,
-                                                color: theme.textMuted)),
+                                        Text(
+                                          posText,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: theme.textMuted,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        ),
+                                        Text(
+                                          totalText,
+                                          style: TextStyle(
+                                            fontSize: 11,
+                                            color: theme.textMuted,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                          ),
+                                        ),
                                       ],
                                     ),
                                   ),

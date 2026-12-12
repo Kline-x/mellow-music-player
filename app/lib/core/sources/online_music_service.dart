@@ -1,7 +1,8 @@
 import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
-import 'dart:io' show Platform;
+import 'dart:io'
+    show HandshakeException, HttpException, Platform, SocketException, TlsException;
 import 'dart:math' as math;
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
@@ -9,6 +10,7 @@ import 'package:http/http.dart' as http;
 import '../audio/track_model.dart';
 import 'itunes_music_service.dart';
 import 'netease_music_service.dart';
+import 'lx_script_runner.dart';
 import 'lx_script_sandbox.dart';
 import 'lx_source_model.dart';
 
@@ -234,10 +236,43 @@ class OnlineMusicService {
   static final LinkedHashMap<String, ({String mid, String mediaMid})>
       _qqMidCache = LinkedHashMap();
   static final LinkedHashMap<String, String> _qqMediaMidByMid = LinkedHashMap();
-  static final LinkedHashMap<String, String> _miguIdCache = LinkedHashMap();
+  static final LinkedHashMap<String, ({String copyrightId, String contentId, String songId})>
+      _miguIdCache = LinkedHashMap();
+  static final LinkedHashMap<String, ({String copyrightId, String contentId, String songId})>
+      _miguMetaById = LinkedHashMap();
+  static final LinkedHashMap<String, bool> _lastResolveConfirmedUnplayable =
+      LinkedHashMap();
   static const int _platformIdCacheLimit = 120;
 
   static final _SourceCircuitBreaker _circuitBreaker = _SourceCircuitBreaker();
+
+  /// 最近一次 [resolveAudioStream] 是否已确认网络连通且全网业务侧无可用音频流（防断网波动误删日推）
+  static bool isLastResolveConfirmedUnplayable(String trackId) {
+    final cleanId = trackId.trim();
+    if (cleanId.isEmpty) return false;
+    return _lastResolveConfirmedUnplayable[cleanId] ?? false;
+  }
+
+  /// 对外暴露严格传输层/超时异常识别器，供播放层区分真实断网抖动与业务层无流异常（绝不把业务 Exception 误判为断网）
+  static bool isNetworkOrTimeoutError(Object error) {
+    if (error is DioException) {
+      if (error.type == DioExceptionType.cancel) return false;
+      if (error.type == DioExceptionType.connectionTimeout ||
+          error.type == DioExceptionType.sendTimeout ||
+          error.type == DioExceptionType.receiveTimeout ||
+          error.type == DioExceptionType.connectionError) {
+        return true;
+      }
+      final status = error.response?.statusCode ?? 0;
+      return status == 0 || status >= 500;
+    }
+    return error is SocketException ||
+        error is TimeoutException ||
+        error is HandshakeException ||
+        error is TlsException ||
+        error is HttpException ||
+        error is http.ClientException;
+  }
 
   /// 清空直链缓存、歌词缓存并重置数据源熔断状态（测试隔离或用户切源时调用）
   static void clearUrlCache() {
@@ -246,6 +281,8 @@ class OnlineMusicService {
     _qqMidCache.clear();
     _qqMediaMidByMid.clear();
     _miguIdCache.clear();
+    _miguMetaById.clear();
+    _lastResolveConfirmedUnplayable.clear();
     _circuitBreaker.reset();
   }
 
@@ -417,12 +454,14 @@ class OnlineMusicService {
   static int _trackAvailabilityScore(Track track) {
     if (track.source == 'netease-unlicensed') return 0;
     if (track.isPreview || track.source == 'itunes-preview') return 1;
-    if (track.source == 'netease-vip') return 2;
+    if (track.source == 'netease-vip' || track.source == 'migu-vip') return 2;
     return 3;
   }
 
   static bool _isNeteaseRestrictedSource(String source) =>
-      source == 'netease-unlicensed' || source == 'netease-vip';
+      source == 'netease-unlicensed' ||
+      source == 'netease-vip' ||
+      source == 'migu-vip';
 
   /// 当前是否具备跨平台补盲或落雪自定义脚本换源播放能力
   static bool canAttemptCrossSourcePlayback() {
@@ -441,22 +480,24 @@ class OnlineMusicService {
   }
 
   static final RegExp _nonMainstreamTrackPattern = RegExp(
-    r'(\binst\b|\binstrumental\b|伴奏|消音版|铃声|试听版|片段)',
+    r'(\binst\b|\binstrumental\b|伴奏|消音版|铃声|试听版|片段|咚鼓版|加速版|降调版|\bdj\s*版|[\(（【\[]\s*dj|\bdj[^\(（【\[\)）】\]]{0,12}版)',
     caseSensitive: false,
   );
 
-  /// 判断曲目是否允许进入推荐与榜单池（支持 VIP 与跨源补盲，过滤 30s 试听/伴奏/超短碎片）
+  /// 判断曲目是否允许进入推荐与榜单池（放行 VIP 热门整曲，剔除下架灰歌、全加密咪咕独家 VIP、30s 试听、伴奏/DJ 噪点与超短碎片）
   static bool isRecommendableTrack(Track track) {
     final trimmedTitle = track.title.trim();
     if (trimmedTitle.isEmpty) return false;
     if (track.isPreview || track.source == 'itunes-preview') return false;
+    if (track.source == 'netease-unlicensed' || track.source == 'migu-vip') {
+      return false;
+    }
     if (track.duration > Duration.zero &&
         track.duration < const Duration(seconds: 45)) {
       return false;
     }
     if (_nonMainstreamTrackPattern.hasMatch(trimmedTitle)) return false;
-    return track.source != 'netease-unlicensed' ||
-        canAttemptCrossSourcePlayback();
+    return true;
   }
 
   static final RegExp _versionKeywordPattern = RegExp(
@@ -668,6 +709,8 @@ class OnlineMusicService {
         score -= 50;
       } else if (t.source == 'itunes-preview' || t.isPreview) {
         score -= 35;
+      } else if (t.source == 'migu-vip') {
+        score -= 12;
       } else if (t.source == 'netease-vip') {
         score -= 10;
       } else {
@@ -1077,6 +1120,269 @@ class OnlineMusicService {
     return Duration.zero;
   }
 
+  static bool _isMiguVipOnlyItem(Map item) {
+    final newRates = item['newRateFormats'];
+    if (newRates is List && newRates.isNotEmpty) {
+      var hasAnyFormat = false;
+      var hasFreeFormat = false;
+      for (final fmt in newRates) {
+        if (fmt is! Map) continue;
+        hasAnyFormat = true;
+        final tags = fmt['showTagNew'];
+        if (tags is List) {
+          final isVipTagged = tags.any(
+            (t) => t.toString().trim().toLowerCase().contains('vip'),
+          );
+          if (!isVipTagged) {
+            hasFreeFormat = true;
+            break;
+          }
+        } else {
+          // 未携带 showTagNew 字段时视为默认不限制
+          hasFreeFormat = true;
+          break;
+        }
+      }
+      if (hasAnyFormat && !hasFreeFormat) return true;
+    }
+    return false;
+  }
+
+  static void _cacheMiguTrackMeta({
+    required String title,
+    required String artist,
+    required String copyrightId,
+    required String contentId,
+    required String songId,
+  }) {
+    final cid = copyrightId.trim();
+    final content = contentId.trim();
+    final sid = songId.trim();
+    if (cid.isEmpty && content.isEmpty && sid.isEmpty) return;
+    final meta = (
+      copyrightId: cid.isNotEmpty ? cid : (content.isNotEmpty ? content : sid),
+      contentId: content,
+      songId: sid,
+    );
+    final firstArtist = artist.split(RegExp(r'[/,&、·]')).first.trim();
+    if (title.trim().isNotEmpty) {
+      final miguKey =
+          '${title.trim().toLowerCase()}|${firstArtist.toLowerCase()}';
+      _putPlatformLru(_miguIdCache, miguKey, meta);
+    }
+    if (cid.isNotEmpty) _putPlatformLru(_miguMetaById, cid, meta);
+    if (content.isNotEmpty) _putPlatformLru(_miguMetaById, content, meta);
+    if (sid.isNotEmpty) _putPlatformLru(_miguMetaById, sid, meta);
+  }
+
+  static Future<({String copyrightId, String contentId, String songId})?>
+      _fetchMiguTrackMetaByCopyrightId(
+    String rawId, {
+    String title = '',
+    String artist = '',
+    CancelToken? cancelToken,
+    bool rethrowTransportError = false,
+  }) async {
+    final cleanId = rawId.trim();
+    if (cleanId.isEmpty || (cancelToken?.isCancelled ?? false)) return null;
+    final existing = _miguMetaById[cleanId];
+    if (existing != null && existing.contentId.isNotEmpty) {
+      return existing;
+    }
+    if (isRunningInTest &&
+        !_effectiveMiguSearchEnabled &&
+        identical(_dio, _defaultDio)) {
+      return existing;
+    }
+    try {
+      final infoUri =
+          'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/resourceinfo.do?copyrightId=${Uri.encodeComponent(cleanId)}&resourceType=2';
+      final resp = await _dio.get<dynamic>(
+        infoUri,
+        cancelToken: cancelToken,
+        options: Options(
+          headers: const {'channel': '0146951'},
+          receiveTimeout: const Duration(milliseconds: 3000),
+        ),
+      );
+      final raw = _decodeJsonMap(resp.data);
+      final resources = raw?['resource'] as List?;
+      final first = (resources != null &&
+              resources.isNotEmpty &&
+              resources.first is Map)
+          ? resources.first as Map
+          : null;
+      if (first != null) {
+        final cid = (first['copyrightId'] ?? cleanId).toString().trim();
+        final contentId = (first['contentId'] ?? '').toString().trim();
+        final songId = (first['songId'] ?? '').toString().trim();
+        if (cid.isNotEmpty || contentId.isNotEmpty || songId.isNotEmpty) {
+          _cacheMiguTrackMeta(
+            title: title.isNotEmpty
+                ? title
+                : (first['songName']?.toString() ?? ''),
+            artist: artist.isNotEmpty
+                ? artist
+                : (first['singer']?.toString() ?? ''),
+            copyrightId: cid,
+            contentId: contentId,
+            songId: songId,
+          );
+          return _miguMetaById[cid.isNotEmpty ? cid : cleanId];
+        }
+      }
+    } catch (e) {
+      if (rethrowTransportError && _isNetworkOrTimeoutFailure(e)) {
+        rethrow;
+      }
+    }
+    return existing;
+  }
+
+  /// 统一解析咪咕三元组（有明确 `mg_<cid>` 时优先按 ID 精准命中/反查，避免 `title|artist` 串台与不完整条目短路）
+  static Future<({String copyrightId, String contentId, String songId})?>
+      _resolveMiguTrackMeta({
+    String? rawMiguId,
+    required String cleanTitle,
+    required String cleanArtist,
+    CancelToken? cancelToken,
+    bool rethrowTransportError = false,
+  }) async {
+    final cleanId = (rawMiguId ?? '').trim();
+    if (cleanId.isNotEmpty) {
+      final byId = _miguMetaById[cleanId];
+      if (byId != null && byId.contentId.isNotEmpty) {
+        return byId;
+      }
+      final fetched = await _fetchMiguTrackMetaByCopyrightId(
+        cleanId,
+        title: cleanTitle,
+        artist: cleanArtist,
+        cancelToken: cancelToken,
+        rethrowTransportError: rethrowTransportError,
+      );
+      if (fetched != null) return fetched;
+      return byId;
+    }
+    final firstArtist = cleanArtist.split(RegExp(r'[/,&、·]')).first.trim();
+    final cacheKey = '${cleanTitle.toLowerCase()}|${firstArtist.toLowerCase()}';
+    return _miguIdCache[cacheKey];
+  }
+
+  static Future<ResolvedAudioStream?> _resolveMiguDirectStream({
+    required String copyrightId,
+    required String contentId,
+    CancelToken? cancelToken,
+  }) async {
+    final cid = copyrightId.trim();
+    final content = contentId.trim();
+    if (cid.isEmpty || content.isEmpty || (cancelToken?.isCancelled ?? false)) {
+      return null;
+    }
+    final directUri =
+        'https://c.musicapp.migu.cn/MIGUM2.0/v1.0/content/sub/listenSong.do?toneFlag=PQ&netType=00&userId=15548614588710179085069&ua=Android_migu&version=5.1&copyrightId=${Uri.encodeComponent(cid)}&contentId=${Uri.encodeComponent(content)}&resourceType=2&channel=0';
+    final baseUri = Uri.parse(directUri);
+    const miguHeaders = {'User-Agent': _desktopUa, 'channel': '0146951'};
+
+    String resolvedCandidate = '';
+    try {
+      final resp = await _dio.get<ResponseBody>(
+        directUri,
+        cancelToken: cancelToken,
+        options: Options(
+          responseType: ResponseType.stream,
+          followRedirects: false,
+          validateStatus: (s) => s != null && s < 400,
+          headers: const {
+            ...miguHeaders,
+            'Range': 'bytes=0-1023',
+          },
+          receiveTimeout: const Duration(milliseconds: 3500),
+        ),
+      );
+      final body = resp.data;
+      if (cancelToken?.isCancelled ?? false) {
+        if (body != null) {
+          final sub = body.stream.listen((_) {});
+          unawaited(sub.cancel().catchError((_) {}));
+        }
+        return null;
+      }
+      final status = resp.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        if (body != null) {
+          final sub = body.stream.listen((_) {});
+          unawaited(sub.cancel().catchError((_) {}));
+        }
+        final rawLoc = (resp.headers.value('location') ?? '').trim();
+        if (rawLoc.isNotEmpty) {
+          final resolvedUri = baseUri.resolve(rawLoc);
+          try {
+            LxScriptRunner.validateExternalUrl(resolvedUri.toString());
+            resolvedCandidate = upgradeToSecureUrl(resolvedUri.toString());
+          } catch (_) {
+            // 拒绝指向私网/回环或非法 scheme 的 SSRF 重定向目标
+            resolvedCandidate = '';
+          }
+        }
+      } else if (status == 200 || status == 206) {
+        final ct = (resp.headers.value(Headers.contentTypeHeader) ?? '')
+            .toLowerCase();
+        final isJsonOrText = ct.contains('json') ||
+            ct.contains('text/') ||
+            ct.contains('html');
+        List<int> bytes = const <int>[];
+        if (body != null) {
+          if (isJsonOrText) {
+            final sub = body.stream.listen((_) {});
+            unawaited(sub.cancel().catchError((_) {}));
+          } else {
+            bytes = await _collectMagicPrefix(body.stream);
+          }
+        }
+        if (!isJsonOrText &&
+            (ct.contains('audio/') ||
+                ct.contains('octet-stream') ||
+                inspectAudioMagicBytes(bytes, contentType: ct).isValid)) {
+          resolvedCandidate = directUri;
+        }
+      } else if (body != null) {
+        final sub = body.stream.listen((_) {});
+        unawaited(sub.cancel().catchError((_) {}));
+      }
+    } catch (e) {
+      if (_isNetworkOrTimeoutFailure(e)) {
+        rethrow;
+      }
+      return null;
+    }
+
+    if (resolvedCandidate.isEmpty || isPoisonedAudioUrl(resolvedCandidate)) {
+      return null;
+    }
+
+    final probe = await probeAudioStreamMagic(
+      resolvedCandidate,
+      headers: miguHeaders,
+      cancelToken: cancelToken,
+      fallbackQuality: AudioQuality.k128k,
+    );
+    if ((cancelToken?.isCancelled ?? false) || !probe.isValid) return null;
+    final landedUrl = upgradeToSecureUrl(probe.resolvedUrl ?? resolvedCandidate);
+    if (landedUrl.isEmpty || isPoisonedAudioUrl(landedUrl)) return null;
+    try {
+      LxScriptRunner.validateExternalUrl(landedUrl);
+    } catch (_) {
+      return null;
+    }
+    return ResolvedAudioStream(
+      url: landedUrl,
+      actualSource: 'migu-online',
+      actualQuality: probe.detectedQuality ?? AudioQuality.k128k,
+      headers: const {'User-Agent': _desktopUa},
+    );
+  }
+
   static Future<List<Track>> _searchMiguTracks(
     String cleanQuery, {
     required int limit,
@@ -1104,10 +1410,12 @@ class OnlineMusicService {
       final results = <Track>[];
       for (final item in songs) {
         if (item is! Map) continue;
-        final cid =
-            (item['copyrightId'] ?? item['contentId'] ?? item['id'] ?? '')
-                .toString()
-                .trim();
+        final rawCopyrightId = (item['copyrightId'] ?? '').toString().trim();
+        final rawContentId = (item['contentId'] ?? '').toString().trim();
+        final rawSongId = (item['id'] ?? '').toString().trim();
+        final cid = rawCopyrightId.isNotEmpty
+            ? rawCopyrightId
+            : (rawContentId.isNotEmpty ? rawContentId : rawSongId);
         if (cid.isEmpty) continue;
 
         final cleanedTitle = _stripHtmlTags(item['name']?.toString() ?? '');
@@ -1165,9 +1473,15 @@ class OnlineMusicService {
             ? upgradeToSecureUrl(rawImg)
             : NeteaseMusicService.fallbackCoverFor(title, artist);
 
-        final firstArtist = artist.split(RegExp(r'[/,&、·]')).first.trim();
-        final miguKey = '${title.toLowerCase()}|${firstArtist.toLowerCase()}';
-        _putPlatformLru(_miguIdCache, miguKey, cid);
+        _cacheMiguTrackMeta(
+          title: title,
+          artist: artist,
+          copyrightId: cid,
+          contentId: rawContentId,
+          songId: rawSongId,
+        );
+
+        final isVipOnly = _isMiguVipOnlyItem(item);
 
         results.add(Track(
           id: 'mg_$cid',
@@ -1176,7 +1490,7 @@ class OnlineMusicService {
           album: album,
           coverUrl: coverUrl,
           duration: _parseMiguDuration(item),
-          source: 'migu-online',
+          source: isVipOnly ? 'migu-vip' : 'migu-online',
           audioUrl: null,
           lyrics: const [],
         ));
@@ -2498,6 +2812,9 @@ class OnlineMusicService {
     final cacheKey = idPart.isNotEmpty
         ? '$idPart::$cleanTitle::$cleanArtist::${reqQuality.value}'
         : '$cleanTitle::$cleanArtist::${reqQuality.value}';
+    if (idPart.isNotEmpty) {
+      _lastResolveConfirmedUnplayable.remove(idPart);
+    }
 
     if (!forceRefresh && !hasExclusions) {
       final cached = _streamCache.get(cacheKey);
@@ -2507,6 +2824,8 @@ class OnlineMusicService {
         return cached;
       }
     }
+
+    bool sawConfirmedServerReachable = false;
 
     ResolvedAudioStream? fallbackDefaultStream;
     ResolvedAudioStream? fallbackTrial;
@@ -2626,8 +2945,9 @@ class OnlineMusicService {
             reqQuality,
             cancelToken: raceCancel,
           );
-          _circuitBreaker.recordSuccess('kuwo');
           if (kwDirect != null && kwDirect.url.isNotEmpty) {
+            sawConfirmedServerReachable = true;
+            _circuitBreaker.recordSuccess('kuwo');
             return kwDirect;
           }
         }
@@ -2644,6 +2964,7 @@ class OnlineMusicService {
               receiveTimeout: const Duration(milliseconds: 2200),
             ),
           );
+          sawConfirmedServerReachable = true;
           _circuitBreaker.recordSuccess('kuwo');
           if (resp.statusCode == 200 && resp.data != null) {
             final data = jsonDecode(utf8.decode(resp.data!));
@@ -2707,6 +3028,7 @@ class OnlineMusicService {
               track.duration > Duration.zero ? track.duration : null,
           cancelToken: raceCancel,
         );
+        sawConfirmedServerReachable = true;
         _circuitBreaker.recordSuccess('kugou');
         return stream;
       } catch (e) {
@@ -2773,17 +3095,51 @@ class OnlineMusicService {
       try {
         // 1. 优先尝试曲目自身所属平台 ID
         if (primaryMid.isNotEmpty) {
-          final primaryExtra = primaryPlatform == LxPlatformId.tx
-              ? <String, dynamic>{
-                  'strMediaMid': _qqMediaMidByMid[primaryMid] ?? primaryMid,
-                }
-              : null;
-          final primaryRes = await tryPlatformTarget(
-            primaryPlatform,
-            primaryMid,
-            extra: primaryExtra,
-          );
-          if (primaryRes != null) return primaryRes;
+          if (primaryPlatform == LxPlatformId.mg) {
+            final mgMeta = await _resolveMiguTrackMeta(
+              rawMiguId: primaryMid,
+              cleanTitle: cleanTitle,
+              cleanArtist: cleanArtist,
+              cancelToken: raceCancel,
+            );
+            final cid = (mgMeta?.copyrightId.isNotEmpty ?? false)
+                ? mgMeta!.copyrightId
+                : primaryMid;
+            final contentId = mgMeta?.contentId ?? '';
+            final songId = mgMeta?.songId ?? '';
+            final mgExtra = <String, dynamic>{
+              'copyrightId': cid,
+              if (contentId.isNotEmpty) 'contentId': contentId,
+              if (songId.isNotEmpty) 'songId': songId,
+            };
+            // 星海等落雪脚本对咪咕认 contentId / songId（传 copyrightId 会 404）
+            final mgMidOrder = <String>{
+              if (contentId.isNotEmpty) contentId,
+              if (songId.isNotEmpty) songId,
+              primaryMid,
+            }.toList();
+            for (final candMid in mgMidOrder) {
+              if (raceCancel.isCancelled) return null;
+              final mgRes = await tryPlatformTarget(
+                LxPlatformId.mg,
+                candMid,
+                extra: mgExtra,
+              );
+              if (mgRes != null) return mgRes;
+            }
+          } else {
+            final primaryExtra = primaryPlatform == LxPlatformId.tx
+                ? <String, dynamic>{
+                    'strMediaMid': _qqMediaMidByMid[primaryMid] ?? primaryMid,
+                  }
+                : null;
+            final primaryRes = await tryPlatformTarget(
+              primaryPlatform,
+              primaryMid,
+              extra: primaryExtra,
+            );
+            if (primaryRes != null) return primaryRes;
+          }
         }
 
         // 2. 跨平台自动补盲：当原平台（如网易云无版权曲目）在落雪源池未命中时，
@@ -2848,6 +3204,13 @@ class OnlineMusicService {
                 quality: NeteaseMusicService.neteaseQualityFor(reqQuality),
               )
               .timeout(const Duration(seconds: 3));
+          final isNeteaseTransportErr = !res.isPlayable &&
+              (res.reason?.startsWith('在线取流请求失败') ?? false);
+          if (isNeteaseTransportErr) {
+            _circuitBreaker.recordFailure('netease');
+            return null;
+          }
+          sawConfirmedServerReachable = true;
           _circuitBreaker.recordSuccess('netease');
           if (raceCancel.isCancelled) return null;
           if (res.isPlayable &&
@@ -2883,6 +3246,7 @@ class OnlineMusicService {
         final neTracks = await neteaseService
             .search(candidateQueries.first, limit: 3)
             .timeout(const Duration(milliseconds: 2200));
+        sawConfirmedServerReachable = true;
         _circuitBreaker.recordSuccess('netease');
         ResolvedAudioStream? trial;
         for (final nt in neTracks) {
@@ -2946,6 +3310,43 @@ class OnlineMusicService {
       return null;
     }
 
+    Future<ResolvedAudioStream?> tryMiguRace() async {
+      if (!_effectiveMiguSearchEnabled ||
+          _isSourceExcluded(excluded, const ['migu', 'migu-online', 'mg']) ||
+          _circuitBreaker.isOpen('migu_stream') ||
+          raceCancel.isCancelled) {
+        return null;
+      }
+      try {
+        final rawCid = idPart.startsWith('mg_') ? idPart.substring(3).trim() : '';
+        final meta = await _resolveMiguTrackMeta(
+          rawMiguId: rawCid,
+          cleanTitle: cleanTitle,
+          cleanArtist: cleanArtist,
+          cancelToken: raceCancel,
+          rethrowTransportError: true,
+        );
+        if (meta == null ||
+            meta.copyrightId.isEmpty ||
+            meta.contentId.isEmpty) {
+          return null;
+        }
+        final stream = await _resolveMiguDirectStream(
+          copyrightId: meta.copyrightId,
+          contentId: meta.contentId,
+          cancelToken: raceCancel,
+        );
+        sawConfirmedServerReachable = true;
+        _circuitBreaker.recordSuccess('migu_stream');
+        return stream;
+      } catch (e) {
+        if (_isNetworkOrTimeoutFailure(e)) {
+          _circuitBreaker.recordFailure('migu_stream');
+        }
+      }
+      return null;
+    }
+
     final ResolvedAudioStream? racedStream;
     try {
       racedStream = await _raceWithPrimaryPreference(
@@ -2954,6 +3355,7 @@ class OnlineMusicService {
           tryKuwoRace,
           tryKugouRace,
           tryNeteaseRace,
+          tryMiguRace,
         ],
         requestedQuality: reqQuality,
         raceCancel: raceCancel,
@@ -3001,6 +3403,7 @@ class OnlineMusicService {
         final itunesTracks = await itunesService
             .search(q, limit: 3)
             .timeout(const Duration(seconds: 3));
+        sawConfirmedServerReachable = true;
         _circuitBreaker.recordSuccess('itunes');
         if (cancelToken?.isCancelled ?? false) return null;
         for (final it in itunesTracks) {
@@ -3035,6 +3438,13 @@ class OnlineMusicService {
       }
     }
 
+    if (idPart.isNotEmpty) {
+      _putPlatformLru(
+        _lastResolveConfirmedUnplayable,
+        idPart,
+        sawConfirmedServerReachable,
+      );
+    }
     return null;
   }
 
@@ -3255,32 +3665,49 @@ class OnlineMusicService {
       try {
         final engine = LxSourceEngine.instance;
         final prefQuality = engine.preferredQuality;
-        if (engine.hasActiveLxScriptDriver) {
-          final mgCid = await _lookupMiguCopyrightId(
-            cleanTitle,
-            cleanArtist,
+        final mgMeta = await _lookupMiguTrackMeta(
+          cleanTitle,
+          cleanArtist,
+          trackId: trackId,
+          cancelToken: cancelToken,
+        );
+        if (engine.hasActiveLxScriptDriver && mgMeta != null) {
+          final preferredMid = mgMeta.contentId.isNotEmpty
+              ? mgMeta.contentId
+              : (mgMeta.songId.isNotEmpty ? mgMeta.songId : mgMeta.copyrightId);
+          final lxSong = LxSongInfo(
+            id: 'mg_${mgMeta.copyrightId}',
+            songMid: preferredMid,
+            title: cleanTitle,
+            artist: cleanArtist,
+            album: '',
+            source: LxPlatformId.mg,
+            duration: Duration.zero,
+            extra: {
+              'copyrightId': mgMeta.copyrightId,
+              if (mgMeta.contentId.isNotEmpty) 'contentId': mgMeta.contentId,
+              if (mgMeta.songId.isNotEmpty) 'songId': mgMeta.songId,
+            },
+          );
+          final viaScript = await _resolveViaLxScriptDrivers(
+            lxSong: lxSong,
+            requestedQuality: prefQuality,
+            drivers: _orderedAvailableScriptDrivers(engine),
+            actualSourceOverride: 'migu-online',
             cancelToken: cancelToken,
           );
-          if (mgCid != null && mgCid.isNotEmpty) {
-            final lxSong = LxSongInfo(
-              id: 'mg_$mgCid',
-              songMid: mgCid,
-              title: cleanTitle,
-              artist: cleanArtist,
-              album: '',
-              source: LxPlatformId.mg,
-              duration: Duration.zero,
-              extra: {'copyrightId': mgCid},
-            );
-            final viaScript = await _resolveViaLxScriptDrivers(
-              lxSong: lxSong,
-              requestedQuality: prefQuality,
-              drivers: _orderedAvailableScriptDrivers(engine),
-              actualSourceOverride: 'migu-online',
-              cancelToken: cancelToken,
-            );
-            if (viaScript != null) return viaScript;
-          }
+          if (viaScript != null) return viaScript;
+        }
+        if (mgMeta != null &&
+            mgMeta.copyrightId.isNotEmpty &&
+            mgMeta.contentId.isNotEmpty &&
+            _effectiveMiguSearchEnabled) {
+          final directStream = await _resolveMiguDirectStream(
+            copyrightId: mgMeta.copyrightId,
+            contentId: mgMeta.contentId,
+            cancelToken: cancelToken,
+          );
+          if (directStream != null) return directStream;
         }
         final lxSong = LxSongInfo(
           id: trackId ?? 'mg_${cleanTitle.hashCode}',
@@ -3413,8 +3840,33 @@ class OnlineMusicService {
             extra: null,
           ));
         } else if (trackId != null && trackId.startsWith('mg_')) {
-          final cid = trackId.replaceFirst('mg_', '');
-          targets.add((platform: 'mg', mid: cid, extra: {'copyrightId': cid}));
+          final rawCid = trackId.replaceFirst('mg_', '').trim();
+          final mgMeta = await _resolveMiguTrackMeta(
+            rawMiguId: rawCid,
+            cleanTitle: cleanTitle,
+            cleanArtist: cleanArtist,
+            cancelToken: cancelToken,
+          );
+          final cid = (mgMeta?.copyrightId.isNotEmpty ?? false)
+              ? mgMeta!.copyrightId
+              : rawCid;
+          final contentId = mgMeta?.contentId ?? '';
+          final songId = mgMeta?.songId ?? '';
+          final mgExtra = <String, dynamic>{
+            'copyrightId': cid,
+            if (contentId.isNotEmpty) 'contentId': contentId,
+            if (songId.isNotEmpty) 'songId': songId,
+          };
+          final mgMidOrder = <String>{
+            if (contentId.isNotEmpty) contentId,
+            if (songId.isNotEmpty) songId,
+            rawCid,
+          }.toList();
+          for (final candMid in mgMidOrder) {
+            if (candMid.isNotEmpty) {
+              targets.add((platform: 'mg', mid: candMid, extra: mgExtra));
+            }
+          }
         }
 
         // 先尝试歌曲自身携带的真实平台 ID，不命中再按 QQ -> 酷我 -> 网易依次解析真实曲目 ID
@@ -3878,12 +4330,26 @@ class OnlineMusicService {
     return null;
   }
 
-  /// 免签搜索咪咕音乐真实 `copyrightId`（带 120 条 LRU 内存缓存）
-  static Future<String?> _lookupMiguCopyrightId(
+  /// 免签搜索咪咕音乐真实三元组 `(copyrightId, contentId, songId)`（带 120 条 LRU 内存缓存）
+  static Future<({String copyrightId, String contentId, String songId})?>
+      _lookupMiguTrackMeta(
     String title,
     String artist, {
+    String? trackId,
     CancelToken? cancelToken,
   }) async {
+    final cleanId = (trackId ?? '').trim();
+    if (cleanId.startsWith('mg_')) {
+      final rawCid = cleanId.substring(3).trim();
+      final byId = await _fetchMiguTrackMetaByCopyrightId(
+        rawCid,
+        title: title,
+        artist: artist,
+        cancelToken: cancelToken,
+      );
+      if (byId != null) return byId;
+    }
+
     final cleanTitle = title.trim();
     if (cleanTitle.isEmpty || (cancelToken?.isCancelled ?? false)) return null;
     final firstArtist = artist.split(RegExp(r'[/,&、·]')).first.trim();
@@ -3927,9 +4393,17 @@ class OnlineMusicService {
               continue;
             }
             final cid = (item['copyrightId'] ?? item['contentId'] ?? '').toString().trim();
-            if (cid.isNotEmpty) {
-              _putPlatformLru(_miguIdCache, cacheKey, cid);
-              return cid;
+            final contentId = (item['contentId'] ?? '').toString().trim();
+            final songId = (item['id'] ?? '').toString().trim();
+            if (cid.isNotEmpty || contentId.isNotEmpty || songId.isNotEmpty) {
+              _cacheMiguTrackMeta(
+                title: cleanTitle,
+                artist: artist,
+                copyrightId: cid,
+                contentId: contentId,
+                songId: songId,
+              );
+              return _miguIdCache[cacheKey];
             }
           }
         }
@@ -5181,7 +5655,7 @@ class OnlineMusicService {
       final cacheKey = '${cleanTitle.toLowerCase()}|${firstArtist.toLowerCase()}';
       final mgCid = trackId.startsWith('mg_')
           ? trackId.substring(3).trim()
-          : (_miguIdCache[cacheKey] ?? '');
+          : (_miguIdCache[cacheKey]?.copyrightId ?? '');
       if (mgCid.isEmpty) return const [];
 
       try {

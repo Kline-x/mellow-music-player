@@ -354,7 +354,8 @@ private final class DspParameterHub {
             }
         }
         let hasActiveEq = enabled && (mask != 0 || bassBoost >= 0.01 || spatializer >= 0.01)
-        let speakerProtection = isSpeakerOutput
+        let hasLowFreqBoost = enabled && (bassBoost >= 0.01 || bandGainsDb[0] > 0.5 || bandGainsDb[1] > 0.5 || bandGainsDb[2] > 0.5)
+        let speakerProtection = isSpeakerOutput && hasLowFreqBoost
 
         if !speakerProtection && !hasActiveEq {
             s.isBypassed = true
@@ -422,13 +423,13 @@ private final class DspParameterHub {
 
             let spatial = spatializer >= 0.01 ? spatializer : 0.0
             if spatial > 0.0 {
-                if speakerProtection {
-                    // iOS 外放时彻底禁用反相 M/S 扩宽，仅保留 <= +1.2 dB 6500Hz 柔和空气感
+                if isSpeakerOutput {
+                    // iOS 外放时彻底禁用反相 M/S 扩宽，仅保留 <= +0.8 dB 6500Hz 柔和空气感
                     s.useSpatialMs = false
                     s.midGain = 1.0
                     s.stereoWidth = 1.0
                     if 6500.0 < nyquistSafeLimit {
-                        let airDb = spatial * 1.2
+                        let airDb = spatial * 0.8
                         s.hasAirShelf = true
                         s.airCoeffs = BiquadCoeffs.highShelf(frequency: 6500.0, sampleRate: sr, gainDb: airDb)
                         activeStages.append(s.airCoeffs)
@@ -491,8 +492,12 @@ private final class DspParameterHub {
 }
 
 private final class TapDspContext {
-    private static let limiterCeiling: Double = 0.89125
-    private static let limiterReleaseTauSec: Double = 0.065
+    private static let limiterCeiling: Double = 0.966
+    private static let limiterHardSafety: Double = 0.995
+    private static let limiterLookaheadSec: Double = 0.005
+    private static let limiterAttackTauSec: Double = 0.0018
+    private static let limiterReleaseTauSec: Double = 0.100
+    private static let maxLookaheadFrames: Int = 2048
     private static let wetRampDurationSec: Double = 0.010
 
     let hub: DspParameterHub
@@ -514,8 +519,30 @@ private final class TapDspContext {
     var leftChain = ChannelDspChain()
     var rightChain = ChannelDspChain()
 
+    // 5ms 前瞻平滑峰值限幅器环形延迟线与 O(1) 单调双端队列（预分配零实时内存申请）
+    private var laDelayL: UnsafeMutablePointer<Double>
+    private var laDelayR: UnsafeMutablePointer<Double>
+    private var laDequeIdx: UnsafeMutablePointer<Int64>
+    private var laDequeVal: UnsafeMutablePointer<Double>
+    private var laLength: Int = 220
+    private var laConfiguredRate: Double = 44100.0
+    private var laWritePos: Int = 0
+    private var laSampleIndex: Int64 = 0
+    private var laFilledFrames: Int = 0
+    private var laDqHead: Int = 0
+    private var laDqTail: Int = 0
+    private var laDqSize: Int = 0
+
     init(hub: DspParameterHub) {
         self.hub = hub
+        self.laDelayL = UnsafeMutablePointer<Double>.allocate(capacity: Self.maxLookaheadFrames)
+        self.laDelayR = UnsafeMutablePointer<Double>.allocate(capacity: Self.maxLookaheadFrames)
+        self.laDequeIdx = UnsafeMutablePointer<Int64>.allocate(capacity: Self.maxLookaheadFrames)
+        self.laDequeVal = UnsafeMutablePointer<Double>.allocate(capacity: Self.maxLookaheadFrames)
+        self.laDelayL.initialize(repeating: 0.0, count: Self.maxLookaheadFrames)
+        self.laDelayR.initialize(repeating: 0.0, count: Self.maxLookaheadFrames)
+        self.laDequeIdx.initialize(repeating: 0, count: Self.maxLookaheadFrames)
+        self.laDequeVal.initialize(repeating: 0.0, count: Self.maxLookaheadFrames)
         self.localSnapshot = hub.copyCurrentSnapshot()
         self.wetMix = localSnapshot.isBypassed ? 0.0 : 1.0
         self.smoothStereoWidth = localSnapshot.stereoWidth
@@ -523,12 +550,35 @@ private final class TapDspContext {
         self.smoothPreamp = localSnapshot.preampLinear
         self.wasBypassed = localSnapshot.isBypassed
         self.prevActiveSnapshot = localSnapshot.isBypassed ? nil : localSnapshot
+        resetLookaheadLimiter(sampleRate: self.sampleRate)
+    }
+
+    deinit {
+        laDelayL.deallocate()
+        laDelayR.deallocate()
+        laDequeIdx.deallocate()
+        laDequeVal.deallocate()
+    }
+
+    private func resetLookaheadLimiter(sampleRate sr: Double, prefilled: Bool = false) {
+        let safeSr = max(8000.0, min(384000.0, sr))
+        laConfiguredRate = safeSr
+        laLength = max(32, min(Self.maxLookaheadFrames - 2, Int(safeSr * Self.limiterLookaheadSec)))
+        laDelayL.update(repeating: 0.0, count: Self.maxLookaheadFrames)
+        laDelayR.update(repeating: 0.0, count: Self.maxLookaheadFrames)
+        laWritePos = 0
+        laSampleIndex = 0
+        laFilledFrames = prefilled ? laLength : 0
+        laDqHead = 0
+        laDqTail = 0
+        laDqSize = 0
+        limiterGain = 1.0
     }
 
     func resetStates() {
         leftChain.reset()
         rightChain.reset()
-        limiterGain = 1.0
+        resetLookaheadLimiter(sampleRate: sampleRate)
         isFirstProcessAfterReset = true
         wasBypassed = true
         wetMix = 0.0
@@ -579,10 +629,34 @@ private final class TapDspContext {
     }
 
     @inline(__always)
-    private func updateLimiterGain(peak: Double, releaseAlpha: Double) -> Double {
-        let desiredGain = (peak > Self.limiterCeiling) ? (Self.limiterCeiling / peak) : 1.0
+    private func pushLookaheadPeak(_ inPeak: Double) -> Double {
+        let cap = Self.maxLookaheadFrames
+        while laDqSize > 0 {
+            let backPos = (laDqTail - 1 + cap) % cap
+            if laDequeVal[backPos] <= inPeak {
+                laDqTail = backPos
+                laDqSize -= 1
+            } else {
+                break
+            }
+        }
+        laDequeIdx[laDqTail] = laSampleIndex
+        laDequeVal[laDqTail] = inPeak
+        laDqTail = (laDqTail + 1) % cap
+        laDqSize += 1
+        let minValidIdx = laSampleIndex - Int64(laLength)
+        while laDqSize > 0 && laDequeIdx[laDqHead] < minValidIdx {
+            laDqHead = (laDqHead + 1) % cap
+            laDqSize -= 1
+        }
+        return laDqSize > 0 ? laDequeVal[laDqHead] : inPeak
+    }
+
+    @inline(__always)
+    private func updateSmoothLimiterGain(windowPeak: Double, attackAlpha: Double, releaseAlpha: Double) -> Double {
+        let desiredGain = (windowPeak > Self.limiterCeiling) ? (Self.limiterCeiling / windowPeak) : 1.0
         if desiredGain < limiterGain {
-            limiterGain = desiredGain
+            limiterGain = desiredGain + attackAlpha * (limiterGain - desiredGain)
         } else if desiredGain > limiterGain {
             limiterGain = desiredGain + releaseAlpha * (limiterGain - desiredGain)
             if desiredGain >= 1.0 && limiterGain > 0.999999 {
@@ -600,9 +674,9 @@ private final class TapDspContext {
         targetMix: Double,
         rampStep: Double,
         paramRampCoeff: Double,
+        attackAlpha: Double,
         releaseAlpha: Double
     ) -> (Float, Float) {
-        wetMix = stepWetMix(wetMix, target: targetMix, step: rampStep)
         smoothStereoWidth += (effSnap.stereoWidth - smoothStereoWidth) * paramRampCoeff
         smoothMidGain += (effSnap.midGain - smoothMidGain) * paramRampCoeff
         smoothPreamp += (effSnap.preampLinear - smoothPreamp) * paramRampCoeff
@@ -620,39 +694,60 @@ private final class TapDspContext {
             eqR = mid - side
         }
 
-        let mixedL = blendDryWetRaw(dryL, wet: eqL, wetMix: wetMix)
-        let mixedR = blendDryWetRaw(dryR, wet: eqR, wetMix: wetMix)
-        let safeL = mixedL.isFinite ? mixedL : 0.0
-        let safeR = mixedR.isFinite ? mixedR : 0.0
-        let peak = max(abs(safeL), abs(safeR))
-        let gain = updateLimiterGain(peak: peak, releaseAlpha: releaseAlpha)
-        return (Float(safeL * gain), Float(safeR * gain))
+        let safeEqL = eqL.isFinite ? eqL : 0.0
+        let safeEqR = eqR.isFinite ? eqR : 0.0
+        let inPeak = max(abs(safeEqL), abs(safeEqR))
+        let windowPeak = pushLookaheadPeak(inPeak)
+        let delayedL = laDelayL[laWritePos]
+        let delayedR = laDelayR[laWritePos]
+        laDelayL[laWritePos] = safeEqL
+        laDelayR[laWritePos] = safeEqR
+        laWritePos += 1
+        if laWritePos >= laLength { laWritePos = 0 }
+        laSampleIndex += 1
+        let gain = updateSmoothLimiterGain(windowPeak: windowPeak, attackAlpha: attackAlpha, releaseAlpha: releaseAlpha)
+        let limitedWetL = max(-Self.limiterHardSafety, min(Self.limiterHardSafety, delayedL * gain))
+        let limitedWetR = max(-Self.limiterHardSafety, min(Self.limiterHardSafety, delayedR * gain))
+
+        if laFilledFrames < laLength {
+            laFilledFrames += 1
+            return (
+                Float(max(-1.0, min(1.0, dryL))),
+                Float(max(-1.0, min(1.0, dryR)))
+            )
+        }
+
+        wetMix = stepWetMix(wetMix, target: targetMix, step: rampStep)
+        if wetMix <= 0.000001 {
+            return (
+                Float(max(-1.0, min(1.0, dryL))),
+                Float(max(-1.0, min(1.0, dryR)))
+            )
+        }
+        let outL = max(-Self.limiterHardSafety, min(Self.limiterHardSafety, blendDryWetRaw(dryL, wet: limitedWetL, wetMix: wetMix)))
+        let outR = max(-Self.limiterHardSafety, min(Self.limiterHardSafety, blendDryWetRaw(dryR, wet: limitedWetR, wetMix: wetMix)))
+        return (Float(outL), Float(outR))
     }
 
     private func applyBypassPeakGuard(
         _ abl: UnsafeMutableAudioBufferListPointer,
-        releaseAlpha: Double,
         frameCount: Int
     ) {
+        // 真正 Bit-Transparent 原声直通：仅净化 NaN/Inf 与极端 >1.0 异常溢出，零削峰零沙沙声
         if isNonInterleaved && abl.count >= 2 && channelCount >= 2 {
             guard let lRaw = abl[0].mData, let rRaw = abl[1].mData else { return }
             let lPtr = lRaw.assumingMemoryBound(to: Float.self)
             let rPtr = rRaw.assumingMemoryBound(to: Float.self)
             for i in 0..<frameCount {
                 let rawL = lPtr[i]
+                if !rawL.isFinite { lPtr[i] = 0.0 }
+                else if rawL > 1.0 { lPtr[i] = 1.0 }
+                else if rawL < -1.0 { lPtr[i] = -1.0 }
+
                 let rawR = rPtr[i]
-                let finL = rawL.isFinite
-                let finR = rawR.isFinite
-                let l = finL ? Double(rawL) : 0.0
-                let r = finR ? Double(rawR) : 0.0
-                let gain = updateLimiterGain(peak: max(abs(l), abs(r)), releaseAlpha: releaseAlpha)
-                if gain < 1.0 {
-                    lPtr[i] = Float(l * gain)
-                    rPtr[i] = Float(r * gain)
-                } else {
-                    if !finL { lPtr[i] = 0.0 }
-                    if !finR { rPtr[i] = 0.0 }
-                }
+                if !rawR.isFinite { rPtr[i] = 0.0 }
+                else if rawR > 1.0 { rPtr[i] = 1.0 }
+                else if rawR < -1.0 { rPtr[i] = -1.0 }
             }
         } else if !isNonInterleaved && abl.count >= 1 && channelCount >= 2 {
             guard let dataRaw = abl[0].mData else { return }
@@ -662,33 +757,23 @@ private final class TapDspContext {
                 let idxL = i * stride
                 let idxR = idxL + 1
                 let rawL = ptr[idxL]
+                if !rawL.isFinite { ptr[idxL] = 0.0 }
+                else if rawL > 1.0 { ptr[idxL] = 1.0 }
+                else if rawL < -1.0 { ptr[idxL] = -1.0 }
+
                 let rawR = ptr[idxR]
-                let finL = rawL.isFinite
-                let finR = rawR.isFinite
-                let l = finL ? Double(rawL) : 0.0
-                let r = finR ? Double(rawR) : 0.0
-                let gain = updateLimiterGain(peak: max(abs(l), abs(r)), releaseAlpha: releaseAlpha)
-                if gain < 1.0 {
-                    ptr[idxL] = Float(l * gain)
-                    ptr[idxR] = Float(r * gain)
-                } else {
-                    if !finL { ptr[idxL] = 0.0 }
-                    if !finR { ptr[idxR] = 0.0 }
-                }
+                if !rawR.isFinite { ptr[idxR] = 0.0 }
+                else if rawR > 1.0 { ptr[idxR] = 1.0 }
+                else if rawR < -1.0 { ptr[idxR] = -1.0 }
             }
         } else if abl.count >= 1 {
             guard let dataRaw = abl[0].mData else { return }
             let ptr = dataRaw.assumingMemoryBound(to: Float.self)
             for i in 0..<frameCount {
                 let raw = ptr[i]
-                let fin = raw.isFinite
-                let x = fin ? Double(raw) : 0.0
-                let gain = updateLimiterGain(peak: abs(x), releaseAlpha: releaseAlpha)
-                if gain < 1.0 {
-                    ptr[i] = Float(x * gain)
-                } else if !fin {
-                    ptr[i] = 0.0
-                }
+                if !raw.isFinite { ptr[i] = 0.0 }
+                else if raw > 1.0 { ptr[i] = 1.0 }
+                else if raw < -1.0 { ptr[i] = -1.0 }
             }
         }
     }
@@ -698,7 +783,8 @@ private final class TapDspContext {
 
         _ = hub.tryReadSnapshot(into: &localSnapshot)
         let s = localSnapshot
-        let safeSr = max(8000.0, sampleRate)
+        let safeSr = max(8000.0, min(384000.0, sampleRate))
+        let attackAlpha = exp(-1.0 / (safeSr * Self.limiterAttackTauSec))
         let releaseAlpha = exp(-1.0 / (safeSr * Self.limiterReleaseTauSec))
         let rampStep = 1.0 / (safeSr * Self.wetRampDurationSec)
         let paramRampCoeff = min(1.0, 220.0 / safeSr)
@@ -708,14 +794,15 @@ private final class TapDspContext {
             isFirstProcessAfterReset = false
             leftChain.reset()
             rightChain.reset()
-            limiterGain = 1.0
             if s.isBypassed {
+                resetLookaheadLimiter(sampleRate: safeSr, prefilled: false)
                 wetMix = 0.0
                 prevActiveSnapshot = nil
                 wasBypassed = true
-                applyBypassPeakGuard(abl, releaseAlpha: releaseAlpha, frameCount: frameCount)
+                applyBypassPeakGuard(abl, frameCount: frameCount)
                 return
             } else {
+                resetLookaheadLimiter(sampleRate: safeSr, prefilled: true)
                 wetMix = 1.0
                 prevActiveSnapshot = s
                 wasBypassed = false
@@ -732,7 +819,7 @@ private final class TapDspContext {
                 wetMix = 0.0
                 prevActiveSnapshot = nil
                 wasBypassed = true
-                applyBypassPeakGuard(abl, releaseAlpha: releaseAlpha, frameCount: frameCount)
+                applyBypassPeakGuard(abl, frameCount: frameCount)
                 return
             }
             effSnap = prev
@@ -741,14 +828,20 @@ private final class TapDspContext {
             effSnap = s
             prevActiveSnapshot = s
             targetMix = 1.0
-            if wasBypassed {
-                leftChain.reset()
-                rightChain.reset()
-                smoothStereoWidth = s.stereoWidth
-                smoothMidGain = s.midGain
-                smoothPreamp = s.preampLinear
-                wetMix = 0.0
-                wasBypassed = false
+            if wasBypassed || abs(laConfiguredRate - safeSr) > 1.0 {
+                if wasBypassed {
+                    leftChain.reset()
+                    rightChain.reset()
+                    smoothStereoWidth = s.stereoWidth
+                    smoothMidGain = s.midGain
+                    smoothPreamp = s.preampLinear
+                    wetMix = 0.0
+                    wasBypassed = false
+                    // Bypass -> Active：前 5ms 保持干声直通并在后台填满前瞻延迟线，消除静音跌坑与阶跃咔嗒声
+                    resetLookaheadLimiter(sampleRate: safeSr, prefilled: false)
+                } else {
+                    resetLookaheadLimiter(sampleRate: safeSr, prefilled: wetMix >= 0.999999)
+                }
             }
         }
 
@@ -765,6 +858,7 @@ private final class TapDspContext {
                     targetMix: targetMix,
                     rampStep: rampStep,
                     paramRampCoeff: paramRampCoeff,
+                    attackAlpha: attackAlpha,
                     releaseAlpha: releaseAlpha
                 )
                 lPtr[i] = outL
@@ -785,6 +879,7 @@ private final class TapDspContext {
                     targetMix: targetMix,
                     rampStep: rampStep,
                     paramRampCoeff: paramRampCoeff,
+                    attackAlpha: attackAlpha,
                     releaseAlpha: releaseAlpha
                 )
                 ptr[idxL] = outL
@@ -795,15 +890,32 @@ private final class TapDspContext {
             guard let dataRaw = abl[0].mData else { return }
             let ptr = dataRaw.assumingMemoryBound(to: Float.self)
             for i in 0..<frameCount {
-                wetMix = stepWetMix(wetMix, target: targetMix, step: rampStep)
                 smoothPreamp += (effSnap.preampLinear - smoothPreamp) * paramRampCoeff
                 let raw = ptr[i]
                 let dry = raw.isFinite ? Double(raw) : 0.0
                 let eq = applyFilterChain(dry, chain: &leftChain, s: effSnap) * smoothPreamp
-                let mixed = blendDryWetRaw(dry, wet: eq, wetMix: wetMix)
-                let safeOut = mixed.isFinite ? mixed : 0.0
-                let gain = updateLimiterGain(peak: abs(safeOut), releaseAlpha: releaseAlpha)
-                ptr[i] = Float(safeOut * gain)
+                let safeEq = eq.isFinite ? eq : 0.0
+                let windowPeak = pushLookaheadPeak(abs(safeEq))
+                let delayed = laDelayL[laWritePos]
+                laDelayL[laWritePos] = safeEq
+                laDelayR[laWritePos] = 0.0
+                laWritePos += 1
+                if laWritePos >= laLength { laWritePos = 0 }
+                laSampleIndex += 1
+                let gain = updateSmoothLimiterGain(windowPeak: windowPeak, attackAlpha: attackAlpha, releaseAlpha: releaseAlpha)
+                let limitedWet = max(-Self.limiterHardSafety, min(Self.limiterHardSafety, delayed * gain))
+                if laFilledFrames < laLength {
+                    laFilledFrames += 1
+                    ptr[i] = Float(max(-1.0, min(1.0, dry)))
+                } else {
+                    wetMix = stepWetMix(wetMix, target: targetMix, step: rampStep)
+                    if wetMix <= 0.000001 {
+                        ptr[i] = Float(max(-1.0, min(1.0, dry)))
+                    } else {
+                        let out = max(-Self.limiterHardSafety, min(Self.limiterHardSafety, blendDryWetRaw(dry, wet: limitedWet, wetMix: wetMix)))
+                        ptr[i] = Float(out)
+                    }
+                }
             }
         }
 
@@ -813,6 +925,7 @@ private final class TapDspContext {
         if s.isBypassed && wetMix <= 0.0 {
             wetMix = 0.0
             prevActiveSnapshot = nil
+            resetLookaheadLimiter(sampleRate: safeSr)
             leftChain.reset()
             rightChain.reset()
             wasBypassed = true

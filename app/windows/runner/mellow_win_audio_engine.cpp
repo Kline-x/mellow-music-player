@@ -42,8 +42,12 @@ constexpr size_t kRingSlotCount = 4;
 constexpr size_t kFramesPerChunk = 2048;
 constexpr DWORD kUrlOpenTimeoutMs = 10000;
 
-constexpr double kLimiterCeiling = 0.89125;
-constexpr double kLimiterReleaseTauSec = 0.065;
+constexpr double kLimiterCeiling = 0.966;
+constexpr double kLimiterHardSafety = 0.995;
+constexpr double kLimiterLookaheadSec = 0.005;
+constexpr double kLimiterAttackTauSec = 0.0018;
+constexpr double kLimiterReleaseTauSec = 0.100;
+constexpr size_t kMaxLookaheadFrames = 2048;
 constexpr double kDenormalEpsilon = 1e-18;
 constexpr double kWetRampDurationSec = 0.010;
 
@@ -147,7 +151,7 @@ class WorkerDspProcessor {
     is_first_after_reset_ = true;
     was_bypassed_ = true;
     wet_mix_ = 0.0;
-    limiter_gain_ = 1.0;
+    ResetLookaheadLimiter(local_sample_rate_ > 0 ? local_sample_rate_ : 44100);
     has_prev_active_snap_ = false;
   }
 
@@ -165,22 +169,24 @@ class WorkerDspProcessor {
 
     const double fs =
         static_cast<double>(sample_rate > 0 ? sample_rate : 44100);
-    const double safe_fs = (std::max)(8000.0, fs);
+    const double safe_fs = (std::max)(8000.0, (std::min)(384000.0, fs));
+    const double attack_alpha =
+        std::exp(-1.0 / (safe_fs * kLimiterAttackTauSec));
     const double release_alpha =
         std::exp(-1.0 / (safe_fs * kLimiterReleaseTauSec));
 
     if (is_first_after_reset_) {
       is_first_after_reset_ = false;
       ClearDelayLines();
-      limiter_gain_ = 1.0;
       if (active_snap_.bypassed) {
+        ResetLookaheadLimiter(static_cast<uint32_t>(safe_fs), false);
         wet_mix_ = 0.0;
         has_prev_active_snap_ = false;
         was_bypassed_ = true;
-        ApplyTransparentPeakGuard(interleaved_stereo, frame_count,
-                                  release_alpha);
+        ApplyTransparentPeakGuard(interleaved_stereo, frame_count);
         return;
       }
+      ResetLookaheadLimiter(static_cast<uint32_t>(safe_fs), true);
       wet_mix_ = 1.0;
       prev_active_snap_ = active_snap_;
       has_prev_active_snap_ = true;
@@ -194,8 +200,7 @@ class WorkerDspProcessor {
         wet_mix_ = 0.0;
         has_prev_active_snap_ = false;
         was_bypassed_ = true;
-        ApplyTransparentPeakGuard(interleaved_stereo, frame_count,
-                                  release_alpha);
+        ApplyTransparentPeakGuard(interleaved_stereo, frame_count);
         return;
       }
       eff_snap = &prev_active_snap_;
@@ -205,22 +210,23 @@ class WorkerDspProcessor {
       prev_active_snap_ = active_snap_;
       has_prev_active_snap_ = true;
       target_wet = 1.0;
-      if (was_bypassed_) {
-        ClearDelayLines();
-        wet_mix_ = 0.0;
-        was_bypassed_ = false;
+      if (was_bypassed_ || la_configured_rate_ != static_cast<uint32_t>(safe_fs)) {
+        if (was_bypassed_) {
+          ClearDelayLines();
+          wet_mix_ = 0.0;
+          was_bypassed_ = false;
+          // Bypass -> Active：前 5ms 保持干声直通并在后台填满前瞻延迟线，消除静音跌坑与阶跃咔嗒声
+          ResetLookaheadLimiter(static_cast<uint32_t>(safe_fs), false);
+        } else {
+          ResetLookaheadLimiter(static_cast<uint32_t>(safe_fs),
+                                wet_mix_ >= 0.999999);
+        }
       }
     }
 
     const double ramp_step = 1.0 / (safe_fs * kWetRampDurationSec);
 
     for (size_t frame = 0; frame < frame_count; ++frame) {
-      if (wet_mix_ < target_wet) {
-        wet_mix_ = (std::min)(target_wet, wet_mix_ + ramp_step);
-      } else if (wet_mix_ > target_wet) {
-        wet_mix_ = (std::max)(target_wet, wet_mix_ - ramp_step);
-      }
-
       const float raw_l = interleaved_stereo[frame * 2];
       const float raw_r = interleaved_stereo[frame * 2 + 1];
       const double dry_l =
@@ -269,16 +275,56 @@ class WorkerDspProcessor {
         r = (mid - side) * eff_snap->ms_norm;
       }
 
-      // 4. 干湿斜坡混合 + 真包络平滑峰值限幅器 (-1.0 dBFS 天花板，65ms 释放)
-      const double mixed_l = BlendDryWetRaw(dry_l, l, wet_mix_);
-      const double mixed_r = BlendDryWetRaw(dry_r, r, wet_mix_);
-      const double safe_l = std::isfinite(mixed_l) ? mixed_l : 0.0;
-      const double safe_r = std::isfinite(mixed_r) ? mixed_r : 0.0;
-      const double peak =
-          (std::max)(std::fabs(safe_l), std::fabs(safe_r));
-      const double gain = UpdateLimiterGain(peak, release_alpha);
-      interleaved_stereo[frame * 2] = static_cast<float>(safe_l * gain);
-      interleaved_stereo[frame * 2 + 1] = static_cast<float>(safe_r * gain);
+      // 4. 5ms 前瞻平滑峰值限幅器 (-0.3 dBFS 天花板，1.8ms 攻击 / 100ms 释放) + 预热后 10ms 干湿斜坡混合
+      const double safe_eq_l = std::isfinite(l) ? l : 0.0;
+      const double safe_eq_r = std::isfinite(r) ? r : 0.0;
+      const double in_peak =
+          (std::max)(std::fabs(safe_eq_l), std::fabs(safe_eq_r));
+      const double window_peak = PushLookaheadPeak(in_peak);
+      const double delayed_l = la_delay_l_[la_write_pos_];
+      const double delayed_r = la_delay_r_[la_write_pos_];
+      la_delay_l_[la_write_pos_] = safe_eq_l;
+      la_delay_r_[la_write_pos_] = safe_eq_r;
+      ++la_write_pos_;
+      if (la_write_pos_ >= la_length_) la_write_pos_ = 0;
+      ++la_sample_index_;
+      const double gain =
+          UpdateSmoothLimiterGain(window_peak, attack_alpha, release_alpha);
+      const double limited_wet_l = (std::max)(
+          -kLimiterHardSafety, (std::min)(kLimiterHardSafety, delayed_l * gain));
+      const double limited_wet_r = (std::max)(
+          -kLimiterHardSafety, (std::min)(kLimiterHardSafety, delayed_r * gain));
+
+      if (la_filled_frames_ < la_length_) {
+        ++la_filled_frames_;
+        interleaved_stereo[frame * 2] =
+            static_cast<float>((std::max)(-1.0, (std::min)(1.0, dry_l)));
+        interleaved_stereo[frame * 2 + 1] =
+            static_cast<float>((std::max)(-1.0, (std::min)(1.0, dry_r)));
+      } else {
+        if (wet_mix_ < target_wet) {
+          wet_mix_ = (std::min)(target_wet, wet_mix_ + ramp_step);
+        } else if (wet_mix_ > target_wet) {
+          wet_mix_ = (std::max)(target_wet, wet_mix_ - ramp_step);
+        }
+        if (wet_mix_ <= 0.000001) {
+          interleaved_stereo[frame * 2] =
+              static_cast<float>((std::max)(-1.0, (std::min)(1.0, dry_l)));
+          interleaved_stereo[frame * 2 + 1] =
+              static_cast<float>((std::max)(-1.0, (std::min)(1.0, dry_r)));
+        } else {
+          const double out_l = (std::max)(
+              -kLimiterHardSafety,
+              (std::min)(kLimiterHardSafety,
+                         BlendDryWetRaw(dry_l, limited_wet_l, wet_mix_)));
+          const double out_r = (std::max)(
+              -kLimiterHardSafety,
+              (std::min)(kLimiterHardSafety,
+                         BlendDryWetRaw(dry_r, limited_wet_r, wet_mix_)));
+          interleaved_stereo[frame * 2] = static_cast<float>(out_l);
+          interleaved_stereo[frame * 2 + 1] = static_cast<float>(out_r);
+        }
+      }
     }
 
     FlushDenormals();
@@ -287,6 +333,7 @@ class WorkerDspProcessor {
       wet_mix_ = 0.0;
       has_prev_active_snap_ = false;
       ClearDelayLines();
+      ResetLookaheadLimiter(static_cast<uint32_t>(safe_fs), false);
       was_bypassed_ = true;
     }
   }
@@ -336,11 +383,59 @@ class WorkerDspProcessor {
     }
   }
 
-  double UpdateLimiterGain(double peak, double release_alpha) {
-    const double desired_gain =
-        (peak > kLimiterCeiling) ? (kLimiterCeiling / peak) : 1.0;
+  void ResetLookaheadLimiter(uint32_t sample_rate, bool prefilled = false) {
+    const uint32_t safe_sr = (std::max)(8000u, (std::min)(384000u, sample_rate));
+    la_configured_rate_ = safe_sr;
+    const size_t calc = static_cast<size_t>(
+        static_cast<double>(safe_sr) * kLimiterLookaheadSec);
+    la_length_ = (std::max)(static_cast<size_t>(32),
+                            (std::min)(kMaxLookaheadFrames - 2, calc));
+    la_delay_l_.fill(0.0);
+    la_delay_r_.fill(0.0);
+    la_write_pos_ = 0;
+    la_sample_index_ = 0;
+    la_filled_frames_ = prefilled ? la_length_ : 0;
+    la_dq_head_ = 0;
+    la_dq_tail_ = 0;
+    la_dq_size_ = 0;
+    limiter_gain_ = 1.0;
+  }
+
+  double PushLookaheadPeak(double in_peak) {
+    while (la_dq_size_ > 0) {
+      const size_t back_pos =
+          (la_dq_tail_ + kMaxLookaheadFrames - 1) % kMaxLookaheadFrames;
+      if (la_deque_val_[back_pos] <= in_peak) {
+        la_dq_tail_ = back_pos;
+        --la_dq_size_;
+      } else {
+        break;
+      }
+    }
+    la_deque_idx_[la_dq_tail_] = la_sample_index_;
+    la_deque_val_[la_dq_tail_] = in_peak;
+    la_dq_tail_ = (la_dq_tail_ + 1) % kMaxLookaheadFrames;
+    ++la_dq_size_;
+    if (la_sample_index_ >= static_cast<uint64_t>(la_length_)) {
+      const uint64_t min_valid =
+          la_sample_index_ - static_cast<uint64_t>(la_length_);
+      while (la_dq_size_ > 0 && la_deque_idx_[la_dq_head_] < min_valid) {
+        la_dq_head_ = (la_dq_head_ + 1) % kMaxLookaheadFrames;
+        --la_dq_size_;
+      }
+    }
+    return la_dq_size_ > 0 ? la_deque_val_[la_dq_head_] : in_peak;
+  }
+
+  double UpdateSmoothLimiterGain(double window_peak,
+                                 double attack_alpha,
+                                 double release_alpha) {
+    const double desired_gain = (window_peak > kLimiterCeiling)
+                                    ? (kLimiterCeiling / window_peak)
+                                    : 1.0;
     if (desired_gain < limiter_gain_) {
-      limiter_gain_ = desired_gain;
+      limiter_gain_ =
+          desired_gain + attack_alpha * (limiter_gain_ - desired_gain);
     } else if (desired_gain > limiter_gain_) {
       limiter_gain_ =
           desired_gain + release_alpha * (limiter_gain_ - desired_gain);
@@ -351,24 +446,17 @@ class WorkerDspProcessor {
     return limiter_gain_;
   }
 
-  void ApplyTransparentPeakGuard(float* buf,
-                                 size_t frame_count,
-                                 double release_alpha) {
-    for (size_t frame = 0; frame < frame_count; ++frame) {
-      const float raw_l = buf[frame * 2];
-      const float raw_r = buf[frame * 2 + 1];
-      const bool fin_l = std::isfinite(raw_l);
-      const bool fin_r = std::isfinite(raw_r);
-      const double l = fin_l ? static_cast<double>(raw_l) : 0.0;
-      const double r = fin_r ? static_cast<double>(raw_r) : 0.0;
-      const double peak = (std::max)(std::fabs(l), std::fabs(r));
-      const double gain = UpdateLimiterGain(peak, release_alpha);
-      if (gain < 1.0) {
-        buf[frame * 2] = static_cast<float>(l * gain);
-        buf[frame * 2 + 1] = static_cast<float>(r * gain);
-      } else {
-        if (!fin_l) buf[frame * 2] = 0.0f;
-        if (!fin_r) buf[frame * 2 + 1] = 0.0f;
+  void ApplyTransparentPeakGuard(float* buf, size_t frame_count) {
+    // 真正 Bit-Transparent 原声直通：仅过滤 NaN/Inf 与极端 >1.0 异常溢出，零削峰零沙沙声
+    const size_t total = frame_count * 2;
+    for (size_t i = 0; i < total; ++i) {
+      const float raw = buf[i];
+      if (!std::isfinite(raw)) {
+        buf[i] = 0.0f;
+      } else if (raw > 1.0f) {
+        buf[i] = 1.0f;
+      } else if (raw < -1.0f) {
+        buf[i] = -1.0f;
       }
     }
   }
@@ -543,6 +631,19 @@ class WorkerDspProcessor {
   bool was_bypassed_ = true;
   double wet_mix_ = 0.0;
   double limiter_gain_ = 1.0;
+
+  std::array<double, kMaxLookaheadFrames> la_delay_l_{};
+  std::array<double, kMaxLookaheadFrames> la_delay_r_{};
+  std::array<uint64_t, kMaxLookaheadFrames> la_deque_idx_{};
+  std::array<double, kMaxLookaheadFrames> la_deque_val_{};
+  size_t la_length_ = 220;
+  uint32_t la_configured_rate_ = 44100;
+  size_t la_write_pos_ = 0;
+  uint64_t la_sample_index_ = 0;
+  size_t la_filled_frames_ = 0;
+  size_t la_dq_head_ = 0;
+  size_t la_dq_tail_ = 0;
+  size_t la_dq_size_ = 0;
 
   std::array<std::array<double, 2>, 10> eq_z1_{};
   std::array<std::array<double, 2>, 10> eq_z2_{};
