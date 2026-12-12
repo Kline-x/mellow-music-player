@@ -1,47 +1,47 @@
 {
-  "versionCode": 10,
-  "versionName": "1.1.8",
-  "publishDate": "2026-12-11",
+  "versionCode": 11,
+  "versionName": "1.1.9",
+  "publishDate": "2026-12-12",
   "isForceUpdate": false,
   "_sha256Policy": "OTA 强制校验非空 64 位小写 SHA256 摘要；开发分支各平台 sha256 留空占位（客户端默认跳过草稿占位端点），由 .github/workflows/release.yml 构建产出后自动计算 sha256sum 并全端回填后上传至 Release 资产。",
-  "releaseNotes": "1. 【全端声学 DSP 防破音与通透人声升级】：四端原生及 Web DSP 引擎落地真包络 -1.0 dBFS 峰值限幅器与 64 点对数频响自动前级防削波（Auto-Preamp），保持人声 0 dB 不衰减、外放 48Hz 高通保护，大音量清晰通透不炸音；\n2. 【五路跨平台曲库发现、原唱重排与日推去误杀】：searchOnlineTracks 正式接入 QQ 音乐与咪咕音乐构成五路并发搜歌，引入相关性重排与 27 类衍生翻唱降权（原唱直入前排）及双通道/QQ 歌手档案兜底；日推扩展为 11 个跨平台榜单混轮 + 本地偏好歌手召回，解除 VIP 误杀并过滤 30s 试听与伴奏碎片，支持随时换一批；\n3. 【播控直切、全格式本地与跨源原生歌词】：上一曲取消进度重播限制一键直切前曲；支持 MP3 USLT / FLAC / M4A 内嵌歌词、同级 LRC 与冷启动队列歌词回补，并补齐 QQ (tx_) / 咪咕 (mg_) 原生歌词直连通道；\n4. 【双端设置页重塑与 Windows 巨幕显存根治】：桌面端提供 6 大分类胶囊 + 即时搜索，移动端精简为 5 分组 + 二级弹出面板；修复黑胶旋转层序彻底根治 Windows 巨幕显存泄漏，通过 Android 15 / macOS / Windows 11 三端物理真机终验、469 项全量单测与 Carbon 独立终审 (ZERO_ISSUES)。",
+  "releaseNotes": "1. 【彻底根治音质「沙沙声」与切效咔嗒声】：四端原生 DSP 淘汰 0ms 瞬时硬削顶限幅器，全面升级 O(1) 零堆分配 5ms 前瞻平滑峰值限幅器与延迟线预热机制，实现真正的 Bit-Transparent 原声直通；并修复 Android 16-bit PCM 误按 24-bit 解码高频白噪问题，大音量清晰通透零毛刺；\n2. 【日推去坏歌自愈 + 咪咕/落雪双通道秒播】：修复落雪脚本 mg 平台传参错位并接入咪咕官方 listenSong.do 原生 302 直连取流通道（含严格 SSRF 防护），《虚拟（live）》等咪咕独家与冷门跨源曲目均可秒播；精确屏蔽全加密 migu-vip 与 DJ/加速改版，确认全网业务无流自动从当日日推摘除，同时严格免疫断网波动误删；\n3. 【双端全屏总时长修复】：修复桌面端与移动端全屏播放页对未自带时长曲目显示 00:00 的问题，实时同步播放器真实总时长并支持进度条精准拖拽；\n4. 【全量门禁与三端真机实装零缺陷】：通过 Windows 11 / macOS / Android 15 三端物理真机 E2E 实测（0 Underrun / 0 Crash）、477 项全量单测与 Neon 独立终审 (ZERO_ISSUES)。",
   "platforms": {
     "windows": {
-      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-Windows-x64-Setup.exe",
-      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-Windows-x64-Setup.exe",
+      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-Windows-x64-Setup.exe",
+      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-Windows-x64-Setup.exe",
       "fileSize": 11961560,
       "sha256": "",
       "sha256Placeholder": "PENDING_CI_SHA256: 由 release.yml 对 Mellow-Music-Windows-x64-Setup.exe 计算并回填",
       "installMode": "in_app_download"
     },
     "macos": {
-      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-macOS.dmg",
-      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-macOS.dmg",
+      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-macOS.dmg",
+      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-macOS.dmg",
       "fileSize": 24526339,
       "sha256": "",
       "sha256Placeholder": "PENDING_CI_SHA256: 由 release.yml 对 Mellow-Music-macOS.dmg 计算并回填",
       "installMode": "in_app_download"
     },
     "android": {
-      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-Android-arm64.apk",
-      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-Android-arm64.apk",
+      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-Android-arm64.apk",
+      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-Android-arm64.apk",
       "fileSize": 21069705,
       "sha256": "",
       "sha256Placeholder": "PENDING_CI_SHA256: 由 release.yml 对 Mellow-Music-Android-arm64.apk 计算并回填",
       "installMode": "in_app_download"
     },
     "linux": {
-      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-Linux-amd64.deb",
-      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-Linux-amd64.deb",
+      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-Linux-amd64.deb",
+      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-Linux-amd64.deb",
       "fileSize": 9256954,
       "sha256": "",
       "sha256Placeholder": "PENDING_CI_SHA256: 由 release.yml 对 Mellow-Music-Linux-amd64.deb 计算并回填",
       "installMode": "in_app_download"
     },
     "ios": {
-      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-iOS.ipa",
-      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.8/Mellow-Music-iOS.ipa",
-      "storeUrl": "https://github.com/Kline-x/mellow-music-player/releases/tag/v1.1.8",
+      "downloadUrl": "https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-iOS.ipa",
+      "backupUrl": "https://edgeone.gh-proxy.org/https://github.com/Kline-x/mellow-music-player/releases/download/v1.1.9/Mellow-Music-iOS.ipa",
+      "storeUrl": "https://github.com/Kline-x/mellow-music-player/releases/tag/v1.1.9",
       "fileSize": 9384719,
       "sha256": "",
       "sha256Placeholder": "PENDING_CI_SHA256: 由 release.yml 对 Mellow-Music-iOS.ipa 计算并回填",

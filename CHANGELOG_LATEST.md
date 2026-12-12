@@ -1,20 +1,14 @@
-### 🔊 全端声学 DSP 防破音与通透人声升级 (Peak-Envelope Limiter & 64-Pt Auto-Preamp)
-- **三端原生 + Web 真实包络峰值限幅器**：重构 Android (`MellowBiquadDsp`)、macOS/iOS (`MellowAppleAudioEngine`)、Windows (`mellow_win_audio_engine`) 与 Web DSP 引擎，引入 `-1.0 dBFS` 真包络峰值限幅器与 `64` 点对数频响自动前级防削波补偿（Auto-Preamp），彻底消除大音量下破音削顶与糊音；
-- **人声零衰减与外放高通保护**：中频人声通道维持 `0 dB` 不衰减以显著提升歌词听辨度；移动端外放场景开启 `48Hz` 二阶 Butterworth 高通滤波防小扬声器低频震音失真。
+### 🎧 四端原生声学净化升级：彻底消灭「沙沙声」与切效咔嗒声 (5ms Lookahead Limiter & Bit-Transparent)
+- **5ms 前瞻平滑峰值限幅器 + 预热零咔嗒声架构**：Android (`MellowBiquadDsp`)、macOS/iOS (`MellowAppleAudioEngine`) 与 Windows (`mellow_win_audio_engine`) 全面淘汰 0ms 瞬时硬削顶限幅器，统一落地 O(1) 单调队列 `5ms` 前瞻滑动窗口平滑峰值限幅（`-0.3 dBFS` 天花板、`1.8ms` Attack / `100ms` Release）及 `laFilledFrames` 延迟线预热机制，消除高频寄生谐波噪底与 `Bypass ↔ Active` 切换瞬间的静音跌坑/阶跃咔嗒声；
+- **真正 Bit-Transparent 原声直通与解码修复**：关闭 EQ 或选用「原声直通 (Flat)」时无论外放或耳机均零削峰零相移直通；外放 `48Hz` 高通滤波器收敛为仅在主动开启低频增强时启用；修复 Android (`MellowAndroidPcmEngine`) 将缺省编码的 16-bit PCM 误按 24-bit 强解导致的持续高频白噪问题。
 
-### 🌐 五路跨平台曲库发现、原唱重排与动态推荐去误杀 (5-Source Search & Cross-Platform Discover)
-- **五路实时搜歌 + 相关性重排**：新增 **QQ 音乐 (`u.y.qq.com`)** 与 **咪咕音乐 (`migu`)** 曲库接入，与网易云、酷我、Apple iTunes 构成五路并发搜歌；内置 `rankSearchTracks` 原唱置顶与 27 类衍生翻唱/伴奏降权重排引擎，搜歌名告别翻唱霸榜；
-- **双通道搜歌手 + QQ 歌手兜底**：升级 `searchArtists` 双通道抗 `405` 限流并补充 QQ 歌手跨源聚合，「歌手」Tab 稳定展示高清歌手档案；
-- **跨平台 11 榜日推与精准去重过滤**：解除网易云 VIP 热门歌曲一刀切剔除，扩展至 11 个跨平台官方榜单混轮 + 本地红心/播放历史 Top 歌手召回 + `120` 首/`36` 歌单滑窗防重复，随时支持「换一批」与下拉刷新；同步彻底剔除日推中的 `30s 试听`、纯伴奏及超短音频碎片。
+### 🎯 每日推荐防坏歌自愈与咪咕/落雪双通道秒播
+- **修复落雪 `mg` 传参 + 咪咕官方 302 直连取流**：维护 `(copyrightId, contentId, songId)` 三元组缓存与 `resourceinfo.do` 自动反查补齐，修复主竞速及手动切落雪源时向脚本错传 `copyrightId` 导致《虚拟（live）》等独家曲目 `404` 的问题；同时新增 `tryMiguRace` 接入 `listenSong.do` 原生 302 直连取流（`ResponseType.stream` 首包魔数校验 + 双重私网 SSRF 防护），双保险秒播咪咕曲库；
+- **日推源头提纯与防断网误删自愈闭环**：精确区分并拦截全加密 `migu-vip`、下架灰歌 `netease-unlicensed` 及 DJ/咚鼓/加速/降调改版，强化偏好歌手召回归属校验（防单字过宽误命中）；在确认网络连通且全网业务侧无流时自动将坏歌从当日日推列表与缓存中摘除，同时严格过滤传输层/超时异常，绝不在弱网抖动时误删正常好歌。
 
-### 🎵 播控直切、全格式本地歌词解析与跨源原生歌词直连
-- **上一曲超过 `15s` 直切上一首**：取消播放进度过半/超 15 秒点「上一曲」强制重播本曲开头的限制，一次点击直接切回前一首曲目，并加设 `400ms` Seek 防回跳锁；
-- **全格式本地内嵌歌词 + QQ/咪咕原生直连**：支持 MP3 (`ID3v2.3/v2.4 USLT`)、FLAC (`VORBIS_COMMENT`)、M4A (`ilst ©lyr`) 与大小写不敏感同级 `.lrc` 解析及冷启动队列歌词自动回补；新增 QQ (`tx_`) 与咪咕 (`mg_`) 原生歌词直连通道及 `'歌手 - 歌名'` 多路兜底搜词，搜出跨源热歌点播秒出滚动歌词。
+### ⏱️ 双端全屏播放页总时长显示修复
+- **同步播放器真实时长**：修复桌面端 (`fullscreen_lyrics_view`) 与移动端 (`mobile_sheets`) 全屏播放页对列表初始未带时长的在线曲目（如部分 `mg_` 搜索条）右下角总时长显示 `00:00` 的问题，统一优先展示解码真实总时长并对齐等宽数字排版，支持进度条全段精准拖拽与歌词实时同步。
 
-### ✨ 双端设置页精简重构与 Windows 巨幕显存泄漏根治
-- **双端设置页效率跃迁**：桌面端引入即时搜索框、6 大分类过滤胶囊、合并视觉外观卡及可折叠快捷键面板；移动端收敛为 5 个清晰分组 + 二级底部弹窗，告别超长一屏狂滑；
-- **Windows 黑胶巨幕显存治理**：修复 `RepaintBoundary` 反包动画旋转节点、量化流体光晕并适配 Windows 步进节奏与静态光晕，彻底解决全屏歌词页显存暴涨问题，稳定回落至 ~`140~190 MB` 级正常水位。
-
-### ✅ 三端物理真机终验与 Carbon 独立零缺陷闭环
-- 在 **Android 15（真机 `22ecd9e7`）**、**macOS（独立 1:1 虚拟屏）** 与 **Windows 11（`192.168.1.8`）** 三端物理真机完成两轮全链路实测与扩查；
-- 通过 **`Gemini 4 Carbon (High)`** 独立逐行审计签发 **`ZERO_ISSUES`**，`flutter analyze` **0 issues**，全量 **469** 项自动化测试 `100%` 通过。
+### ✅ 三端物理真机 E2E 终验与 Neon 独立零缺陷闭环
+- 在 **Android 15（真机 `22ecd9e7`）**、**macOS（独立 1:1 虚拟屏）** 与 **Windows 11（`192.168.1.8`）** 三端物理真机完成全链路实测（`AudioFlinger` 全程 `Underruns=0`、全端 `0 Crash`）；
+- 通过 **`Gemini 4 Neon (XHigh)`** 三轮独立只读逐行审计正式签发 **`ZERO_ISSUES`**，`flutter analyze` **0 issues**，全量 **477** 项自动化测试 `100%` 通过。
