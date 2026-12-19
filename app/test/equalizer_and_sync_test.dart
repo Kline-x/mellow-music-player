@@ -25,24 +25,24 @@ void main() {
       // 1. 切换至纯享电音
       eq.applyPreset(EqualizerPreset.electronic);
       expect(eq.currentPreset, EqualizerPreset.electronic);
-      // 检查低频重低音 (31Hz: +6.0dB) 与高频提升 (16kHz: +6.0dB)
-      expect(eq.bandGains[0], 6.0);
-      expect(eq.bandGains[1], 5.0);
-      expect(eq.bandGains[9], 6.0);
+      // 检查低频重低音 (31Hz: +3.8dB, 62Hz: +4.2dB) 与高频提升 (16kHz: +3.8dB)
+      expect(eq.bandGains[0], 3.8);
+      expect(eq.bandGains[1], 4.2);
+      expect(eq.bandGains[9], 3.8);
 
       // 2. 切换至现场摇滚
       eq.applyPreset(EqualizerPreset.rock);
       expect(eq.currentPreset, EqualizerPreset.rock);
-      // 现场感凸显中低频与泛音 (125Hz: +3.0dB, 4kHz: +4.0dB)
-      expect(eq.bandGains[2], 3.0);
-      expect(eq.bandGains[7], 4.0);
+      // 现场感凸显中低频与泛音 (125Hz: +2.4dB, 4kHz: +3.0dB)
+      expect(eq.bandGains[2], 2.4);
+      expect(eq.bandGains[7], 3.0);
 
       // 3. 切换至沉浸古典
       eq.applyPreset(EqualizerPreset.classical);
       expect(eq.currentPreset, EqualizerPreset.classical);
-      // 声场大动态 (31Hz: +3.0dB, 16kHz: +4.0dB)
-      expect(eq.bandGains[0], 3.0);
-      expect(eq.bandGains[9], 4.0);
+      // 声场大动态 (31Hz: +2.5dB, 16kHz: +3.2dB)
+      expect(eq.bandGains[0], 2.5);
+      expect(eq.bandGains[9], 3.2);
     });
 
     test('EQ-2: 频段增益微调自动转为 Custom 预设并自动持久化', () async {
@@ -104,7 +104,7 @@ void main() {
       // 验证快照包含新增红心
       expect(snapshot.favorites.any((f) => f.track.id == 'unique-sync-test-song'), isTrue);
       expect(snapshot.equalizer.presetName, 'electronic');
-      expect(snapshot.equalizer.bandGains[0], 6.0);
+      expect(snapshot.equalizer.bandGains[0], 3.8);
     });
 
     test('SYNC-2: 将外部 SyncSnapshot 应用恢复至运行态 (applyToAppState)', () async {
@@ -155,10 +155,10 @@ void main() {
       expect(player.favoriteTracks.any((t) => t.id == 'imported-cloud-song-1'), isTrue);
       expect(player.importedPlaylists.any((p) => p.id == 'cloud-playlist-101'), isTrue);
 
-      // 验证 EQ 设置已被正确恢复为古典预设
+      // 验证 EQ 设置已被正确恢复为古典预设（applyToAppState 按 presetName 应用新版 classical 曲线）
       expect(eq.currentPreset, EqualizerPreset.classical);
-      expect(eq.bandGains[0], 3.0);
-      expect(eq.bandGains[9], 4.0);
+      expect(eq.bandGains[0], 2.5);
+      expect(eq.bandGains[9], 3.2);
     });
 
     test('SYNC-2b: applyToAppState 实时联动低音/3D环绕 DSP 下发并严格保留远端 updatedAt', () async {

@@ -125,11 +125,11 @@ void main() {
 
       eq.applyPreset(EqualizerPreset.bassBoost);
       expect(eq.currentPreset, EqualizerPreset.bassBoost);
-      expect(eq.bandGains[0], 7.0);
+      expect(eq.bandGains[0], 3.5);
 
       final filterStr = eq.toLibmpvFilterString();
       expect(filterStr.contains('firequalizer='), true);
-      expect(filterStr.contains('gain_interpolate(31,7.0)'), true);
+      expect(filterStr.contains('gain_interpolate(31,3.5)'), true);
     });
   });
 

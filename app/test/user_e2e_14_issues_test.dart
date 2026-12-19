@@ -399,7 +399,8 @@ void main() {
       eq.applyPreset(EqualizerPreset.spatial3d);
       final filterStr = eq.toLibmpvFilterString();
       expect(filterStr, contains('firequalizer=gain='));
-      expect(filterStr, contains('gain_interpolate(16000,7.0)'));
+      expect(filterStr, contains('gain_interpolate(31,1.5)'));
+      expect(filterStr, contains('gain_interpolate(16000,3.8)'));
     });
 
     test('CODE-REVIEW-FIX: Track 实体类重写 operator == 与 hashCode 保持等价性契约', () {

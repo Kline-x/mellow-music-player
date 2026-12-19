@@ -209,9 +209,9 @@ class _JsAudioContext {
 /// HTMLAudioElement -> MediaElementAudioSourceNode
 ///   -> 10 × BiquadFilterNode (31Hz..16kHz Peaking EQ)
 ///   -> BiquadFilterNode (80Hz LowShelf 低音增强)
-///   -> Preamp GainNode (64 点实测频响 Auto-Preamp 前置防削顶补偿)
+///   -> Preamp GainNode (64 点实测频响 + 1024 步脉冲 L1 感知 Auto-Preamp 前置防削顶补偿)
 ///   -> ChannelSplitter + Mid-Side 等功率立体声扩宽矩阵 + ChannelMerger + StereoPannerNode
-///   -> DynamicsCompressorNode (-1.0 dBFS 硬拐点真峰值防削顶护栏，65ms 释放)
+///   -> DynamicsCompressorNode (-1.5 dBFS 硬拐点真峰值防削顶护栏，65ms 释放)
 ///   -> Master GainNode -> AudioContext.destination
 class WebAudioDspBackend implements NativeMediaEventBackend {
   static bool get isSupported => true;
@@ -349,7 +349,7 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
       final filter = ctx.createBiquadFilter();
       filter.type = 'peaking';
       filter.frequency.setValue(freq);
-      filter.q.setValue(1.4142);
+      filter.q.setValue(1.15);
       filter.gain.setValue(0.0);
       tail.connect(filter.raw);
       tail = filter;
@@ -415,9 +415,9 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
       _stereoPannerNode = panner;
     } catch (_) {}
 
-    // 5. 透明硬拐点峰值护栏（-1.2 dBFS / 20:1 抗过冲留 -1.0 dBFS 余量，65ms 释放）
+    // 5. 透明硬拐点峰值护栏（-1.5 dBFS / 20:1 抗过冲，65ms 释放）
     final compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.setValue(-1.2);
+    compressor.threshold.setValue(-1.5);
     compressor.knee.setValue(0.0);
     compressor.ratio.setValue(20.0);
     compressor.attack.setValue(0.001);
@@ -659,29 +659,32 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
       _eqNodes[i].gain.setTargetAtTime(gain, now, tc);
     }
 
-    // 2. 低音搁架增强 (0..+5.0 dB @ 80Hz)
-    final bassDb = (_fxEnabled && _bassBoost >= 0.01) ? _bassBoost * 5.0 : 0.0;
+    // 2. 低音搁架增强 (0..+4.5 dB @ 80Hz)
+    final bassDb = (_fxEnabled && _bassBoost >= 0.01) ? _bassBoost * 4.5 : 0.0;
     _bassShelfNode?.gain.setTargetAtTime(bassDb, now, tc);
 
-    // 3. 精确 64 点实测频响 Auto-Preamp（无任何激活音效时 1.0 零衰减直通）
+    // 3. Mid-Side 3D 环绕扩宽矩阵参数（人声 Mid 固定 1.0 零衰减，等功率归一化）
     final hasActiveSpatial = _fxEnabled && _spatializer >= 0.01;
-    final hasAnyFx = _fxEnabled && (!allBandsFlat || bassDb > 0.0 || hasActiveSpatial);
-    final preampLinear = hasAnyFx
-        ? _computeAutoPreampLinear(
-            sampleRate: ctx.sampleRate,
-            bassDb: bassDb,
-          )
-        : 1.0;
-    _preampGainNode?.gain.setTargetAtTime(preampLinear, now, tc);
-
-    // 4. Mid-Side 3D 环绕扩宽矩阵（人声 Mid 固定 1.0 零衰减，等功率归一化）
     const rawMid = 1.0;
-    final rawSide = hasActiveSpatial ? (1.0 + _spatializer * 0.28) : 1.0;
+    final rawSide = hasActiveSpatial ? (1.0 + _spatializer * 0.24) : 1.0;
     final msNorm = hasActiveSpatial
         ? (1.0 / math.sqrt(0.5 * (rawMid * rawMid + rawSide * rawSide)))
         : 1.0;
     final midGain = rawMid * msNorm;
     final sideGain = rawSide * msNorm;
+
+    // 4. Impulse-Aware Auto-Preamp（64 点频响 + 1024 步脉冲 L1 振铃上界，无音效时 1.0 零衰减直通）
+    final hasAnyFx = _fxEnabled && (!allBandsFlat || bassDb > 0.0 || hasActiveSpatial);
+    final preampLinear = hasAnyFx
+        ? _computeAutoPreampLinear(
+            sampleRate: ctx.sampleRate,
+            bassDb: bassDb,
+            effSideGain: hasActiveSpatial ? sideGain : 1.0,
+          )
+        : 1.0;
+    _preampGainNode?.gain.setTargetAtTime(preampLinear, now, tc);
+
+    // 5. 下发 Mid-Side 矩阵
     final direct = 0.5 * (midGain + sideGain);
     final cross = 0.5 * (midGain - sideGain);
     _msDirectLNode?.gain.setTargetAtTime(direct, now, tc);
@@ -689,22 +692,24 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
     _msCrossRtoLNode?.gain.setTargetAtTime(cross, now, tc);
     _msCrossLtoRNode?.gain.setTargetAtTime(cross, now, tc);
 
-    // 5. 立体声平衡归中
+    // 6. 立体声平衡归中
     _stereoPannerNode?.pan.setTargetAtTime(0.0, now, tc);
 
-    // 6. 始终保持 -1.2 dBFS 硬拐点透明峰值护栏防削顶
-    _compressorNode?.threshold.setTargetAtTime(-1.2, now, tc);
+    // 7. 始终保持 -1.5 dBFS 硬拐点透明峰值护栏防削顶
+    _compressorNode?.threshold.setTargetAtTime(-1.5, now, tc);
   }
 
-  /// 在 25Hz..min(18kHz, 0.46*fs) 对数均匀采样 64 点计算激活滤波级联峰值，预留 1.0 dB M/S 余量
+  /// 在 25Hz..min(20kHz, 0.46*fs) 对数均匀采样 64 点并运行 1024 步单位脉冲 L1 累加，
+  /// 计算 Impulse-Aware Auto-Preamp（与 Android/Apple/Windows 原生端数学公式 100% 对齐）
   double _computeAutoPreampLinear({
     required double sampleRate,
     required double bassDb,
+    required double effSideGain,
   }) {
     final fs = sampleRate.clamp(8000.0, 384000.0);
     final nyquistSafeLimit = fs * 0.46;
     const fMin = 25.0;
-    final fMax = math.max(fMin * 2.0, math.min(18000.0, nyquistSafeLimit));
+    final fMax = math.max(fMin * 2.0, math.min(20000.0, nyquistSafeLimit));
     final logRatio = math.log(fMax / fMin);
 
     final stages = <({double b0, double b1, double b2, double a1, double a2})>[];
@@ -715,7 +720,7 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
       final a = math.pow(10.0, gainDb / 40.0).toDouble();
       final w0 = 2.0 * math.pi * fc / fs;
       final cosW0 = math.cos(w0);
-      final alpha = math.sin(w0) / (2.0 * 1.4142);
+      final alpha = math.sin(w0) / (2.0 * 1.15);
       final a0 = 1.0 + alpha / a;
       stages.add((
         b0: (1.0 + alpha * a) / a0,
@@ -744,7 +749,8 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
       ));
     }
 
-    double maxMagSq = 0.0;
+    // 1. 64 点对数频率扫描稳态峰值 gInf
+    double maxMagSq = 1.0;
     for (int k = 0; k < 64; k++) {
       final fk = fMin * math.exp(logRatio * (k / 63.0));
       final w = 2.0 * math.pi * fk / fs;
@@ -766,9 +772,29 @@ class WebAudioDspBackend implements NativeMediaEventBackend {
         maxMagSq = magSq;
       }
     }
+    final gInf = math.max(1.0, math.sqrt(maxMagSq));
 
-    final maxRespDb = math.max(0.0, 10.0 * (math.log(math.max(1e-12, maxMagSq)) / math.ln10));
-    return math.pow(10.0, -(maxRespDb + 1.0) / 20.0).toDouble();
+    // 2. 1024 步单样本单位脉冲响应 L1 范数累加 gL1
+    final z1 = List<double>.filled(stages.length, 0.0);
+    final z2 = List<double>.filled(stages.length, 0.0);
+    double l1Sum = 0.0;
+    for (int i = 0; i < 1024; i++) {
+      double x = i == 0 ? 1.0 : 0.0;
+      for (int sIdx = 0; sIdx < stages.length; sIdx++) {
+        final s = stages[sIdx];
+        final y = s.b0 * x + z1[sIdx];
+        z1[sIdx] = s.b1 * x - s.a1 * y + z2[sIdx];
+        z2[sIdx] = s.b2 * x - s.a2 * y;
+        x = y;
+      }
+      l1Sum += x.abs();
+    }
+    final gL1 = math.max(1.0, l1Sum);
+
+    // 3. 混合峰值与振铃安全前级（与四端原生公式完全一致）
+    final effGain =
+        math.max(gInf, 0.65 * gInf + 0.35 * gL1) * math.max(1.0, effSideGain);
+    return math.min(1.0, 0.85 / effGain);
   }
 
   Future<void> _resumeAudioContextIfNeeded() async {

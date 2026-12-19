@@ -65,6 +65,102 @@ class EqualizerManager extends ChangeNotifier {
     _restoreFromStorage();
   }
 
+  // 旧版（v1.1.8/v1.1.9）内置预设曲线映射表，用于冷启动无感迁移至新版防叠爆配方
+  static const Map<EqualizerPreset, List<double>> _legacyBuiltInPresetGains = {
+    EqualizerPreset.bassBoost: [
+      7.0,
+      5.0,
+      2.5,
+      -0.5,
+      0.5,
+      1.5,
+      2.0,
+      1.5,
+      1.0,
+      1.0,
+    ],
+    EqualizerPreset.clearVocal: [
+      -2.0,
+      -1.5,
+      -0.5,
+      -1.0,
+      1.5,
+      3.0,
+      4.5,
+      3.0,
+      1.0,
+      0.0,
+    ],
+    EqualizerPreset.warmJazz: [
+      2.0,
+      2.5,
+      3.5,
+      4.0,
+      2.0,
+      1.0,
+      0.5,
+      0.0,
+      -1.0,
+      -1.5,
+    ],
+    EqualizerPreset.spatial3d: [
+      2.0,
+      1.0,
+      0.0,
+      -0.5,
+      1.0,
+      2.0,
+      3.2,
+      3.8,
+      3.5,
+      7.0,
+    ],
+    EqualizerPreset.electronic: [
+      6.0,
+      5.0,
+      2.0,
+      -0.5,
+      0.5,
+      1.5,
+      2.5,
+      3.0,
+      3.5,
+      6.0,
+    ],
+    EqualizerPreset.rock: [
+      4.5,
+      3.5,
+      3.0,
+      -0.5,
+      0.5,
+      1.5,
+      2.8,
+      4.0,
+      3.0,
+      2.5,
+    ],
+    EqualizerPreset.classical: [
+      3.0,
+      2.5,
+      2.0,
+      1.0,
+      -0.5,
+      -0.5,
+      1.0,
+      2.5,
+      3.5,
+      4.0,
+    ],
+  };
+
+  bool _matchesGains(List<double> a, List<double> b) {
+    if (a.length != 10 || b.length != 10) return false;
+    for (int i = 0; i < 10; i++) {
+      if ((a[i] - b[i]).abs() >= 1e-4) return false;
+    }
+    return true;
+  }
+
   void _restoreFromStorage() {
     final storage = StorageService.instance;
     try {
@@ -78,9 +174,20 @@ class EqualizerManager extends ChangeNotifier {
         }
       }
 
+      bool migratedLegacyPreset = false;
       final savedGains = storage.getEqualizerGains();
       if (savedGains != null && savedGains.length == 10) {
-        _bandGains = List<double>.from(savedGains);
+        final legacyGains = _legacyBuiltInPresetGains[_currentPreset];
+        if (_currentPreset != EqualizerPreset.flat &&
+            _currentPreset != EqualizerPreset.custom &&
+            legacyGains != null &&
+            _matchesGains(savedGains, legacyGains)) {
+          _applyPresetGains(_currentPreset);
+          _safeSaveGains(_bandGains);
+          migratedLegacyPreset = true;
+        } else {
+          _bandGains = List<double>.from(savedGains);
+        }
       } else if (_currentPreset != EqualizerPreset.flat && _currentPreset != EqualizerPreset.custom) {
         _applyPresetGains(_currentPreset);
       }
@@ -89,16 +196,39 @@ class EqualizerManager extends ChangeNotifier {
       final prefs = storage.prefs;
       final savedBass = prefs.getDouble(_keyBassBoost);
       if (savedBass != null) {
-        _bassBoostStrength = savedBass.clamp(0.0, 1.0);
+        if (migratedLegacyPreset &&
+            _currentPreset == EqualizerPreset.bassBoost &&
+            (savedBass - 0.65).abs() < 1e-4) {
+          _bassBoostStrength = 0.42;
+          _safeSaveDouble(_keyBassBoost, _bassBoostStrength);
+        } else if (migratedLegacyPreset &&
+            _currentPreset == EqualizerPreset.electronic &&
+            (savedBass - 0.35).abs() < 1e-4) {
+          _bassBoostStrength = 0.28;
+          _safeSaveDouble(_keyBassBoost, _bassBoostStrength);
+        } else {
+          _bassBoostStrength = savedBass.clamp(0.0, 1.0);
+        }
       } else if (_currentPreset == EqualizerPreset.bassBoost) {
-        _bassBoostStrength = 0.65;
+        _bassBoostStrength = 0.42;
+      } else if (_currentPreset == EqualizerPreset.electronic) {
+        _bassBoostStrength = 0.28;
       }
 
       final savedSpatial = prefs.getDouble(_keySpatializer);
       if (savedSpatial != null) {
-        _spatializerStrength = savedSpatial.clamp(0.0, 1.0);
+        if (migratedLegacyPreset &&
+            _currentPreset == EqualizerPreset.spatial3d &&
+            (savedSpatial - 0.75).abs() < 1e-4) {
+          _spatializerStrength = 0.65;
+          _safeSaveDouble(_keySpatializer, _spatializerStrength);
+        } else {
+          _spatializerStrength = savedSpatial.clamp(0.0, 1.0);
+        }
       } else if (_currentPreset == EqualizerPreset.spatial3d) {
-        _spatializerStrength = 0.75;
+        _spatializerStrength = 0.65;
+      } else if (_currentPreset == EqualizerPreset.electronic) {
+        _spatializerStrength = 0.15;
       }
     } catch (_) {
       // 在未初始化 StorageService 的测试环境中安全降级使用内存默认值
@@ -195,14 +325,15 @@ class EqualizerManager extends ChangeNotifier {
         _spatializerStrength = 0.0;
         break;
       case EqualizerPreset.bassBoost:
-        _bassBoostStrength = 0.65;
+        _bassBoostStrength = 0.42;
         _spatializerStrength = 0.0;
         break;
       case EqualizerPreset.spatial3d:
-        _spatializerStrength = 0.75;
+        _bassBoostStrength = 0.0;
+        _spatializerStrength = 0.65;
         break;
       case EqualizerPreset.electronic:
-        _bassBoostStrength = 0.35;
+        _bassBoostStrength = 0.28;
         _spatializerStrength = 0.15;
         break;
       case EqualizerPreset.clearVocal:
@@ -230,25 +361,25 @@ class EqualizerManager extends ChangeNotifier {
         _bandGains = List.filled(10, 0.0);
         break;
       case EqualizerPreset.bassBoost:
-        _bandGains = [7.0, 5.0, 2.5, -0.5, 0.5, 1.5, 2.0, 1.5, 1.0, 1.0];
+        _bandGains = [3.5, 4.5, 3.0, 0.0, 0.5, 1.0, 1.5, 1.2, 0.8, 0.5];
         break;
       case EqualizerPreset.clearVocal:
-        _bandGains = [-2.0, -1.5, -0.5, -1.0, 1.5, 3.0, 4.5, 3.0, 1.0, 0.0];
+        _bandGains = [-2.0, -1.5, -0.5, -0.8, 1.2, 2.5, 3.2, 2.2, 0.8, 0.0];
         break;
       case EqualizerPreset.warmJazz:
-        _bandGains = [2.0, 2.5, 3.5, 4.0, 2.0, 1.0, 0.5, 0.0, -1.0, -1.5];
+        _bandGains = [2.0, 2.5, 3.0, 3.2, 1.8, 1.0, 0.5, 0.0, -0.8, -1.2];
         break;
       case EqualizerPreset.spatial3d:
-        _bandGains = [2.0, 1.0, 0.0, -0.5, 1.0, 2.0, 3.2, 3.8, 3.5, 7.0];
+        _bandGains = [1.5, 1.0, 0.0, -0.5, 0.8, 1.6, 2.4, 2.8, 2.5, 3.8];
         break;
       case EqualizerPreset.electronic:
-        _bandGains = [6.0, 5.0, 2.0, -0.5, 0.5, 1.5, 2.5, 3.0, 3.5, 6.0];
+        _bandGains = [3.8, 4.2, 2.0, -0.5, 0.5, 1.2, 2.0, 2.5, 2.8, 3.8];
         break;
       case EqualizerPreset.rock:
-        _bandGains = [4.5, 3.5, 3.0, -0.5, 0.5, 1.5, 2.8, 4.0, 3.0, 2.5];
+        _bandGains = [3.0, 3.2, 2.4, -0.5, 0.5, 1.2, 2.2, 3.0, 2.2, 1.8];
         break;
       case EqualizerPreset.classical:
-        _bandGains = [3.0, 2.5, 2.0, 1.0, -0.5, -0.5, 1.0, 2.5, 3.5, 4.0];
+        _bandGains = [2.5, 2.2, 1.8, 0.8, -0.5, -0.5, 0.8, 2.0, 2.8, 3.2];
         break;
       case EqualizerPreset.custom:
         break;

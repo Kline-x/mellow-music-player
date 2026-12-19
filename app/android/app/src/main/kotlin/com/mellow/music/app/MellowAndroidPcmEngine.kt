@@ -27,6 +27,7 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 import kotlin.math.sqrt
+import kotlin.math.tanh
 
 /**
  * 纯原生 SDK（MediaExtractor + MediaCodec + 标准 MIXER AudioTrack）32-bit 浮点 PCM 播放引擎
@@ -558,7 +559,7 @@ class MellowAndroidPcmEngine(
                                             activeOutChannels
                                         )
                                         if (!dspApplied) {
-                                            // Bypass 真正 Bit-Transparent 原声直通：仅过滤 NaN/Inf 与极端 >1.0 溢出，零削峰零沙沙声
+                                            // Bypass 连续可导 C1 软膝盖超调保护：|x|<=0.85 逐 bit 原样保留，仅平滑压缩 >0.85 超调
                                             applyTransparentPeakGuard(
                                                 floatScratch,
                                                 outputSamples
@@ -712,10 +713,13 @@ class MellowAndroidPcmEngine(
             val raw = pcm[i]
             if (!raw.isFinite()) {
                 pcm[i] = 0f
-            } else if (raw > 1.0f) {
-                pcm[i] = 1.0f
-            } else if (raw < -1.0f) {
-                pcm[i] = -1.0f
+                continue
+            }
+            val x = raw.toDouble()
+            val ax = abs(x)
+            if (ax > 0.85) {
+                val shaped = 0.85 + 0.116 * tanh((ax - 0.85) / 0.116)
+                pcm[i] = (if (x >= 0.0) shaped else -shaped).toFloat()
             }
         }
     }
@@ -1178,7 +1182,7 @@ class MellowAndroidPcmEngine(
             if (av > maxAbs) {
                 maxAbs = av
             }
-            if (av > 1.05f) {
+            if (av > 1.40f) {
                 excessiveFloatCount++
                 if (excessiveFloatCount >= 8) {
                     return SanityResult.MISMATCH

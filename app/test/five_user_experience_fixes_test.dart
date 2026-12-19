@@ -387,8 +387,8 @@ void main() {
     debugDefaultTargetPlatformOverride = null;
   });
 
-  group('1. EqualizerManager 清晰度预设曲线与既定锚点校验', () {
-    test('五大优化预设曲线精准匹配新配方并严守既有单测锚点', () {
+  group('1. EqualizerManager 防叠爆 Hi-Fi 预设曲线与老版本迁移校验', () {
+    test('五大优化预设曲线精准匹配新配方并严守防叠爆锚点', () {
       final eq = EqualizerManager.instance;
       final dispatched = <({bool enabled, List<double> gains, double bass, double spatial})>[];
       final prevApplier = EqualizerManager.globalEffectsApplier;
@@ -407,56 +407,143 @@ void main() {
       };
       addTearDown(() => EqualizerManager.globalEffectsApplier = prevApplier);
 
+      // flat
+      eq.applyPreset(EqualizerPreset.flat);
+      expect(eq.bandGains, equals(List.filled(10, 0.0)));
+      expect(eq.bassBoostStrength, closeTo(0.0, 1e-6));
+      expect(eq.spatializerStrength, closeTo(0.0, 1e-6));
+
       // clearVocal
       eq.applyPreset(EqualizerPreset.clearVocal);
       expect(
         eq.bandGains,
-        equals(const [-2.0, -1.5, -0.5, -1.0, 1.5, 3.0, 4.5, 3.0, 1.0, 0.0]),
+        equals(const [-2.0, -1.5, -0.5, -0.8, 1.2, 2.5, 3.2, 2.2, 0.8, 0.0]),
+      );
+
+      // warmJazz
+      eq.applyPreset(EqualizerPreset.warmJazz);
+      expect(
+        eq.bandGains,
+        equals(const [2.0, 2.5, 3.0, 3.2, 1.8, 1.0, 0.5, 0.0, -0.8, -1.2]),
       );
 
       // bassBoost + 锚点
       eq.applyPreset(EqualizerPreset.bassBoost);
-      expect(eq.bassBoostStrength, closeTo(0.65, 1e-6));
-      expect(eq.bandGains[0], closeTo(7.0, 1e-6));
+      expect(eq.bassBoostStrength, closeTo(0.42, 1e-6));
+      expect(eq.spatializerStrength, closeTo(0.0, 1e-6));
+      expect(eq.bandGains[0], closeTo(3.5, 1e-6));
       expect(
         eq.bandGains,
-        equals(const [7.0, 5.0, 2.5, -0.5, 0.5, 1.5, 2.0, 1.5, 1.0, 1.0]),
+        equals(const [3.5, 4.5, 3.0, 0.0, 0.5, 1.0, 1.5, 1.2, 0.8, 0.5]),
       );
 
       // electronic + 锚点
       eq.applyPreset(EqualizerPreset.electronic);
-      expect(eq.bandGains[0], closeTo(6.0, 1e-6));
-      expect(eq.bandGains[1], closeTo(5.0, 1e-6));
-      expect(eq.bandGains[9], closeTo(6.0, 1e-6));
+      expect(eq.bassBoostStrength, closeTo(0.28, 1e-6));
+      expect(eq.spatializerStrength, closeTo(0.15, 1e-6));
+      expect(eq.bandGains[0], closeTo(3.8, 1e-6));
+      expect(eq.bandGains[1], closeTo(4.2, 1e-6));
+      expect(eq.bandGains[9], closeTo(3.8, 1e-6));
       expect(
         eq.bandGains,
-        equals(const [6.0, 5.0, 2.0, -0.5, 0.5, 1.5, 2.5, 3.0, 3.5, 6.0]),
+        equals(const [3.8, 4.2, 2.0, -0.5, 0.5, 1.2, 2.0, 2.5, 2.8, 3.8]),
       );
 
       // rock + 锚点
       eq.applyPreset(EqualizerPreset.rock);
-      expect(eq.bandGains[2], closeTo(3.0, 1e-6));
-      expect(eq.bandGains[7], closeTo(4.0, 1e-6));
+      expect(eq.bandGains[2], closeTo(2.4, 1e-6));
+      expect(eq.bandGains[7], closeTo(3.0, 1e-6));
       expect(
         eq.bandGains,
-        equals(const [4.5, 3.5, 3.0, -0.5, 0.5, 1.5, 2.8, 4.0, 3.0, 2.5]),
+        equals(const [3.0, 3.2, 2.4, -0.5, 0.5, 1.2, 2.2, 3.0, 2.2, 1.8]),
       );
 
-      // spatial3d + 锚点
+      // spatial3d + 锚点（先切 bassBoost 再切 spatial3d，验证重低音强度归零无残留）
+      eq.applyPreset(EqualizerPreset.bassBoost);
+      expect(eq.bassBoostStrength, closeTo(0.42, 1e-6));
       eq.applyPreset(EqualizerPreset.spatial3d);
-      expect(eq.spatializerStrength, closeTo(0.75, 1e-6));
-      expect(eq.bandGains[9], closeTo(7.0, 1e-6));
+      expect(eq.bassBoostStrength, closeTo(0.0, 1e-6));
+      expect(eq.spatializerStrength, closeTo(0.65, 1e-6));
+      expect(eq.bandGains[9], closeTo(3.8, 1e-6));
       expect(
         eq.bandGains,
-        equals(const [2.0, 1.0, 0.0, -0.5, 1.0, 2.0, 3.2, 3.8, 3.5, 7.0]),
+        equals(const [1.5, 1.0, 0.0, -0.5, 0.8, 1.6, 2.4, 2.8, 2.5, 3.8]),
       );
 
       // classical 锚点同步守卫
       eq.applyPreset(EqualizerPreset.classical);
-      expect(eq.bandGains[0], closeTo(3.0, 1e-6));
-      expect(eq.bandGains[9], closeTo(4.0, 1e-6));
+      expect(eq.bandGains[0], closeTo(2.5, 1e-6));
+      expect(eq.bandGains[9], closeTo(3.2, 1e-6));
+      expect(
+        eq.bandGains,
+        equals(const [2.5, 2.2, 1.8, 0.8, -0.5, -0.5, 0.8, 2.0, 2.8, 3.2]),
+      );
 
       expect(dispatched, isNotEmpty);
+    });
+
+    test('验证老版本旧预设存储曲线冷启动自动无感迁移至新版防破音曲线，且自定义数组不被覆盖', () async {
+      final storage = StorageService.instance;
+      final prefs = storage.prefs;
+
+      // 1. 模拟旧版 bassBoost 内置曲线与旧默认强度 0.65
+      await storage.saveEqualizerPreset('bassBoost');
+      await storage.saveEqualizerGains(
+        const [7.0, 5.0, 2.5, -0.5, 0.5, 1.5, 2.0, 1.5, 1.0, 1.0],
+      );
+      await prefs.setDouble('mellow_equalizer_bass_boost', 0.65);
+      final migratedBass = EqualizerManager();
+      expect(migratedBass.currentPreset, EqualizerPreset.bassBoost);
+      expect(
+        migratedBass.bandGains,
+        equals(const [3.5, 4.5, 3.0, 0.0, 0.5, 1.0, 1.5, 1.2, 0.8, 0.5]),
+      );
+      expect(migratedBass.bassBoostStrength, closeTo(0.42, 1e-6));
+      expect(
+        storage.getEqualizerGains(),
+        equals(const [3.5, 4.5, 3.0, 0.0, 0.5, 1.0, 1.5, 1.2, 0.8, 0.5]),
+      );
+      expect(prefs.getDouble('mellow_equalizer_bass_boost'), closeTo(0.42, 1e-6));
+
+      // 2. 模拟旧版 spatial3d 内置曲线与旧默认强度 0.75
+      await storage.saveEqualizerPreset('spatial3d');
+      await storage.saveEqualizerGains(
+        const [2.0, 1.0, 0.0, -0.5, 1.0, 2.0, 3.2, 3.8, 3.5, 7.0],
+      );
+      await prefs.setDouble('mellow_equalizer_spatializer', 0.75);
+      final migratedSpatial = EqualizerManager();
+      expect(
+        migratedSpatial.bandGains,
+        equals(const [1.5, 1.0, 0.0, -0.5, 0.8, 1.6, 2.4, 2.8, 2.5, 3.8]),
+      );
+      expect(migratedSpatial.spatializerStrength, closeTo(0.65, 1e-6));
+      expect(prefs.getDouble('mellow_equalizer_spatializer'), closeTo(0.65, 1e-6));
+
+      // 3. 模拟旧版 electronic 内置曲线与旧默认强度 0.35
+      await storage.saveEqualizerPreset('electronic');
+      await storage.saveEqualizerGains(
+        const [6.0, 5.0, 2.0, -0.5, 0.5, 1.5, 2.5, 3.0, 3.5, 6.0],
+      );
+      await prefs.setDouble('mellow_equalizer_bass_boost', 0.35);
+      await prefs.setDouble('mellow_equalizer_spatializer', 0.15);
+      final migratedElec = EqualizerManager();
+      expect(
+        migratedElec.bandGains,
+        equals(const [3.8, 4.2, 2.0, -0.5, 0.5, 1.2, 2.0, 2.5, 2.8, 3.8]),
+      );
+      expect(migratedElec.bassBoostStrength, closeTo(0.28, 1e-6));
+      expect(migratedElec.spatializerStrength, closeTo(0.15, 1e-6));
+
+      // 4. 用户自定义数组（即使 preset 仍标记为 rock）绝不被覆盖
+      const userCustom = [2.0, 3.0, 4.0, 1.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0];
+      await storage.saveEqualizerPreset('rock');
+      await storage.saveEqualizerGains(userCustom);
+      await prefs.setDouble('mellow_equalizer_bass_boost', 0.55);
+      final preservedCustom = EqualizerManager();
+      expect(preservedCustom.currentPreset, EqualizerPreset.rock);
+      expect(preservedCustom.bandGains, equals(userCustom));
+      expect(preservedCustom.bassBoostStrength, closeTo(0.55, 1e-6));
+      expect(storage.getEqualizerGains(), equals(userCustom));
     });
   });
 

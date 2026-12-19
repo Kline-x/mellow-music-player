@@ -167,18 +167,18 @@ void main() {
 
       // 1. 切换至澎湃低音预设，联动重低音增益与频段曲线
       eq.applyPreset(EqualizerPreset.bassBoost);
-      expect(eq.bassBoostStrength, closeTo(0.65, 1e-6));
+      expect(eq.bassBoostStrength, closeTo(0.42, 1e-6));
       expect(eq.spatializerStrength, closeTo(0.0, 1e-6));
-      expect(eq.bandGains[0], closeTo(7.0, 1e-6));
-      expect(backend.lastAppliedEffects!['bassBoost'], closeTo(0.65, 1e-6));
+      expect(eq.bandGains[0], closeTo(3.5, 1e-6));
+      expect(backend.lastAppliedEffects!['bassBoost'], closeTo(0.42, 1e-6));
       expect(backend.lastAppliedEffects!['spatializer'], closeTo(0.0, 1e-6));
 
       // 2. 复位后切换至全景声场 presets，验证 3D 环绕联动
       eq.reset();
       eq.applyPreset(EqualizerPreset.spatial3d);
-      expect(eq.spatializerStrength, closeTo(0.75, 1e-6));
-      expect(eq.bandGains[9], closeTo(7.0, 1e-6));
-      expect(backend.lastAppliedEffects!['spatializer'], closeTo(0.75, 1e-6));
+      expect(eq.spatializerStrength, closeTo(0.65, 1e-6));
+      expect(eq.bandGains[9], closeTo(3.8, 1e-6));
+      expect(backend.lastAppliedEffects!['spatializer'], closeTo(0.65, 1e-6));
 
       // 3. 手动调节第 0 频段 (31Hz) 与重低音/环绕强度，实时下发完整 Map 字段
       eq.setBandGain(0, 6.5);

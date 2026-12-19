@@ -42,12 +42,20 @@ constexpr size_t kRingSlotCount = 4;
 constexpr size_t kFramesPerChunk = 2048;
 constexpr DWORD kUrlOpenTimeoutMs = 10000;
 
-constexpr double kLimiterCeiling = 0.966;
-constexpr double kLimiterHardSafety = 0.995;
+constexpr double kPeakingQ = 1.15;
+constexpr double kLowShelfFreqHz = 80.0;
+constexpr double kLowShelfSlope = 0.80;
+constexpr double kLowShelfMaxDb = 4.5;
+
+constexpr double kLimiterCeiling = 0.871;      // -1.20 dBTP
+constexpr double kLimiterHardSafety = 0.966;   // -0.3 dBFS
 constexpr double kLimiterLookaheadSec = 0.005;
-constexpr double kLimiterAttackTauSec = 0.0018;
-constexpr double kLimiterReleaseTauSec = 0.100;
-constexpr size_t kMaxLookaheadFrames = 2048;
+constexpr double kLimiterHoldSec = 0.012;
+constexpr double kLimiterAttackTauSec = 0.0012;
+constexpr double kLimiterReleaseFastTauSec = 0.080;
+constexpr double kLimiterReleaseSlowTauSec = 0.250;
+constexpr size_t kMaxLookaheadFrames = 8192;
+constexpr size_t kMaxDelayFrames = 2048;
 constexpr double kDenormalEpsilon = 1e-18;
 constexpr double kWetRampDurationSec = 0.010;
 
@@ -137,6 +145,12 @@ inline float SanitizeFloatSample(float v) {
 // ============================================================================
 class WorkerDspProcessor {
  public:
+  WorkerDspProcessor()
+      : la_delay_l_(kMaxDelayFrames, 0.0),
+        la_delay_r_(kMaxDelayFrames, 0.0),
+        la_deque_idx_(kMaxLookaheadFrames, 0),
+        la_deque_val_(kMaxLookaheadFrames, 0.0) {}
+
   void ResetStates() {
     for (auto& band : eq_z1_) {
       band[0] = 0.0;
@@ -172,8 +186,10 @@ class WorkerDspProcessor {
     const double safe_fs = (std::max)(8000.0, (std::min)(384000.0, fs));
     const double attack_alpha =
         std::exp(-1.0 / (safe_fs * kLimiterAttackTauSec));
-    const double release_alpha =
-        std::exp(-1.0 / (safe_fs * kLimiterReleaseTauSec));
+    const double release_fast_alpha =
+        std::exp(-1.0 / (safe_fs * kLimiterReleaseFastTauSec));
+    const double release_slow_alpha =
+        std::exp(-1.0 / (safe_fs * kLimiterReleaseSlowTauSec));
 
     if (is_first_after_reset_) {
       is_first_after_reset_ = false;
@@ -267,7 +283,7 @@ class WorkerDspProcessor {
         r = y_r;
       }
 
-      // 3. M/S 3D 环绕扩宽矩阵（人声零衰减：rawMidGain=1.0, rawSideGain=1.0+0.28*spatial, 等功率归一化）
+      // 3. M/S 3D 环绕扩宽矩阵（人声零衰减：rawMidGain=1.0, rawSideGain=1.0+0.24*spatial, 等功率归一化）
       if (eff_snap->has_spatial) {
         const double mid = 0.5 * (l + r) * eff_snap->mid_gain;
         const double side = 0.5 * (l - r) * eff_snap->side_gain;
@@ -275,11 +291,26 @@ class WorkerDspProcessor {
         r = (mid - side) * eff_snap->ms_norm;
       }
 
-      // 4. 5ms 前瞻平滑峰值限幅器 (-0.3 dBFS 天花板，1.8ms 攻击 / 100ms 释放) + 预热后 10ms 干湿斜坡混合
+      // 4. 4 点 Hermite 采样间 True-Peak + 5ms 前瞻 + 12ms Peak Hold + 双级自适应释放限幅器 + 预热后 10ms 干湿斜坡混合
       const double safe_eq_l = std::isfinite(l) ? l : 0.0;
       const double safe_eq_r = std::isfinite(r) ? r : 0.0;
-      const double in_peak =
-          (std::max)(std::fabs(safe_eq_l), std::fabs(safe_eq_r));
+      const double mid_l =
+          0.5625 * (tp_prev1_l_ + tp_cur_l_) - 0.0625 * (tp_prev2_l_ + safe_eq_l);
+      const double tp_l = (std::max)(
+          std::fabs(safe_eq_l),
+          (std::max)(std::fabs(tp_cur_l_), std::fabs(mid_l)));
+      tp_prev2_l_ = tp_prev1_l_;
+      tp_prev1_l_ = tp_cur_l_;
+      tp_cur_l_ = safe_eq_l;
+      const double mid_r =
+          0.5625 * (tp_prev1_r_ + tp_cur_r_) - 0.0625 * (tp_prev2_r_ + safe_eq_r);
+      const double tp_r = (std::max)(
+          std::fabs(safe_eq_r),
+          (std::max)(std::fabs(tp_cur_r_), std::fabs(mid_r)));
+      tp_prev2_r_ = tp_prev1_r_;
+      tp_prev1_r_ = tp_cur_r_;
+      tp_cur_r_ = safe_eq_r;
+      const double in_peak = (std::max)(tp_l, tp_r);
       const double window_peak = PushLookaheadPeak(in_peak);
       const double delayed_l = la_delay_l_[la_write_pos_];
       const double delayed_r = la_delay_r_[la_write_pos_];
@@ -288,8 +319,8 @@ class WorkerDspProcessor {
       ++la_write_pos_;
       if (la_write_pos_ >= la_length_) la_write_pos_ = 0;
       ++la_sample_index_;
-      const double gain =
-          UpdateSmoothLimiterGain(window_peak, attack_alpha, release_alpha);
+      const double gain = UpdateSmoothLimiterGain(
+          window_peak, attack_alpha, release_fast_alpha, release_slow_alpha);
       const double limited_wet_l = (std::max)(
           -kLimiterHardSafety, (std::min)(kLimiterHardSafety, delayed_l * gain));
       const double limited_wet_r = (std::max)(
@@ -386,19 +417,27 @@ class WorkerDspProcessor {
   void ResetLookaheadLimiter(uint32_t sample_rate, bool prefilled = false) {
     const uint32_t safe_sr = (std::max)(8000u, (std::min)(384000u, sample_rate));
     la_configured_rate_ = safe_sr;
-    const size_t calc = static_cast<size_t>(
+    const size_t calc_delay = static_cast<size_t>(
         static_cast<double>(safe_sr) * kLimiterLookaheadSec);
     la_length_ = (std::max)(static_cast<size_t>(32),
-                            (std::min)(kMaxLookaheadFrames - 2, calc));
-    la_delay_l_.fill(0.0);
-    la_delay_r_.fill(0.0);
+                            (std::min)(kMaxDelayFrames, calc_delay));
+    const size_t calc_hold = static_cast<size_t>(
+        static_cast<double>(safe_sr) * kLimiterHoldSec);
+    la_hold_length_ = (std::max)(static_cast<size_t>(32), calc_hold);
+    la_window_length_ = (std::min)(kMaxLookaheadFrames - 2,
+                                   la_length_ + la_hold_length_);
+    std::fill(la_delay_l_.begin(), la_delay_l_.end(), 0.0);
+    std::fill(la_delay_r_.begin(), la_delay_r_.end(), 0.0);
     la_write_pos_ = 0;
     la_sample_index_ = 0;
     la_filled_frames_ = prefilled ? la_length_ : 0;
     la_dq_head_ = 0;
     la_dq_tail_ = 0;
     la_dq_size_ = 0;
+    tp_prev2_l_ = tp_prev1_l_ = tp_cur_l_ = 0.0;
+    tp_prev2_r_ = tp_prev1_r_ = tp_cur_r_ = 0.0;
     limiter_gain_ = 1.0;
+    limiter_slow_env_ = 1.0;
   }
 
   double PushLookaheadPeak(double in_peak) {
@@ -416,9 +455,9 @@ class WorkerDspProcessor {
     la_deque_val_[la_dq_tail_] = in_peak;
     la_dq_tail_ = (la_dq_tail_ + 1) % kMaxLookaheadFrames;
     ++la_dq_size_;
-    if (la_sample_index_ >= static_cast<uint64_t>(la_length_)) {
+    if (la_sample_index_ >= static_cast<uint64_t>(la_window_length_)) {
       const uint64_t min_valid =
-          la_sample_index_ - static_cast<uint64_t>(la_length_);
+          la_sample_index_ - static_cast<uint64_t>(la_window_length_);
       while (la_dq_size_ > 0 && la_deque_idx_[la_dq_head_] < min_valid) {
         la_dq_head_ = (la_dq_head_ + 1) % kMaxLookaheadFrames;
         --la_dq_size_;
@@ -429,34 +468,55 @@ class WorkerDspProcessor {
 
   double UpdateSmoothLimiterGain(double window_peak,
                                  double attack_alpha,
-                                 double release_alpha) {
+                                 double release_fast_alpha,
+                                 double release_slow_alpha) {
     const double desired_gain = (window_peak > kLimiterCeiling)
                                     ? (kLimiterCeiling / window_peak)
                                     : 1.0;
     if (desired_gain < limiter_gain_) {
       limiter_gain_ =
           desired_gain + attack_alpha * (limiter_gain_ - desired_gain);
+      if (limiter_gain_ < limiter_slow_env_) {
+        limiter_slow_env_ = limiter_gain_;
+      }
     } else if (desired_gain > limiter_gain_) {
+      const double rel_alpha = ((1.0 - limiter_slow_env_) > 0.08)
+                                   ? release_slow_alpha
+                                   : release_fast_alpha;
       limiter_gain_ =
-          desired_gain + release_alpha * (limiter_gain_ - desired_gain);
+          desired_gain + rel_alpha * (limiter_gain_ - desired_gain);
+      limiter_slow_env_ =
+          1.0 + release_slow_alpha * (limiter_slow_env_ - 1.0);
+      if (limiter_slow_env_ > 0.999999) {
+        limiter_slow_env_ = 1.0;
+      }
       if (desired_gain >= 1.0 && limiter_gain_ > 0.999999) {
         limiter_gain_ = 1.0;
+      }
+    } else {
+      limiter_slow_env_ =
+          1.0 + release_slow_alpha * (limiter_slow_env_ - 1.0);
+      if (limiter_slow_env_ > 0.999999) {
+        limiter_slow_env_ = 1.0;
       }
     }
     return limiter_gain_;
   }
 
   void ApplyTransparentPeakGuard(float* buf, size_t frame_count) {
-    // 真正 Bit-Transparent 原声直通：仅过滤 NaN/Inf 与极端 >1.0 异常溢出，零削峰零沙沙声
+    // 连续可导 C1 软膝盖超调保护：|x|<=0.85 逐 bit 原样保留，仅平滑压缩 >0.85 超调
     const size_t total = frame_count * 2;
     for (size_t i = 0; i < total; ++i) {
       const float raw = buf[i];
       if (!std::isfinite(raw)) {
         buf[i] = 0.0f;
-      } else if (raw > 1.0f) {
-        buf[i] = 1.0f;
-      } else if (raw < -1.0f) {
-        buf[i] = -1.0f;
+        continue;
+      }
+      const double x = static_cast<double>(raw);
+      const double ax = std::fabs(x);
+      if (ax > 0.85) {
+        const double shaped = 0.85 + 0.116 * std::tanh((ax - 0.85) / 0.116);
+        buf[i] = static_cast<float>(x >= 0.0 ? shaped : -shaped);
       }
     }
   }
@@ -505,7 +565,6 @@ class WorkerDspProcessor {
     const double nyquist_limit = safe_fs * 0.46;
 
     // 1. 10-Band RBJ Peaking EQ
-    constexpr double q = 1.4142135623730951;
     for (size_t i = 0; i < 10; ++i) {
       const double gain_db = gains[i];
       const double fc = kBandFrequencies[i];
@@ -516,7 +575,7 @@ class WorkerDspProcessor {
       const double a = std::pow(10.0, gain_db / 40.0);
       const double w0 = 2.0 * kPi * fc / safe_fs;
       const double cos_w0 = std::cos(w0);
-      const double alpha = std::sin(w0) / (2.0 * q);
+      const double alpha = std::sin(w0) / (2.0 * kPeakingQ);
 
       const double b0 = 1.0 + alpha * a;
       const double b1 = -2.0 * cos_w0;
@@ -534,16 +593,15 @@ class WorkerDspProcessor {
       next.eq_coeffs[i].active = true;
     }
 
-    // 2. 柔和 80Hz Low-Shelf 低频增强 (0 ~ +5.0 dB)
-    if (bass_boost >= 0.01 && 80.0 < nyquist_limit) {
-      const double bass_db = bass_boost * 5.0;
+    // 2. 柔和 80Hz Low-Shelf 低频增强 (slope=0.80, 0 ~ +4.5 dB)
+    if (bass_boost >= 0.01 && kLowShelfFreqHz < nyquist_limit) {
+      const double bass_db = bass_boost * kLowShelfMaxDb;
       const double a = std::pow(10.0, bass_db / 40.0);
-      const double w0 = 2.0 * kPi * 80.0 / safe_fs;
+      const double w0 = 2.0 * kPi * kLowShelfFreqHz / safe_fs;
       const double cos_w0 = std::cos(w0);
       const double sin_w0 = std::sin(w0);
-      constexpr double slope = 0.85;
       const double inner =
-          (std::max)(0.0, (a + 1.0 / a) * (1.0 / slope - 1.0) + 2.0);
+          (std::max)(0.0, (a + 1.0 / a) * (1.0 / kLowShelfSlope - 1.0) + 2.0);
       const double alpha = (sin_w0 * 0.5) * std::sqrt(inner);
       const double two_sqrt_a_alpha = 2.0 * std::sqrt(a) * alpha;
 
@@ -568,20 +626,20 @@ class WorkerDspProcessor {
       }
     }
 
-    // 3. M/S 3D 环绕（人声零衰减：mid_gain=1.0, side_gain=1.0+0.28*spatial, 等功率归一化）
+    // 3. M/S 3D 环绕（人声零衰减：mid_gain=1.0, side_gain=1.0+0.24*spatial, 等功率归一化）
     if (spatial >= 0.01) {
       next.has_spatial = true;
       next.mid_gain = 1.0;
-      next.side_gain = 1.0 + 0.28 * spatial;
+      next.side_gain = 1.0 + 0.24 * spatial;
       next.ms_norm =
           1.0 / std::sqrt(0.5 * (next.mid_gain * next.mid_gain +
                                  next.side_gain * next.side_gain));
     }
 
-    // 4. 精确 64 点对数采样实测频响 Auto-Preamp（消除欠补偿）
+    // 4. 脉冲响应 L1 感知 Auto-Preamp（64 点稳态频响 + 1024 步脉冲振铃上界 + M/S 侧向增益余量）
     const double f_min = 25.0;
     const double f_max =
-        (std::max)(f_min * 2.0, (std::min)(18000.0, 0.46 * safe_fs));
+        (std::max)(f_min * 2.0, (std::min)(20000.0, 0.46 * safe_fs));
     const double log_ratio = std::log(f_max / f_min);
     double max_mag_sq = 0.0;
 
@@ -615,9 +673,41 @@ class WorkerDspProcessor {
       }
     }
 
-    const double max_resp_db =
-        (std::max)(0.0, 10.0 * std::log10((std::max)(1e-12, max_mag_sq)));
-    next.preamp_gain = std::pow(10.0, -(max_resp_db + 1.0) / 20.0);
+    const double g_inf = (std::max)(1.0, std::sqrt(max_mag_sq));
+
+    // 1024 步单位脉冲响应 L1 范数估算瞬态振铃过冲上界（栈上数组，无堆分配）
+    double bass_ir_z1 = 0.0;
+    double bass_ir_z2 = 0.0;
+    std::array<double, 10> eq_ir_z1{};
+    std::array<double, 10> eq_ir_z2{};
+    double l1_sum = 0.0;
+    for (int i = 0; i < 1024; ++i) {
+      double x = (i == 0) ? 1.0 : 0.0;
+      if (next.bass_coeffs.active) {
+        const auto& c = next.bass_coeffs;
+        const double y = c.b0 * x + bass_ir_z1;
+        bass_ir_z1 = c.b1 * x - c.a1 * y + bass_ir_z2;
+        bass_ir_z2 = c.b2 * x - c.a2 * y;
+        x = y;
+      }
+      for (size_t band = 0; band < 10; ++band) {
+        const auto& c = next.eq_coeffs[band];
+        if (!c.active) continue;
+        const double y = c.b0 * x + eq_ir_z1[band];
+        eq_ir_z1[band] = c.b1 * x - c.a1 * y + eq_ir_z2[band];
+        eq_ir_z2[band] = c.b2 * x - c.a2 * y;
+        x = y;
+      }
+      if (std::isfinite(x)) {
+        l1_sum += std::fabs(x);
+      }
+    }
+    const double g_l1 = (std::max)(1.0, l1_sum);
+    const double eff_side =
+        next.has_spatial ? (next.side_gain * next.ms_norm) : 1.0;
+    const double eff_gain =
+        (std::max)(g_inf, 0.65 * g_inf + 0.35 * g_l1) * (std::max)(1.0, eff_side);
+    next.preamp_gain = (std::min)(1.0, 0.85 / eff_gain);
 
     active_snap_ = next;
   }
@@ -631,12 +721,16 @@ class WorkerDspProcessor {
   bool was_bypassed_ = true;
   double wet_mix_ = 0.0;
   double limiter_gain_ = 1.0;
+  double limiter_slow_env_ = 1.0;
 
-  std::array<double, kMaxLookaheadFrames> la_delay_l_{};
-  std::array<double, kMaxLookaheadFrames> la_delay_r_{};
-  std::array<uint64_t, kMaxLookaheadFrames> la_deque_idx_{};
-  std::array<double, kMaxLookaheadFrames> la_deque_val_{};
+  // 构造函数预分配一次，避免在 Windows 1MB 默认线程栈上放置大定长数组，音频循环零分配
+  std::vector<double> la_delay_l_;
+  std::vector<double> la_delay_r_;
+  std::vector<uint64_t> la_deque_idx_;
+  std::vector<double> la_deque_val_;
   size_t la_length_ = 220;
+  size_t la_hold_length_ = 529;
+  size_t la_window_length_ = 749;
   uint32_t la_configured_rate_ = 44100;
   size_t la_write_pos_ = 0;
   uint64_t la_sample_index_ = 0;
@@ -644,6 +738,12 @@ class WorkerDspProcessor {
   size_t la_dq_head_ = 0;
   size_t la_dq_tail_ = 0;
   size_t la_dq_size_ = 0;
+  double tp_prev2_l_ = 0.0;
+  double tp_prev1_l_ = 0.0;
+  double tp_cur_l_ = 0.0;
+  double tp_prev2_r_ = 0.0;
+  double tp_prev1_r_ = 0.0;
+  double tp_cur_r_ = 0.0;
 
   std::array<std::array<double, 2>, 10> eq_z1_{};
   std::array<std::array<double, 2>, 10> eq_z2_{};
